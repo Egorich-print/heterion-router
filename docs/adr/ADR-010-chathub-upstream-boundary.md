@@ -59,3 +59,27 @@ Research и live evidence: `docs/research/CHATHUB-2026-09.md`.
 `/api/user` вернул `{"user":null}`. Корректный chat POST с
 `tools:["web_search"]` снова дал `403`, stream GET — `401`; AI SSE и tool
 events не получены. Нужен vendor-authorized API, а не guest session.
+
+## Re-verification addendum 2026-12-04
+
+Повторный запрос владельца (поиск API и подключение к роутеру) воспроизвёл ту
+же границу на текущей сборке клиента:
+
+- `GET /api/models` отвечает `200` анонимно и отдаёт 36 моделей, у всех
+  `botId` вида `cloud-*` (`mobileAppDefaultBotId` — `cloud-gpt-6-luna`);
+- `POST /api/v5/chat/completions` с полным клиентским набором заголовков
+  (`x-app-id: web`, `x-device-id`, `x-model`, `x-client-time`) и телом
+  `{model, botId, conversationId, streamId, messages, fileIds}` без
+  `Authorization` → `403 {"error":"Please sign-in to access this model"}`;
+  advanced- (`openai/gpt-6.2-sol`) и basic-модели (`openai/gpt-6-luna`,
+  `deepseek/deepseek-v4.1-flash`) отвечают одинаково;
+- `GET /api/v5/chat/completions/stream?botId=…` → `401 {"error":"Unauthorized"}`;
+- тот же POST без заголовков клиента → `400 Bad Request`: тело и заголовки —
+  часть внутреннего протокола приложения, а не OpenAI-совместимый контракт,
+  поэтому ни `default`, ни `web` его не обслуживают;
+- авторизация — Supabase-сессия (`Authorization: Bearer <access_token>`),
+  выдаётся только входом в аккаунт.
+
+Анонимного/keyless пути нет; массовое создание аккаунтов ради обхода квот —
+это и есть обход `401/403`, запрещённый решением выше. ADR-010 остаётся в
+силе: записи `chathub` в реестре нет, credentials в репозитории нет.
