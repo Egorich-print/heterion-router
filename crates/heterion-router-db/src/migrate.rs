@@ -197,6 +197,18 @@ const CALL_LOG_COMPAT_COLUMNS: &[(&str, &str)] = &[
     ("had_tools", "INTEGER"),
 ];
 
+/// Columns the measured catalogue needs (ADR-034) that postdate migration
+/// 005: consecutive authoritative misses, the moment a model was marked
+/// absent, whether the platform's own pricing admits it to `auto`, and the
+/// observation time a late result is judged against.
+const CATALOG_COMPAT_COLUMNS: &[(&str, &str)] = &[
+    ("misses", "INTEGER NOT NULL DEFAULT 0"),
+    ("stale_at", "TEXT"),
+    ("admitted", "INTEGER NOT NULL DEFAULT 1"),
+    ("observed_unix", "INTEGER NOT NULL DEFAULT 0"),
+    ("first_seen_unix", "INTEGER NOT NULL DEFAULT 0"),
+];
+
 /// Add any [`CALL_LOG_COMPAT_COLUMNS`] the database lacks.
 ///
 /// Skips silently when the `call_logs` table does not exist yet (a fresh
@@ -283,6 +295,76 @@ fn ensure_api_keys_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Additive columns `provider_connections` needs that the JS-owned schema
+/// predates.
+///
+/// `proxy_url` carries one pinned egress per account and is encrypted by the
+/// gateway before it reaches the row (`enc:v1:`), exactly like a token; the
+/// column itself is plain `TEXT`.
+const PROVIDER_CONNECTIONS_COMPAT_COLUMNS: &[(&str, &str)] = &[("proxy_url", "TEXT")];
+
+/// Add any [`PROVIDER_CONNECTIONS_COMPAT_COLUMNS`] the database lacks.
+///
+/// Same boot-time convergence as the key and catalogue columns: a database
+/// created before the column existed is upgraded in place, and a database
+/// without the table at all is left alone.
+fn ensure_provider_connections_columns(conn: &Connection) -> Result<()> {
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'provider_connections'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)?;
+    if table.is_none() {
+        return Ok(());
+    }
+    let mut statement = conn.prepare("PRAGMA table_info(provider_connections)")?;
+    let present: HashSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (column, ddl) in PROVIDER_CONNECTIONS_COMPAT_COLUMNS {
+        if !present.contains(*column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE provider_connections ADD COLUMN {column} {ddl}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Add any [`CATALOG_COMPAT_COLUMNS`] the database lacks.
+///
+/// Same boot-time convergence as the journal and key columns: `ALTER TABLE`
+/// is not idempotent, and a database that predates `provider_catalog`
+/// entirely has nothing to alter.
+fn ensure_provider_catalog_columns(conn: &Connection) -> Result<()> {
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'provider_catalog'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)?;
+    if table.is_none() {
+        return Ok(());
+    }
+    let mut statement = conn.prepare("PRAGMA table_info(provider_catalog)")?;
+    let present: HashSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (column, ddl) in CATALOG_COMPAT_COLUMNS {
+        if !present.contains(*column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE provider_catalog ADD COLUMN {column} {ddl}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply every migration the ledger lacks, oldest first, then converge
 /// additive columns the admin API needs.
 ///
@@ -315,6 +397,8 @@ pub fn migrate(conn: &mut Connection) -> Result<Vec<String>> {
     }
     ensure_api_keys_columns(conn)?;
     ensure_call_logs_columns(conn)?;
+    ensure_provider_catalog_columns(conn)?;
+    ensure_provider_connections_columns(conn)?;
     Ok(newly_applied)
 }
 
@@ -545,6 +629,45 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM call_logs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 0);
+    }
+
+    /// A database written before the column existed gains it on boot, and the
+    /// second boot is a no-op (ALTER TABLE is not idempotent).
+    #[test]
+    fn provider_connections_gains_proxy_url_on_boot() {
+        let db = Db::open_in_memory().unwrap();
+        let mut guard = db.connection();
+        migrate(&mut guard).unwrap();
+        guard
+            .execute_batch("ALTER TABLE provider_connections DROP COLUMN proxy_url")
+            .unwrap();
+        let columns: HashSet<String> = {
+            let mut statement = guard
+                .prepare("PRAGMA table_info(provider_connections)")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        assert!(!columns.contains("proxy_url"));
+
+        migrate(&mut guard).unwrap();
+        let columns: HashSet<String> = {
+            let mut statement = guard
+                .prepare("PRAGMA table_info(provider_connections)")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        assert!(columns.contains("proxy_url"));
+
+        // Second convergence must not fail on the existing column.
+        migrate(&mut guard).unwrap();
     }
 
     #[test]

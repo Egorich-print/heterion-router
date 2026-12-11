@@ -15,6 +15,7 @@ use heterion_router_gateway::{
     backend::EchoBackend,
     build_router_with_state,
     claude::ClaudeBackend,
+    codex::{ActiveAccountCallback, CodexBackend, CodexCredential},
     credentials::load_credentials,
     exa::ExaBackend,
     gemini::{GeminiBackend, ThoughtSignatures},
@@ -146,6 +147,45 @@ fn grok_credentials(db: &Db, data_dir: &std::path::Path) -> Vec<GrokCredential> 
             Vec::new()
         }
     }
+}
+
+/// Resolve the Codex OAuth pool from the database.
+///
+/// Rows without an account_id are unusable (the claim from the token is
+/// missing, so the upstream surface cannot be addressed): they are skipped
+/// with a warning instead of being sent without chatgpt-account-id.
+fn codex_credentials(db: &Db, crypto: Option<&FieldCrypto>) -> Vec<CodexCredential> {
+    let guard = db.connection();
+    let loaded = load_credentials(&guard, "codex", crypto).unwrap_or_default();
+    let mut credentials = Vec::new();
+    for credential in loaded {
+        let Some(account_id) = credential.account_id.clone() else {
+            tracing::warn!(
+                connection = %credential.connection_id,
+                "codex: connection skipped: provider_specific_data carries no account_id (re-login the account)"
+            );
+            continue;
+        };
+        credentials.push(CodexCredential {
+            connection_id: Some(credential.connection_id),
+            token: credential.token,
+            refresh_token: credential.refresh_token,
+            expires_at: credential.expires_at,
+            account_id,
+            proxy_url: credential.proxy_url,
+        });
+    }
+    credentials
+}
+
+/// Whether the codex executor is allowed in the ladder.
+fn codex_enabled() -> bool {
+    std::env::var("HETERION_ROUTER_CODEX").map_or(true, |value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
 }
 
 /// Select the serving backend. Builds every configured backend and routes by
@@ -332,7 +372,7 @@ fn status_aware(backend: Arc<dyn ChatBackend>) -> Arc<dyn ChatBackend> {
 fn select_backend(
     db: Arc<Db>,
     data_dir: &std::path::Path,
-    catalog: Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>,
+    catalog: Arc<heterion_router_gateway::catalog::CatalogState>,
 ) -> Result<Selected, Box<dyn std::error::Error>> {
     let mut backends: HashMap<String, Arc<dyn ChatBackend>> = HashMap::new();
     let echo_enabled = ["HETERION_ROUTER_ENABLE_ECHO", "OMNIROUTE_ENABLE_ECHO"]
@@ -450,6 +490,80 @@ fn select_backend(
             note_unserved(&mut unserved, provider, &providers);
             continue;
         };
+
+        // ChatGPT / Codex OAuth pool (`executor: "codex"`). The registry URL is
+        // already the full endpoint (`/backend-api/codex/responses`); the
+        // generic `resolve_responses_url` must not touch it.
+        if registry
+            .get(provider)
+            .and_then(|entry| entry.executor.as_deref())
+            == Some("codex")
+        {
+            if !codex_enabled() {
+                tracing::info!("backend {provider} skipped: HETERION_ROUTER_CODEX=0");
+                continue;
+            }
+            let credentials = codex_credentials(&db, crypto.as_ref());
+            if credentials.is_empty() {
+                tracing::info!(
+                    "backend unavailable: {provider} (no OAuth account with an account_id)"
+                );
+                continue;
+            }
+            let endpoint = std::env::var("HETERION_ROUTER_CODEX_BASE_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| base_url.clone());
+            let count = credentials.len();
+            // Sticky rotation: resume with the account that served last.
+            let initial_active = {
+                let guard = db.connection();
+                heterion_router_db::repos::kv_get(&guard, "codex", "active_connection")
+                    .ok()
+                    .flatten()
+            };
+            let persist_db = db.clone();
+            let active_callback: ActiveAccountCallback = Arc::new(move |connection_id| {
+                let guard = persist_db.connection();
+                if let Err(error) = heterion_router_db::repos::kv_set(
+                    &guard,
+                    "codex",
+                    "active_connection",
+                    connection_id,
+                ) {
+                    tracing::warn!("codex: active account was not persisted: {error}");
+                }
+            });
+            let refresh_db = db.clone();
+            let refresh_crypto = crypto.clone();
+            let refresh_callback: RefreshCallback =
+                Arc::new(move |connection_id, token, refresh, expires| {
+                    persist_refreshed_tokens(
+                        &refresh_db,
+                        refresh_crypto.as_ref(),
+                        "codex",
+                        connection_id,
+                        token,
+                        refresh,
+                        expires,
+                    )
+                });
+            match CodexBackend::with_credentials(endpoint.clone(), credentials).map(|backend| {
+                backend
+                    .with_refresh_callback(refresh_callback)
+                    .with_initial_active(initial_active)
+                    .with_active_callback(active_callback)
+            }) {
+                Ok(backend) => {
+                    tracing::info!(
+                        "backend available: {provider} (codex oauth, {endpoint}, {count} account(s))"
+                    );
+                    backends.insert(provider.clone(), status_aware(Arc::new(backend)));
+                }
+                Err(error) => tracing::warn!("backend {provider} skipped: {error}"),
+            }
+            continue;
+        }
 
         // Gemini speaks its own protocol (`generateContent` + API-key header).
         if registry
@@ -799,8 +913,20 @@ fn select_backend(
         heterion_router_gateway::trust::TrustStore::load(&guard)
     };
     tracing::info!(models = trust.len(), "trusted models loaded for the ladder");
+    // D1 conversation stickiness (ADR-033): on unless the operator switches
+    // it off; the salt comes from the installation secret.
+    let sticky = if heterion_router_gateway::sticky::sticky_enabled() {
+        Some(Arc::new(heterion_router_gateway::sticky::StickyStore::new(
+            heterion_router_gateway::sticky::installation_salt(data_dir),
+            heterion_router_gateway::sticky::MAX_BINDINGS,
+            heterion_router_gateway::sticky::IDLE_SECS,
+        )))
+    } else {
+        None
+    };
     let routing = RoutingBackend::new(backends, Router::new(rules, default))
-        .with_catalog_cache(catalog)
+        .with_catalog_state(catalog)
+        .with_free_gate(heterion_router_gateway::free_routes::FreeGate::configured())
         .with_combo_source(db, registry.clone())
         .with_capabilities(Arc::new(capabilities))
         .with_trust(Arc::new(trust))
@@ -811,6 +937,11 @@ fn select_backend(
             std::env::var("HETERION_ROUTER_VISION_SAVING")
                 .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes")),
         );
+    let routing = if let Some(sticky) = sticky {
+        routing.with_sticky(sticky)
+    } else {
+        routing
+    };
     let routing = Arc::new(routing);
     Ok((
         routing.clone() as Arc<dyn ChatBackend>,
@@ -977,9 +1108,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // The measured catalogue cache: the sync pass fills it while the gateway
     // runs, and the ladder reads it on every plan.
-    let catalog_cache = Arc::new(std::sync::RwLock::new(HashMap::new()));
+    // The live catalogue starts from the last committed measurement, not
+    // from an empty map: the ladder must not forget what the platforms served
+    // yesterday while the first background sync is still running (ADR-034).
+    let catalog_state = Arc::new(heterion_router_gateway::catalog::CatalogState::new());
+    {
+        let guard = db.connection();
+        let models = heterion_router_db::repos::catalog_snapshot(&guard);
+        let generation = catalog_state.publish(models);
+        tracing::info!(generation, "catalogue snapshot restored from the database");
+    }
+    // One coordinator is shared by startup, the manual sync and the periodic
+    // probe loop: overlapping passes coalesce instead of re-listing (ADR-034).
+    let sync_coordinator =
+        Arc::new(heterion_router_gateway::provider_sync::SyncCoordinator::new(8));
     let (backend, registry, backend_names, web_adapters, router) =
-        select_backend(db.clone(), &config.data_dir, catalog_cache.clone())?;
+        select_backend(db.clone(), &config.data_dir, catalog_state.clone())?;
     // The field-encryption key: the admin API measures a provider with its
     // own credential, and the sync pass does the same.
     let crypto =
@@ -993,11 +1137,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_require_auth(config.require_auth)
         .with_max_body_bytes(config.max_body_bytes)
         .with_catalog(registry.clone(), backend_names)
+        .with_catalog_state(catalog_state.clone())
+        .with_sync_coordinator(sync_coordinator.clone())
         .with_router_opt(router)
         .with_web_adapters(web_adapters)
         .with_ui_dir(ui_dir)
         .with_data_dir(config.data_dir.clone())
-        .with_crypto(crypto.clone().map(Arc::new));
+        .with_crypto(crypto.clone().map(Arc::new))
+        .with_codex_logins(Arc::new(
+            heterion_router_gateway::codex_login::CodexLoginManager::new(
+                db.clone(),
+                Some(config.data_dir.clone()),
+            ),
+        ));
 
     // The automatic measurement: what the platforms serve today and how much
     // of their budget is left. It runs in the background — a platform that
@@ -1006,7 +1158,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let db = db.clone();
         let registry = registry.clone();
         let crypto = crypto.clone();
-        let cache = catalog_cache.clone();
+        let catalog_state = catalog_state.clone();
+        let coordinator = sync_coordinator.clone();
         tokio::spawn(async move {
             let Ok(http) = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(20))
@@ -1014,44 +1167,81 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             else {
                 return;
             };
-            let outcomes = heterion_router_gateway::provider_sync::sync_all(
-                &db,
-                &registry,
-                crypto.as_ref(),
-                &http,
-            )
-            .await;
+            let outcomes = coordinator
+                .measure_all(&db, &registry, crypto.as_ref(), &http)
+                .await;
             let measured = outcomes.len();
-            let models: usize = outcomes.iter().map(|outcome| outcome.catalog.len()).sum();
+            let listed: usize = outcomes
+                .iter()
+                .map(|outcome| outcome.observed_catalog.len())
+                .sum();
             let with_quota = outcomes
                 .iter()
                 .filter(|outcome| outcome.quota.is_some())
                 .count();
-            // The ladder reads the cache: the platforms' own catalogues join
-            // the tail of the `auto` plan.
-            if let Ok(mut guard) = cache.write() {
-                for outcome in &outcomes {
-                    if outcome.catalog.is_empty() {
-                        continue;
-                    }
-                    guard.insert(
-                        outcome.provider.clone(),
-                        outcome
-                            .catalog
-                            .iter()
-                            .map(|model| model.id.clone())
-                            .collect(),
-                    );
-                }
-            }
+            // Publish what the database committed: one immutable snapshot,
+            // one generation, stale and non-admitted rows excluded (ADR-034).
+            let models =
+                heterion_router_gateway::provider_sync::live_catalog(&db, &coordinator.health());
+            let providers = models.len();
+            let generation = catalog_state.publish(models);
             tracing::info!(
                 measured,
-                models,
+                listed,
+                providers,
                 with_quota,
+                generation,
                 "providers measured: catalogue and quota"
             );
         });
     }
+
+    // Background probes: recovery and new listings without a restart. One
+    // tick a minute; the schedule decides who is due (30 min external, 15 min
+    // local, ±20% jitter, failure backoff 2→30 min).
+    // HETERION_ROUTER_PERIODIC_PROBE=0 disables the loop.
+    if heterion_router_gateway::provider_sync::periodic_probe_enabled() {
+        let db = db.clone();
+        let registry = registry.clone();
+        let crypto = crypto.clone();
+        let catalog_state = catalog_state.clone();
+        let coordinator = sync_coordinator.clone();
+        tokio::spawn(async move {
+            let Ok(http) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+            else {
+                return;
+            };
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let now = heterion_router_gateway::provider_sync::unix_now();
+                let targets = heterion_router_gateway::provider_sync::sync_targets(
+                    &db,
+                    &registry,
+                    crypto.as_ref(),
+                );
+                let due = coordinator.due_targets(targets, now);
+                if due.is_empty() {
+                    continue;
+                }
+                let outcomes = coordinator.measure_targets(&db, due, &http).await;
+                let models = heterion_router_gateway::provider_sync::live_catalog(
+                    &db,
+                    &coordinator.health(),
+                );
+                let providers = models.len();
+                let generation = catalog_state.publish(models);
+                tracing::info!(
+                    measured = outcomes.len(),
+                    providers,
+                    generation,
+                    "periodic measurement published"
+                );
+            }
+        });
+    }
+
     let app = build_router_with_state(state);
 
     let ip: std::net::IpAddr = config.host.parse()?;
@@ -1133,6 +1323,8 @@ mod tests {
                 refresh_token: Some("enc:v1:stored:previous:refresh".to_string()),
                 expires_at: None,
                 api_key: None,
+                proxy_url: None,
+                proxy_enabled: true,
                 provider_specific_data: None,
             },
         )
@@ -1393,6 +1585,8 @@ mod tests {
                     refresh_token: None,
                     expires_at: None,
                     api_key: Some((*api_key).to_string()),
+                    proxy_url: None,
+                    proxy_enabled: true,
                     provider_specific_data: None,
                 },
             )
@@ -1430,7 +1624,7 @@ mod tests {
             select_backend(
                 std::sync::Arc::new(db),
                 &data_dir,
-                std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
+                std::sync::Arc::new(heterion_router_gateway::catalog::CatalogState::new()),
             )
             .unwrap();
         });
@@ -1464,7 +1658,7 @@ mod tests {
             select_backend(
                 std::sync::Arc::new(db),
                 &data_dir,
-                std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
+                std::sync::Arc::new(heterion_router_gateway::catalog::CatalogState::new()),
             )
             .unwrap();
         });
@@ -1485,7 +1679,7 @@ mod tests {
             select_backend(
                 std::sync::Arc::new(db),
                 &data_dir,
-                std::sync::Arc::new(std::sync::RwLock::new(HashMap::new())),
+                std::sync::Arc::new(heterion_router_gateway::catalog::CatalogState::new()),
             )
             .unwrap();
         });

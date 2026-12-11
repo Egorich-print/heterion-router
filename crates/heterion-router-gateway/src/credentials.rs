@@ -22,6 +22,10 @@ pub struct Credential {
     /// Decrypted refresh token, if available.
     pub refresh_token: Option<String>,
     pub expires_at: Option<String>,
+    /// Pinned egress for this account, decrypted. `None` = direct.
+    pub proxy_url: Option<String>,
+    /// `provider_specific_data.account_id` (ChatGPT account for `codex`).
+    pub account_id: Option<String>,
 }
 
 /// Pick the token column: OAuth access tokens first, then API keys.
@@ -43,7 +47,8 @@ pub fn load_credentials(
     crypto: Option<&FieldCrypto>,
 ) -> Result<Vec<Credential>> {
     let mut statement = conn.prepare(
-        "SELECT id, provider, access_token, api_key, expires_at, refresh_token \
+        "SELECT id, provider, access_token, api_key, expires_at, refresh_token, \
+                proxy_url, provider_specific_data \
          FROM provider_connections \
          WHERE is_active = 1 AND provider = ?1 \
          ORDER BY priority DESC, id ASC",
@@ -56,12 +61,23 @@ pub fn load_credentials(
             row.get::<_, Option<String>>(3)?,
             row.get::<_, Option<String>>(4)?,
             row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
         ))
     })?;
 
     let mut credentials = Vec::new();
     for row in rows {
-        let (connection_id, provider, access_token, api_key, expires_at, refresh_token_raw) = row?;
+        let (
+            connection_id,
+            provider,
+            access_token,
+            api_key,
+            expires_at,
+            refresh_token_raw,
+            proxy_raw,
+            provider_specific_raw,
+        ) = row?;
         // Skip expired credentials ONLY when no refresh_token is available.
         // With a refresh token, the GrokCliBackend can attempt a refresh.
         let expired = is_expired(expires_at.as_deref());
@@ -97,12 +113,41 @@ pub fn load_credentials(
             }
             _ => None,
         };
+        // A configured egress is part of the credential contract: when it is
+        // unreadable the account is skipped (fail closed), never served over a
+        // direct connection.
+        let proxy_url = match (crypto, proxy_raw.filter(|raw| !raw.trim().is_empty())) {
+            (_, None) => None,
+            (Some(crypto), Some(raw)) => match crypto.decrypt(&raw) {
+                Some(url) if !url.trim().is_empty() => Some(url),
+                Some(_) => None,
+                None => continue,
+            },
+            (None, Some(raw)) => {
+                if FieldCrypto::looks_encrypted(&raw) {
+                    continue;
+                }
+                Some(raw)
+            }
+        };
+        let account_id = provider_specific_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|data| {
+                data.get("account_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            });
         credentials.push(Credential {
             connection_id,
             provider,
             token,
             refresh_token,
             expires_at,
+            proxy_url,
+            account_id,
         });
     }
     Ok(credentials)
@@ -214,6 +259,8 @@ mod tests {
                 refresh_token: None,
                 expires_at: Some(FUTURE.to_string()),
                 api_key: None,
+                proxy_url: None,
+                proxy_enabled: true,
                 provider_specific_data: None,
             },
         )
@@ -232,6 +279,8 @@ mod tests {
                 refresh_token: None,
                 expires_at: None,
                 api_key: Some("plain-api-key".to_string()),
+                proxy_url: None,
+                proxy_enabled: true,
                 provider_specific_data: None,
             },
         )
@@ -250,6 +299,8 @@ mod tests {
                 refresh_token: None,
                 expires_at: Some(PAST.to_string()),
                 api_key: None,
+                proxy_url: None,
+                proxy_enabled: true,
                 provider_specific_data: None,
             },
         )
@@ -297,5 +348,84 @@ mod tests {
         assert_eq!(parse_rfc3339_seconds("1970-01-01T01:00:00+01:00"), Some(0));
         assert_eq!(parse_rfc3339_seconds("1970-01-02T00:00:00Z"), Some(86_400));
         assert_eq!(parse_rfc3339_seconds("garbage"), None);
+    }
+
+    fn codex_row(
+        id: &str,
+        access: String,
+        proxy: Option<String>,
+        sidecar: Option<String>,
+    ) -> repos::ConnectionRow {
+        repos::ConnectionRow {
+            id: id.to_string(),
+            provider: "codex".to_string(),
+            auth_type: Some("oauth".to_string()),
+            name: None,
+            email: None,
+            priority: 10,
+            is_active: true,
+            access_token: Some(access),
+            refresh_token: Some("enc-or-plain-refresh".to_string()),
+            expires_at: Some(FUTURE.to_string()),
+            api_key: None,
+            proxy_url: proxy,
+            proxy_enabled: true,
+            provider_specific_data: sidecar,
+        }
+    }
+
+    #[test]
+    fn decrypts_the_proxy_and_reads_the_account_id() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let crypto = FieldCrypto::from_secret(SECRET).unwrap();
+        {
+            let guard = db.connection();
+            repos::upsert_connection(
+                &guard,
+                &codex_row(
+                    "acct",
+                    crypto.encrypt("tok"),
+                    Some(crypto.encrypt("socks5://user:pass@127.0.0.1:1080")),
+                    Some("{\"account_id\":\"acct-9\"}".to_string()),
+                ),
+            )
+            .unwrap();
+        }
+        let guard = db.connection();
+        let credentials = load_credentials(&guard, "codex", Some(&crypto)).unwrap();
+        assert_eq!(credentials.len(), 1);
+        assert_eq!(
+            credentials[0].proxy_url.as_deref(),
+            Some("socks5://user:pass@127.0.0.1:1080")
+        );
+        assert_eq!(credentials[0].account_id.as_deref(), Some("acct-9"));
+    }
+
+    #[test]
+    fn an_undecryptable_proxy_skips_the_account() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let crypto = FieldCrypto::from_secret(SECRET).unwrap();
+        let other = FieldCrypto::from_secret("ffffffff").unwrap();
+        {
+            let guard = db.connection();
+            repos::upsert_connection(
+                &guard,
+                &codex_row(
+                    "acct",
+                    crypto.encrypt("tok"),
+                    Some(other.encrypt("http://127.0.0.1:8080")),
+                    None,
+                ),
+            )
+            .unwrap();
+        }
+        let guard = db.connection();
+        let credentials = load_credentials(&guard, "codex", Some(&crypto)).unwrap();
+        assert!(
+            credentials.is_empty(),
+            "fail closed: a configured but unreadable egress must not go direct"
+        );
     }
 }

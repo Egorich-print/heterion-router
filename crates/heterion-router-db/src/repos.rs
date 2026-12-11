@@ -25,6 +25,14 @@ pub struct ConnectionRow {
     pub refresh_token: Option<String>,
     pub expires_at: Option<String>,
     pub api_key: Option<String>,
+    /// Pinned egress for this account, encrypted at rest (`enc:v1:`).
+    ///
+    /// `None` means "no proxy configured". The gateway never falls back to a
+    /// direct connection when a proxy is configured but unusable.
+    pub proxy_url: Option<String>,
+    /// Whether `proxy_url` is in force. `0` is an explicit operator choice to
+    /// ignore the stored URL without deleting it.
+    pub proxy_enabled: bool,
     pub provider_specific_data: Option<String>,
 }
 
@@ -41,12 +49,15 @@ fn map_connection(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionRow> {
         refresh_token: row.get("refresh_token")?,
         expires_at: row.get("expires_at")?,
         api_key: row.get("api_key")?,
+        proxy_url: row.get("proxy_url")?,
+        proxy_enabled: row.get::<_, Option<i64>>("proxy_enabled")?.unwrap_or(1) != 0,
         provider_specific_data: row.get("provider_specific_data")?,
     })
 }
 
 const CONNECTION_COLUMNS: &str = "id, provider, auth_type, name, email, priority, \
-    is_active, access_token, refresh_token, expires_at, api_key, provider_specific_data";
+    is_active, access_token, refresh_token, expires_at, api_key, proxy_url, \
+    proxy_enabled, provider_specific_data";
 
 /// Fetch a connection by id.
 pub fn get_connection(conn: &Connection, id: &str) -> Result<Option<ConnectionRow>> {
@@ -104,10 +115,11 @@ pub fn upsert_connection(conn: &Connection, row: &ConnectionRow) -> Result<()> {
         "INSERT INTO provider_connections (
             id, provider, auth_type, name, email, priority, is_active,
             access_token, refresh_token, expires_at, api_key,
-            provider_specific_data, created_at, updated_at
+            proxy_url, proxy_enabled, provider_specific_data,
+            created_at, updated_at
         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-            datetime('now'), datetime('now')
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, datetime('now'), datetime('now')
         ) ON CONFLICT(id) DO UPDATE SET
             provider = excluded.provider,
             auth_type = excluded.auth_type,
@@ -119,6 +131,8 @@ pub fn upsert_connection(conn: &Connection, row: &ConnectionRow) -> Result<()> {
             refresh_token = excluded.refresh_token,
             expires_at = excluded.expires_at,
             api_key = excluded.api_key,
+            proxy_url = excluded.proxy_url,
+            proxy_enabled = excluded.proxy_enabled,
             provider_specific_data = excluded.provider_specific_data,
             updated_at = datetime('now')",
         params![
@@ -133,6 +147,8 @@ pub fn upsert_connection(conn: &Connection, row: &ConnectionRow) -> Result<()> {
             row.refresh_token,
             row.expires_at,
             row.api_key,
+            row.proxy_url,
+            i64::from(row.proxy_enabled),
             row.provider_specific_data,
         ],
     )?;
@@ -721,18 +737,246 @@ pub fn replace_provider_catalog(
     connection_id: &str,
     models: &[(String, Option<i64>)],
 ) -> Result<()> {
-    conn.execute(
-        "DELETE FROM provider_catalog WHERE provider = ?1 AND connection_id = ?2",
-        params![provider, connection_id],
-    )?;
-    let mut statement = conn.prepare(
-        "INSERT INTO provider_catalog (provider, connection_id, model_id, context_length)
-         VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    for (model_id, context_length) in models {
-        statement.execute(params![provider, connection_id, model_id, context_length])?;
+    // One transaction, on this connection: a failure halfway must leave the
+    // old catalogue untouched, never half of the old and half of the new.
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let outcome = (|| -> Result<()> {
+        conn.execute(
+            "DELETE FROM provider_catalog WHERE provider = ?1 AND connection_id = ?2",
+            params![provider, connection_id],
+        )?;
+        let mut statement = conn.prepare(
+            "INSERT INTO provider_catalog (provider, connection_id, model_id, context_length)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (model_id, context_length) in models {
+            statement.execute(params![provider, connection_id, model_id, context_length])?;
+        }
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
     }
-    Ok(())
+}
+
+/// One authoritative measurement of a connection's catalogue.
+///
+/// `models` is the **full** listing the platform returned, before the
+/// `free_only` filter: a model that is listed but not admitted to `auto`
+/// (`admitted = false`) still proves it has not disappeared. A caller with an
+/// empty listing has no evidence and must not call this at all.
+#[derive(Debug, Clone)]
+pub struct CatalogObservation<'a> {
+    pub provider: &'a str,
+    pub connection_id: &'a str,
+    /// When the measurement started; a late older result is ignored whole.
+    pub observed_unix: i64,
+    pub models: &'a [(String, Option<i64>, bool)],
+}
+
+/// Record one fresh, non-empty, authoritative listing.
+///
+/// Listed models are upserted (misses cleared, `stale_at` cleared, admission
+/// refreshed). Models of the same connection that the listing no longer names
+/// get one more consecutive miss; the second consecutive miss marks the row
+/// `stale_at` — absent from `auto`, **not** dead. A result older than the
+/// newest observation for that connection is ignored, so a late credential
+/// result cannot reopen a route a newer measurement closed.
+pub fn record_catalog_observation(
+    conn: &Connection,
+    observation: &CatalogObservation<'_>,
+) -> Result<()> {
+    if observation.models.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    let outcome = (|| -> Result<()> {
+        let newest: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(observed_unix), 0) FROM provider_catalog
+              WHERE provider = ?1 AND connection_id = ?2",
+            params![observation.provider, observation.connection_id],
+            |row| row.get(0),
+        )?;
+        if observation.observed_unix < newest {
+            return Ok(());
+        }
+        {
+            let mut statement = conn.prepare(
+                "INSERT INTO provider_catalog (
+                    provider, connection_id, model_id, context_length,
+                    fetched_at, misses, stale_at, admitted, observed_unix,
+                    first_seen_unix
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, datetime('now'), 0, NULL, ?5, ?6, ?6
+                 )
+                 ON CONFLICT(provider, connection_id, model_id) DO UPDATE SET
+                    context_length = excluded.context_length,
+                    fetched_at = excluded.fetched_at,
+                    misses = 0,
+                    stale_at = NULL,
+                    admitted = excluded.admitted,
+                    observed_unix = excluded.observed_unix,
+                    first_seen_unix = CASE
+                        WHEN provider_catalog.first_seen_unix = 0
+                        THEN excluded.first_seen_unix
+                        ELSE provider_catalog.first_seen_unix
+                    END",
+            )?;
+            for (model_id, context_length, admitted) in observation.models {
+                statement.execute(params![
+                    observation.provider,
+                    observation.connection_id,
+                    model_id,
+                    context_length,
+                    i64::from(*admitted),
+                    observation.observed_unix,
+                ])?;
+            }
+        }
+        let listed: HashSet<&str> = observation
+            .models
+            .iter()
+            .map(|(model_id, _, _)| model_id.as_str())
+            .collect();
+        let existing: Vec<(String, i64)> = {
+            let mut statement = conn.prepare(
+                "SELECT model_id, misses FROM provider_catalog
+                  WHERE provider = ?1 AND connection_id = ?2",
+            )?;
+            let rows = statement.query_map(
+                params![observation.provider, observation.connection_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for (model_id, misses) in existing {
+            if listed.contains(model_id.as_str()) {
+                continue;
+            }
+            let next = misses + 1;
+            conn.execute(
+                "UPDATE provider_catalog SET
+                    misses = ?1,
+                    stale_at = CASE
+                        WHEN ?1 >= 2 THEN COALESCE(stale_at, datetime('now'))
+                        ELSE stale_at
+                    END
+                  WHERE provider = ?2 AND connection_id = ?3 AND model_id = ?4",
+                params![
+                    next,
+                    observation.provider,
+                    observation.connection_id,
+                    model_id
+                ],
+            )?;
+        }
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+/// The immutable snapshot `auto` publishes: fresh, admitted models only.
+///
+/// Aggregated across every valid connection of a provider: a model that one
+/// connection no longer lists is still live while another fresh listing names
+/// it. `stale_at` rows are deliberately absent (ADR-034), and so are models
+/// the platform's own pricing does not admit to the free pool.
+pub fn catalog_snapshot(conn: &Connection) -> std::collections::HashMap<String, Vec<String>> {
+    catalog_snapshot_evicted(conn, false, 0)
+}
+
+/// Seconds in the tail-eviction window (ADR-034).
+pub const CATALOG_TAIL_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// The published snapshot, optionally without the stale tail.
+///
+/// With `evict`, a model leaves the snapshot when its first observation and
+/// its last real upstream success (a `200` in `call_logs`) are both older than
+/// seven days. A fresh listing does not refresh the date: only a real call
+/// does. Curated and static registry rows never enter this table, so they are
+/// untouched. A failure of the eviction query (an old database without the
+/// journal) falls back to the full snapshot: hygiene must not cost the
+/// catalogue.
+pub fn catalog_snapshot_evicted(
+    conn: &Connection,
+    evict: bool,
+    now_unix: i64,
+) -> std::collections::HashMap<String, Vec<String>> {
+    let mut snapshot: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if !evict {
+        return catalog_snapshot_all(conn);
+    }
+    let cutoff = now_unix.saturating_sub(CATALOG_TAIL_TTL_SECS);
+    let Ok(mut statement) = conn.prepare(
+        "SELECT DISTINCT pc.provider, pc.model_id
+           FROM provider_catalog pc
+          WHERE pc.stale_at IS NULL AND pc.admitted = 1
+            AND (
+              pc.first_seen_unix = 0
+              OR pc.first_seen_unix >= ?1
+              OR EXISTS (
+                SELECT 1 FROM call_logs cl
+                 WHERE cl.provider = pc.provider
+                   AND cl.model = pc.model_id
+                   AND cl.status = 200
+                   AND cl.timestamp >= datetime('now', '-7 days')
+              )
+            )
+          ORDER BY pc.provider, pc.model_id",
+    ) else {
+        return catalog_snapshot_all(conn);
+    };
+    let rows = statement.query_map(params![cutoff], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    });
+    match rows {
+        Ok(rows) => {
+            for (provider, model) in rows.flatten() {
+                snapshot.entry(provider).or_default().push(model);
+            }
+            snapshot
+        }
+        Err(_) => catalog_snapshot_all(conn),
+    }
+}
+
+/// Every fresh, admitted model, with no time-based eviction.
+fn catalog_snapshot_all(conn: &Connection) -> std::collections::HashMap<String, Vec<String>> {
+    let mut snapshot: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let Ok(mut statement) = conn.prepare(
+        "SELECT DISTINCT provider, model_id FROM provider_catalog
+          WHERE stale_at IS NULL AND admitted = 1
+          ORDER BY provider, model_id",
+    ) else {
+        return snapshot;
+    };
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    });
+    if let Ok(rows) = rows {
+        for (provider, model) in rows.flatten() {
+            snapshot.entry(provider).or_default().push(model);
+        }
+    }
+    snapshot
 }
 
 /// Read the whole catalogue.
@@ -1117,6 +1361,17 @@ pub struct ConnectionMetaPatch {
     pub name: Option<String>,
     pub is_active: Option<bool>,
     pub priority: Option<i64>,
+    /// Already-encrypted proxy URL to store.
+    ///
+    /// The repository never sees the plaintext: encryption is the gateway's
+    /// job, the same one it does for tokens.
+    pub proxy_url: Option<String>,
+    /// Remove the stored proxy URL (and let the row go direct).
+    pub clear_proxy: bool,
+    /// Toggle the stored proxy without deleting it.
+    pub proxy_enabled: Option<bool>,
+    /// Non-secret JSON sidecar (masked proxy summary, account id).
+    pub provider_specific_data: Option<String>,
 }
 
 /// Update connection metadata. Returns the updated row, or `None` when `id`
@@ -1136,10 +1391,29 @@ pub fn update_connection_meta(
     let name = patch.name.clone().or(current.name);
     let is_active = patch.is_active.unwrap_or(current.is_active);
     let priority = patch.priority.unwrap_or(current.priority);
+    let proxy_url = if patch.clear_proxy {
+        None
+    } else {
+        patch.proxy_url.clone().or(current.proxy_url)
+    };
+    let proxy_enabled = patch.proxy_enabled.unwrap_or(current.proxy_enabled);
+    let provider_specific_data = patch
+        .provider_specific_data
+        .clone()
+        .or(current.provider_specific_data);
     conn.execute(
         "UPDATE provider_connections SET name = ?1, is_active = ?2, priority = ?3, \
-         updated_at = datetime('now') WHERE id = ?4",
-        params![name, i64::from(is_active), priority, id],
+         proxy_url = ?4, proxy_enabled = ?5, provider_specific_data = ?6, \
+         updated_at = datetime('now') WHERE id = ?7",
+        params![
+            name,
+            i64::from(is_active),
+            priority,
+            proxy_url,
+            i64::from(proxy_enabled),
+            provider_specific_data,
+            id
+        ],
     )?;
     get_connection(conn, id)
 }
@@ -1181,6 +1455,8 @@ pub struct ConnectionSummary {
     pub id: String,
     pub provider: String,
     pub name: Option<String>,
+    /// Account email recorded at login (OAuth rows; never a secret).
+    pub email: Option<String>,
     pub auth_type: Option<String>,
     pub is_active: bool,
     pub priority: i64,
@@ -1189,13 +1465,20 @@ pub struct ConnectionSummary {
     pub last_error: Option<String>,
     /// Whether the row carries a usable secret (never the secret itself).
     pub has_credential: bool,
+    /// Whether a pinned egress URL is stored (never the URL itself).
+    pub has_proxy: bool,
+    /// Whether the stored egress is in force.
+    pub proxy_enabled: bool,
+    /// Non-secret JSON sidecar (account id, masked proxy summary).
+    pub provider_specific_data: Option<String>,
 }
 
 /// List every connection, active first, for the admin UI.
 pub fn list_connections(conn: &Connection) -> Result<Vec<ConnectionSummary>> {
     let mut statement = conn.prepare(
-        "SELECT id, provider, name, auth_type, is_active, priority, expires_at, \
-                test_status, last_error, access_token, api_key \
+        "SELECT id, provider, name, email, auth_type, is_active, priority, \
+                expires_at, test_status, last_error, access_token, api_key, \
+                proxy_url, proxy_enabled, provider_specific_data \
          FROM provider_connections ORDER BY is_active DESC, provider ASC, priority DESC",
     )?;
     let rows = statement.query_map([], |row| {
@@ -1209,6 +1492,7 @@ pub fn list_connections(conn: &Connection) -> Result<Vec<ConnectionSummary>> {
             id: row.get("id")?,
             provider: row.get("provider")?,
             name: row.get("name")?,
+            email: row.get("email")?,
             auth_type: row.get("auth_type")?,
             is_active: row.get::<_, Option<i64>>("is_active")?.unwrap_or(0) != 0,
             priority: row.get::<_, Option<i64>>("priority")?.unwrap_or(0),
@@ -1216,6 +1500,11 @@ pub fn list_connections(conn: &Connection) -> Result<Vec<ConnectionSummary>> {
             test_status: row.get("test_status")?,
             last_error: row.get("last_error")?,
             has_credential,
+            has_proxy: row
+                .get::<_, Option<String>>("proxy_url")?
+                .is_some_and(|url| !url.trim().is_empty()),
+            proxy_enabled: row.get::<_, Option<i64>>("proxy_enabled")?.unwrap_or(1) != 0,
+            provider_specific_data: row.get("provider_specific_data")?,
         })
     })?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
@@ -1586,8 +1875,69 @@ mod tests {
             refresh_token: Some("ref".to_string()),
             expires_at: None,
             api_key: None,
+            proxy_url: None,
+            proxy_enabled: true,
             provider_specific_data: None,
         }
+    }
+
+    #[test]
+    fn connection_proxy_round_trips_and_patches() {
+        let db = migrated();
+        let guard = db.connection();
+        let mut row = sample_connection("proxy-row");
+        row.proxy_url = Some("enc:v1:proxy-ciphertext".to_string());
+        upsert_connection(&guard, &row).unwrap();
+
+        let loaded = get_connection(&guard, "proxy-row").unwrap().unwrap();
+        assert_eq!(loaded.proxy_url.as_deref(), Some("enc:v1:proxy-ciphertext"));
+        assert!(loaded.proxy_enabled);
+
+        // Toggle without deleting the stored URL.
+        let patch = ConnectionMetaPatch {
+            proxy_enabled: Some(false),
+            ..Default::default()
+        };
+        let updated = update_connection_meta(&guard, "proxy-row", &patch)
+            .unwrap()
+            .unwrap();
+        assert!(!updated.proxy_enabled);
+        assert!(updated.proxy_url.is_some());
+
+        // Clear removes it entirely.
+        let patch = ConnectionMetaPatch {
+            clear_proxy: true,
+            ..Default::default()
+        };
+        let updated = update_connection_meta(&guard, "proxy-row", &patch)
+            .unwrap()
+            .unwrap();
+        assert!(updated.proxy_url.is_none());
+
+        let summaries = list_connections(&guard).unwrap();
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.id == "proxy-row")
+            .unwrap();
+        assert!(!summary.has_proxy);
+    }
+
+    #[test]
+    fn connection_proxy_is_visible_to_the_summary() {
+        let db = migrated();
+        let guard = db.connection();
+        let mut row = sample_connection("proxy-visible");
+        row.proxy_url = Some("enc:v1:ciphertext".to_string());
+        upsert_connection(&guard, &row).unwrap();
+
+        let summaries = list_connections(&guard).unwrap();
+        let summary = summaries
+            .iter()
+            .find(|summary| summary.id == "proxy-visible")
+            .unwrap();
+        assert!(summary.has_proxy);
+        assert!(summary.proxy_enabled);
+        assert!(summary.provider_specific_data.is_none());
     }
 
     #[test]

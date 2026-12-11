@@ -47,6 +47,41 @@ pub fn is_auto_model(model: &str) -> bool {
     model == "heterion-router/auto" || model == "auto"
 }
 
+/// Whether a base URL points at this machine.
+///
+/// The local reserve is keyless *and* loopback: a keyless web executor is
+/// still a third-party area and must never be treated as the machine's own.
+fn is_loopback_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// The tenant a request is scoped to (its api key id, or anonymous).
+fn tenant_of(request: &ChatCompletionRequest) -> &str {
+    request
+        .extra
+        .get(crate::sticky::STICKY_TENANT_FIELD)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("anonymous")
+}
+
+/// Sort scored candidates by what they are worth right now.
+fn sort_by_effective<T>(rows: &mut [Scored<T>]) {
+    rows.sort_by(|a, b| {
+        b.effective
+            .partial_cmp(&a.effective)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
 /// Everything one request needs before the first attempt.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -56,6 +91,11 @@ pub struct Plan {
     pub steps: Vec<(String, String)>,
     /// Combo the request is served through, when it is served through one.
     pub combo_name: Option<String>,
+    /// The conversation binding this plan was built for (ADR-033).
+    ///
+    /// Present only for an `auto` plan with the sticky layer attached; a
+    /// direct call or an explicit combo never carries one.
+    pub sticky: Option<crate::sticky::StickyTicket>,
 }
 
 /// Candidate specification for Switchyard dynamic auto-routing.
@@ -307,7 +347,15 @@ pub struct RoutingBackend {
     /// and the registry has never heard of is reachable through `auto` — but
     /// only as an unverified tail candidate, so a model that answers `404`
     /// cannot push a model we know works out of the head of the ladder.
-    catalog: Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>,
+    catalog: Arc<crate::catalog::CatalogState>,
+    /// The no-charge admission for `auto` (ADR-035).
+    ///
+    /// `None` until the running gateway attaches it: synthetic test backends
+    /// cannot bill anyone, while live traffic must never leave without the
+    /// evidence check. `main` attaches it before serving.
+    free_gate: Option<crate::free_routes::FreeGate>,
+    /// Conversation bindings (ADR-033); absent when the layer is off.
+    sticky: Option<Arc<crate::sticky::StickyStore>>,
 }
 
 /// The ladder's class as a number: the lower the class, the cheaper the model.
@@ -352,8 +400,11 @@ fn is_backend_outage(error: &GatewayError) -> bool {
             // exhausted credentials): the backend is unreachable.
             None => true,
         },
-        // Nothing-to-serve is a routing outcome, not a backend fault.
-        GatewayError::UnknownModel(_) | GatewayError::InvalidRequest(_) => false,
+        // Nothing-to-serve is a routing outcome, not a backend fault, and a
+        // dead proxy says nothing about the provider behind it.
+        GatewayError::UnknownModel(_)
+        | GatewayError::InvalidRequest(_)
+        | GatewayError::Egress(_) => false,
     }
 }
 
@@ -469,6 +520,15 @@ fn attempt(
     attempt.model = model.to_string();
     attempt.extra.remove(ATTRIBUTION_TOKEN);
     for field in OPENAI_ONLY_FIELDS {
+        attempt.extra.remove(field);
+    }
+    // The conversation identity is the gateway's business: it must never
+    // reach an upstream, and strict validators reject unknown fields.
+    for field in [
+        crate::sticky::STICKY_SESSION_FIELD,
+        crate::sticky::STICKY_TENANT_FIELD,
+        "conversation_id",
+    ] {
         attempt.extra.remove(field);
     }
     // Strict validators (Mistral) reject the whole request over this field.
@@ -958,7 +1018,9 @@ impl RoutingBackend {
             failed_attempts: Arc::new(Mutex::new(Vec::new())),
             cooldowns: Arc::new(ProviderCooldownSet::new()),
             quality_tracker: Arc::new(ModelQualityTracker::new()),
-            catalog: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            catalog: Arc::new(crate::catalog::CatalogState::new()),
+            free_gate: None,
+            sticky: None,
         }
     }
 
@@ -970,16 +1032,53 @@ impl RoutingBackend {
         mut self,
         cache: Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>,
     ) -> Self {
-        self.catalog = cache;
+        // Compatibility path for embedders and tests: the map is published
+        // once as generation 1. The running gateway shares a `CatalogState`
+        // instead, so a sync can publish a newer generation in place.
+        let models = cache.read().map(|guard| guard.clone()).unwrap_or_default();
+        self.catalog = Arc::new(crate::catalog::CatalogState::new());
+        self.catalog.publish(models);
         self
+    }
+
+    /// Share the live catalogue state with the sync pass (ADR-034).
+    pub fn with_catalog_state(mut self, state: Arc<crate::catalog::CatalogState>) -> Self {
+        self.catalog = state;
+        self
+    }
+
+    /// Enforce the no-charge admission for `auto` (ADR-035).
+    ///
+    /// The evidence check covers the curated ladder, the registry tail, the
+    /// measured catalogue and the vision relay alike; direct calls and
+    /// explicit combos keep their own contract.
+    pub fn with_free_gate(mut self, gate: crate::free_routes::FreeGate) -> Self {
+        self.free_gate = Some(gate);
+        self
+    }
+
+    /// Attach the conversation stickiness layer (ADR-033).
+    pub fn with_sticky(mut self, store: Arc<crate::sticky::StickyStore>) -> Self {
+        self.sticky = Some(store);
+        self
+    }
+
+    /// Clear conversation bindings (all tenants, or one). Returns the count.
+    pub fn reset_sticky(&self, tenant: Option<&str>) -> usize {
+        self.sticky
+            .as_ref()
+            .map(|store| store.reset(tenant))
+            .unwrap_or(0)
+    }
+
+    /// Whether the sticky layer is attached (diagnostics and tests).
+    pub fn sticky_enabled(&self) -> bool {
+        self.sticky.is_some()
     }
 
     /// The measured catalogue: provider → the model ids it published.
     pub fn catalog(&self) -> HashMap<String, Vec<String>> {
-        self.catalog
-            .read()
-            .map(|cache| cache.clone())
-            .unwrap_or_default()
+        self.catalog.snapshot().models.clone()
     }
 
     /// Attach a database + registry for combo-name expansion.
@@ -1222,6 +1321,7 @@ impl RoutingBackend {
             config: ComboConfig::default(),
             steps: self.prefix_plan(model),
             combo_name: None,
+            sticky: None,
         };
 
         // `provider/model` ids map straight to a provider backend, which is
@@ -1240,6 +1340,7 @@ impl RoutingBackend {
                     config: ComboConfig::default(),
                     steps: vec![(provider.to_string(), rest.to_string())],
                     combo_name: None,
+                    sticky: None,
                 });
             }
         }
@@ -1265,12 +1366,14 @@ impl RoutingBackend {
                 config,
                 steps: self.prefix_plan(model),
                 combo_name: None,
+                sticky: None,
             });
         }
         Ok(Plan {
             config,
             steps: self.spread_combo(weighted, request),
             combo_name: Some(model.to_string()),
+            sticky: None,
         })
     }
 
@@ -1375,11 +1478,14 @@ impl RoutingBackend {
         // the registry has never heard of is still reachable through `auto` —
         // as an unverified tail candidate, so a model that answers `404`
         // cannot push a model we know works out of the head of the ladder.
-        for (provider, models) in self.catalog() {
-            if !self.backends.contains_key(&provider) {
+        // One plan reads one immutable snapshot, so a publish cannot change
+        // the pool halfway through the evaluation (ADR-034).
+        let snapshot = self.catalog.snapshot();
+        for (provider, models) in &snapshot.models {
+            if !self.backends.contains_key(provider) {
                 continue;
             }
-            let web_executor = self.is_web_executor(&provider);
+            let web_executor = self.is_web_executor(provider);
             let mut added = 0usize;
             for model in models {
                 if added >= CATALOG_TAIL_LIMIT {
@@ -1395,8 +1501,8 @@ impl RoutingBackend {
                     provider: provider.clone(),
                     model: model.clone(),
                     base_priority: self.base_priority_for(
-                        &provider,
-                        &model,
+                        provider,
+                        model,
                         AUTO_TAIL_BASE_PRIORITY,
                         false,
                     ),
@@ -1501,7 +1607,11 @@ impl RoutingBackend {
     /// at least. The virtual aliases (`auto`, `auto:free`) are routers that
     /// pick a model per request, and the platform refuses an image for some
     /// of them — they are not describers.
-    fn vision_describers(&self, exclude: Option<(&str, &str)>) -> Vec<(String, String)> {
+    fn vision_describers(
+        &self,
+        exclude: Option<(&str, &str)>,
+        admission: Option<&crate::free_routes::FreeAdmission>,
+    ) -> Vec<(String, String)> {
         let mut proven: Vec<((String, String), (u8, f64))> = Vec::new();
         let mut unproven: Vec<((String, String), (u8, f64))> = Vec::new();
         for candidate in self.auto_pool() {
@@ -1513,6 +1623,24 @@ impl RoutingBackend {
                 && candidate.model == model
             {
                 continue;
+            }
+            // The relay is a child upstream of Auto: a describer without a
+            // no-charge proof must not be borrowed either (ADR-035).
+            if let Some(gate) = self.free_gate.as_ref() {
+                let connections = admission
+                    .map(|admission| admission.connections(&candidate.provider))
+                    .unwrap_or(&[]);
+                if gate
+                    .verdict(
+                        &candidate.provider,
+                        &candidate.model,
+                        self.registry.as_deref(),
+                        connections,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
             }
             let spec = self.spec_for(&candidate.provider, &candidate.model);
             if !spec.supports_vision || spec.context_window < MIN_MODEL_WINDOW {
@@ -1570,8 +1698,11 @@ impl RoutingBackend {
         if !blind && !self.vision_saving {
             return None;
         }
-        let describers =
-            self.vision_describers(Some((target_provider.as_str(), target_model.as_str())));
+        let admission = self.free_admission();
+        let describers = self.vision_describers(
+            Some((target_provider.as_str(), target_model.as_str())),
+            admission.as_ref(),
+        );
         if describers.is_empty() {
             tracing::debug!(
                 target = %target_model,
@@ -1778,13 +1909,51 @@ impl RoutingBackend {
             .is_some_and(|executor| executor == "web")
     }
 
+    /// Whether this provider is the machine's own model server: keyless and
+    /// bound to a loopback address.
+    ///
+    /// The local reserve cannot bill anyone, so `auto` keeps it out of the
+    /// cloud ladder: it is the last group of the plan, and one of the 24
+    /// attempts is held for it when it can answer (plan 2026-12, R0).
+    fn is_local_reserve_provider(&self, provider: &str) -> bool {
+        let Some(registry) = self.registry.as_ref() else {
+            return false;
+        };
+        let Some(entry) = registry.get(provider) else {
+            return false;
+        };
+        entry.auth_type.as_deref() == Some("none")
+            && entry.base_url.as_deref().is_some_and(is_loopback_url)
+    }
+
+    /// The admission snapshot `auto` judges against, taken once per plan or
+    /// relay so one request does not query the connection table per candidate.
+    fn free_admission(&self) -> Option<crate::free_routes::FreeAdmission> {
+        self.free_gate
+            .as_ref()
+            .map(|_| crate::free_routes::FreeAdmission::snapshot(self.db.as_deref()))
+    }
+
+    /// Split the scored pool into the cloud ladder and the local reserve.
+    fn split_off_reserve<T>(
+        &self,
+        scored: Vec<Scored<T>>,
+        provider_of: impl Fn(&T) -> &str,
+    ) -> (Vec<Scored<T>>, Vec<Scored<T>>) {
+        scored
+            .into_iter()
+            .partition(|row| !self.is_local_reserve_provider(provider_of(&row.item)))
+    }
+
     /// Build a dynamic Switchyard candidate plan with deterministic time injection.
     pub fn auto_plan_at(&self, request: &ChatCompletionRequest, now: Instant) -> Plan {
         let inspection = crate::inspector::inspect_request(request);
+        let admission = self.free_admission();
         let mut scored_candidates: Vec<Scored<(String, String)>> = Vec::new();
 
         for candidate in self.auto_pool() {
-            let row = self.evaluate_candidate(&candidate, request, &inspection, now);
+            let row =
+                self.evaluate_candidate(&candidate, request, &inspection, now, admission.as_ref());
             if row.excluded.is_empty() && row.effective > 0.0 {
                 let tier = self.spec_for(&row.provider, &row.model).tier;
                 scored_candidates.push(Scored {
@@ -1797,27 +1966,45 @@ impl RoutingBackend {
             }
         }
 
-        // Sort by effective priority descending
-        scored_candidates.sort_by(|a, b| {
-            b.effective
-                .partial_cmp(&a.effective)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        // The local reserve is a fallback, not a rung: it goes after every
+        // cloud candidate whatever its priority, and it does not take part in
+        // the head spread (plan 2026-12, R0).
+        let (mut main, mut reserve) =
+            self.split_off_reserve(scored_candidates, |item| item.0.as_str());
+        sort_by_effective(&mut main);
+        sort_by_effective(&mut reserve);
 
         // The head of the ladder is shared by the models of its own class, so
         // one model does not burn the quota of the account while its
         // siblings stand idle.
-        let scored_candidates = self.spread_head(scored_candidates, request);
+        let mut scored_candidates = self.spread_head(main, request);
+        scored_candidates.extend(reserve);
 
-        let steps: Vec<(String, String)> = scored_candidates
+        let mut steps: Vec<(String, String)> = scored_candidates
             .into_iter()
             .map(|candidate| candidate.item)
             .collect();
+
+        // The conversation preference is applied last, on a plan that already
+        // passed admission, health, capabilities and the reserve split: it
+        // can only reorder what is allowed to serve (ADR-033).
+        let mut sticky = None;
+        if self.rotation
+            && let Some(store) = self.sticky.as_ref()
+            && let Some(ticket) =
+                store.ticket(request, tenant_of(request), crate::sticky::unix_now())
+        {
+            store.reorder(&ticket, &mut steps, |provider| {
+                self.is_local_reserve_provider(provider)
+            });
+            sticky = Some(ticket);
+        }
 
         Plan {
             config: ComboConfig::default(),
             steps,
             combo_name: Some(AUTO_COMBO_NAME.to_string()),
+            sticky,
         }
     }
 
@@ -1891,11 +2078,18 @@ impl RoutingBackend {
     pub fn auto_plan_debug(&self, request: &ChatCompletionRequest) -> Vec<PlanCandidate> {
         let inspection = crate::inspector::inspect_request(request);
         let now = Instant::now();
-        let mut rows: Vec<Scored<PlanCandidate>> = self
+        let admission = self.free_admission();
+        let rows: Vec<Scored<PlanCandidate>> = self
             .auto_pool()
             .iter()
             .map(|candidate| {
-                let row = self.evaluate_candidate(candidate, request, &inspection, now);
+                let row = self.evaluate_candidate(
+                    candidate,
+                    request,
+                    &inspection,
+                    now,
+                    admission.as_ref(),
+                );
                 Scored {
                     tier: self.spec_for(&row.provider, &row.model).tier,
                     cooling: row.soft_cooldown < 1.0,
@@ -1905,17 +2099,14 @@ impl RoutingBackend {
                 }
             })
             .collect();
-        rows.sort_by(|a, b| {
-            b.effective
-                .partial_cmp(&a.effective)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        let (mut main, mut reserve) = self.split_off_reserve(rows, |row| row.provider.as_str());
+        sort_by_effective(&mut main);
+        sort_by_effective(&mut reserve);
         // The same spread the plan uses, so the debug view and the plan do
         // not disagree about who answers.
-        self.spread_head(rows, request)
-            .into_iter()
-            .map(|row| row.item)
-            .collect()
+        let mut ordered = self.spread_head(main, request);
+        ordered.extend(reserve);
+        ordered.into_iter().map(|row| row.item).collect()
     }
 
     /// Score one candidate of the pool — or say why it cannot be scored.
@@ -1928,6 +2119,7 @@ impl RoutingBackend {
         request: &ChatCompletionRequest,
         inspection: &crate::inspector::RequestInspection,
         now: Instant,
+        admission: Option<&crate::free_routes::FreeAdmission>,
     ) -> PlanCandidate {
         let mut row = PlanCandidate {
             provider: candidate.provider.clone(),
@@ -1944,6 +2136,25 @@ impl RoutingBackend {
         if !self.backends.contains_key(&candidate.provider) {
             row.excluded = "no_backend".to_string();
             return row;
+        }
+
+        // 2. No-charge admission (ADR-035): a route without valid evidence
+        // never enters the plan, whatever its capabilities are. This one
+        // choke point covers the curated ladder, the registry tail and the
+        // measured catalogue; the vision relay checks the same verdict.
+        if let Some(gate) = self.free_gate.as_ref() {
+            let connections = admission
+                .map(|admission| admission.connections(&candidate.provider))
+                .unwrap_or(&[]);
+            if let Err(refusal) = gate.verdict(
+                &candidate.provider,
+                &candidate.model,
+                self.registry.as_deref(),
+                connections,
+            ) {
+                row.excluded = refusal.reason().to_string();
+                return row;
+            }
         }
 
         // 2. Load model spec
@@ -2083,6 +2294,7 @@ impl ChatBackend for RoutingBackend {
             config,
             steps: plan,
             combo_name,
+            sticky: plan_sticky,
         } = self.resolve(&model, &request)?;
         // A model that cannot see the picture is served through a borrowed
         // description of it. The relay borrows one backend directly, so it
@@ -2105,14 +2317,39 @@ impl ChatBackend for RoutingBackend {
         let mut cooled = false;
         // The unified pool holds the whole live catalogue; the budget keeps a
         // request from walking every dead model in it one by one.
-        let attempt_budget = if combo_name.as_deref() == Some(AUTO_COMBO_NAME) {
-            AUTO_MAX_ATTEMPTS
+        //
+        // The local reserve is not a rung of that pool: when one can answer,
+        // the pool keeps AUTO_MAX_ATTEMPTS - 1 attempts and the reserve keeps
+        // the last one, so a long dead tail cannot crowd the machine's own
+        // model out of the budget (plan 2026-12, R0).
+        let is_auto = combo_name.as_deref() == Some(AUTO_COMBO_NAME);
+        let reserve_in_plan = is_auto
+            && plan
+                .iter()
+                .any(|(name, _)| self.is_local_reserve_provider(name));
+        let main_budget = if is_auto {
+            if reserve_in_plan {
+                AUTO_MAX_ATTEMPTS - 1
+            } else {
+                AUTO_MAX_ATTEMPTS
+            }
         } else {
             usize::MAX
         };
-        let mut attempts = 0usize;
+        let mut main_attempts = 0usize;
+        let mut reserve_attempts = 0usize;
 
         'candidates: for (name, target_model) in &plan {
+            // A spent pool does not keep walking its dead tail: the remaining
+            // attempt belongs to the local reserve, which stands last.
+            let is_reserve = is_auto && self.is_local_reserve_provider(name);
+            if is_reserve {
+                if reserve_attempts >= 1 {
+                    continue;
+                }
+            } else if main_attempts >= main_budget {
+                continue;
+            }
             // The cooldown and the probation steer the *ladder*: they decide
             // which candidate to try next. The direct `provider/model` path is
             // left alone on purpose — a client that asked for one model by id
@@ -2239,7 +2476,11 @@ impl ChatBackend for RoutingBackend {
                 let Some(backend) = self.backends.get(name) else {
                     break;
                 };
-                attempts += 1;
+                if is_reserve {
+                    reserve_attempts += 1;
+                } else {
+                    main_attempts += 1;
+                }
                 let attempt_started = std::time::Instant::now();
                 match backend.complete(attempt_request.clone()).await {
                     Ok(response) => {
@@ -2273,7 +2514,17 @@ impl ChatBackend for RoutingBackend {
                             );
                             // Don't attribute — we're failing over.
                             last_error = Some(validation_error);
-                            if attempts >= attempt_budget {
+                            if is_reserve {
+                                // The reserve had its one attempt; nothing
+                                // stands after it.
+                                break 'candidates;
+                            }
+                            if main_attempts >= main_budget {
+                                if reserve_in_plan && reserve_attempts == 0 {
+                                    // The reserve keeps the last slot: leave
+                                    // the retry loop and walk to it.
+                                    break;
+                                }
                                 break 'candidates;
                             }
                             break;
@@ -2289,6 +2540,13 @@ impl ChatBackend for RoutingBackend {
                             tokens_compressed,
                             Some(target_model),
                         );
+                        // The upstream answered: bind the conversation to the
+                        // candidate that actually served it (ADR-033).
+                        if let Some(ticket) = plan_sticky.as_ref()
+                            && let Some(store) = self.sticky.as_ref()
+                        {
+                            store.rebind(ticket, name, target_model, crate::sticky::unix_now());
+                        }
                         return Ok(response);
                     }
                     Err(error) => {
@@ -2368,7 +2626,17 @@ impl ChatBackend for RoutingBackend {
                         );
                         let transient = Self::is_transient(&error);
                         last_error = Some(error);
-                        if attempts >= attempt_budget {
+                        if is_reserve {
+                            // The reserve had its one attempt; nothing stands
+                            // after it.
+                            break 'candidates;
+                        }
+                        if main_attempts >= main_budget {
+                            if reserve_in_plan && reserve_attempts == 0 {
+                                // The reserve keeps the last slot: leave the
+                                // retry loop and walk to it.
+                                break;
+                            }
                             break 'candidates;
                         }
                         if retry_count < config.max_retries && transient {
@@ -2414,6 +2682,7 @@ impl ChatBackend for RoutingBackend {
                 config,
                 steps: plan,
                 combo_name,
+                sticky: plan_sticky,
             } = match this.resolve(&model, &request) {
                 Ok(resolved) => resolved,
                 // Say the combo store is unavailable instead of streaming a
@@ -2431,15 +2700,35 @@ impl ChatBackend for RoutingBackend {
             let is_failover_plan = combo_name.is_some() || plan.len() > 1;
             let mut cooled = false;
             // Same budget as in `complete`: the pool is the whole catalogue,
-            // the request may not walk all of it.
-            let attempt_budget = if combo_name.as_deref() == Some(AUTO_COMBO_NAME) {
-                AUTO_MAX_ATTEMPTS
+            // the request may not walk all of it, and the local reserve keeps
+            // the last attempt when one can answer.
+            let is_auto = combo_name.as_deref() == Some(AUTO_COMBO_NAME);
+            let reserve_in_plan = is_auto
+                && plan
+                    .iter()
+                    .any(|(name, _)| this.is_local_reserve_provider(name));
+            let main_budget = if is_auto {
+                if reserve_in_plan {
+                    AUTO_MAX_ATTEMPTS - 1
+                } else {
+                    AUTO_MAX_ATTEMPTS
+                }
             } else {
                 usize::MAX
             };
-            let mut attempts = 0usize;
+            let mut main_attempts = 0usize;
+            let mut reserve_attempts = 0usize;
 
             'candidates: for (name, target_model) in &plan {
+                // A spent pool does not keep walking its dead tail.
+                let is_reserve = is_auto && this.is_local_reserve_provider(name);
+                if is_reserve {
+                    if reserve_attempts >= 1 {
+                        continue;
+                    }
+                } else if main_attempts >= main_budget {
+                    continue;
+                }
                 // Same rule as in `complete`: the cooldown and the probation
                 // steer the ladder, not the direct `provider/model` path.
                 if is_failover_plan {
@@ -2554,7 +2843,11 @@ impl ChatBackend for RoutingBackend {
                     let Some(backend) = this.backends.get(name).cloned() else {
                         break;
                     };
-                    attempts += 1;
+                    if is_reserve {
+                        reserve_attempts += 1;
+                    } else {
+                        main_attempts += 1;
+                    }
                     let attempt_started = std::time::Instant::now();
                     let mut stream = backend.stream(attempt_request.clone());
 
@@ -2579,6 +2872,13 @@ impl ChatBackend for RoutingBackend {
                                 if tx.send(item).await.is_err() {
                                     return;
                                 }
+                            }
+                            // A terminal SSE frame: the conversation keeps
+                            // the candidate that streamed it (ADR-033).
+                            if let Some(ticket) = plan_sticky.as_ref()
+                                && let Some(store) = this.sticky.as_ref()
+                            {
+                                store.rebind(ticket, name, target_model, crate::sticky::unix_now());
                             }
                             return;
                         }
@@ -2647,7 +2947,17 @@ impl ChatBackend for RoutingBackend {
                             );
                             let transient = Self::is_transient(&error);
                             last_error = Some(error);
-                            if attempts >= attempt_budget {
+                            if is_reserve {
+                                // The reserve had its one attempt; nothing
+                                // stands after it.
+                                break 'candidates;
+                            }
+                            if main_attempts >= main_budget {
+                                if reserve_in_plan && reserve_attempts == 0 {
+                                    // The reserve keeps the last slot: leave
+                                    // the retry loop and walk to it.
+                                    break;
+                                }
                                 break 'candidates;
                             }
                             if retry_count < config.max_retries && transient {
@@ -2844,6 +3154,10 @@ mod tests {
         )));
         assert!(!is_backend_outage(&GatewayError::InvalidRequest(
             "messages is empty".to_string()
+        )));
+        // A dead proxy says nothing about the provider behind it.
+        assert!(!is_backend_outage(&GatewayError::Egress(
+            "proxy refused the CONNECT".to_string()
         )));
     }
 
@@ -3138,6 +3452,8 @@ mod tests {
                 refresh_token: None,
                 expires_at: None,
                 api_key: Some(format!("secret-for-{id}")),
+                proxy_url: None,
+                proxy_enabled: true,
                 provider_specific_data: None,
             },
         )

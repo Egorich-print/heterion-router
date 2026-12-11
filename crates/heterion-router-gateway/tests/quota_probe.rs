@@ -70,6 +70,7 @@ async fn a_platform_that_refuses_a_tiny_budget_is_probed_again() {
             model: Some("registry-model".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -133,6 +134,7 @@ async fn a_probe_falls_back_to_a_model_the_platform_still_lists() {
             model: Some("registry-model".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -173,6 +175,7 @@ async fn a_refusal_about_neither_stays_unknown() {
             model: Some("registry-model".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -240,6 +243,7 @@ async fn a_model_the_key_may_not_use_does_not_end_the_measurement() {
             model: Some("registry-model".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -307,6 +311,7 @@ async fn a_model_without_a_worker_is_probed_with_another_one() {
             model: Some("registry-model".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -373,6 +378,7 @@ async fn a_bare_404_means_the_model_is_not_there() {
             model: Some("registry-model".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -441,6 +447,7 @@ async fn a_model_that_is_not_a_chat_model_does_not_end_the_measurement() {
             model: Some("registry-model".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )

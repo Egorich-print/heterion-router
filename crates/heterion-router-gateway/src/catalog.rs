@@ -11,6 +11,51 @@
 
 use serde_json::Value;
 
+/// The immutable catalogue `auto` is planned against.
+///
+/// A plan reads one snapshot and one generation; a commit publishes a new
+/// snapshot atomically, so a request never sees half of a measurement and a
+/// manual sync takes effect without a restart (ADR-034).
+#[derive(Debug, Clone, Default)]
+pub struct CatalogSnapshot {
+    /// Increases with every publish; a plan is reproducible for one value.
+    pub generation: u64,
+    /// Provider → the fresh, admitted model ids it published.
+    pub models: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// Shared handle to the current snapshot.
+#[derive(Debug, Default)]
+pub struct CatalogState {
+    inner: std::sync::RwLock<std::sync::Arc<CatalogSnapshot>>,
+}
+
+impl CatalogState {
+    /// An empty snapshot (generation 0): nothing admitted yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The snapshot a plan must read once and use throughout.
+    pub fn snapshot(&self) -> std::sync::Arc<CatalogSnapshot> {
+        match self.inner.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Publish a complete snapshot; returns its generation.
+    pub fn publish(&self, models: std::collections::HashMap<String, Vec<String>>) -> u64 {
+        let mut guard = match self.inner.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let generation = guard.generation + 1;
+        *guard = std::sync::Arc::new(CatalogSnapshot { generation, models });
+        generation
+    }
+}
+
 /// One model a platform lists.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogModel {
@@ -98,6 +143,24 @@ pub fn models_url(format: Option<&str>, base_url: &str) -> Option<String> {
 /// that is parsed strictly would report "no models" for a platform that
 /// listed a hundred.
 pub fn parse_catalog(body: &str) -> Vec<CatalogModel> {
+    parse_catalog_with(body, |_| true)
+}
+
+/// The Codex catalogue: only the entries the platform marks visible.
+///
+/// Keeping this filter out of the generic parser matters: another platform may
+/// publish a `visibility` field with its own vocabulary, and silently dropping
+/// its models would be a regression no measurement asked for.
+pub fn parse_codex_catalog(body: &str) -> Vec<CatalogModel> {
+    parse_catalog_with(body, |entry| {
+        entry
+            .get("visibility")
+            .and_then(Value::as_str)
+            .is_none_or(|visibility| visibility == "list")
+    })
+}
+
+fn parse_catalog_with(body: &str, keep: impl Fn(&Value) -> bool) -> Vec<CatalogModel> {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return Vec::new();
     };
@@ -110,6 +173,7 @@ pub fn parse_catalog(body: &str) -> Vec<CatalogModel> {
 
     let mut models: Vec<CatalogModel> = entries
         .iter()
+        .filter(|entry| keep(entry))
         .filter_map(|entry| match entry {
             Value::String(id) => Some(CatalogModel {
                 id: id.clone(),
@@ -117,8 +181,10 @@ pub fn parse_catalog(body: &str) -> Vec<CatalogModel> {
                 cost_input: None,
             }),
             Value::Object(object) => {
+                // `slug` is the Codex catalogue's id (measured 2026-12-11).
                 let raw = object
                     .get("id")
+                    .or_else(|| object.get("slug"))
                     .or_else(|| object.get("name"))
                     .and_then(Value::as_str)?;
                 Some(CatalogModel {
@@ -126,6 +192,7 @@ pub fn parse_catalog(body: &str) -> Vec<CatalogModel> {
                     context_length: object
                         .get("context_length")
                         .or_else(|| object.get("context_window"))
+                        .or_else(|| object.get("max_context_window"))
                         .or_else(|| object.get("max_context_length"))
                         .and_then(Value::as_i64),
                     cost_input: input_price(object),
@@ -299,5 +366,22 @@ mod tests {
             vec![("x-goog-api-key".to_string(), "key-1".to_string())],
             "Gemini does not read a bearer token"
         );
+    }
+
+    /// The Codex catalogue names models by slug, publishes the context as
+    /// context_window or max_context_window, and marks internal builds with
+    /// visibility != "list".
+    #[test]
+    fn a_codex_catalogue_is_read_by_slug_and_visibility() {
+        let body = r#"{"models":[
+            {"slug":"gpt-6.2-sol","display_name":"GPT-6.2","visibility":"list","context_window":282000,"supported_reasoning_levels":["low","medium","high"]},
+            {"slug":"internal-hidden","visibility":"hidden"},
+            {"slug":"gpt-5.6-sol","visibility":"list","max_context_window":400000}
+        ]}"#;
+        let models = parse_codex_catalog(body);
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-5.6-sol", "gpt-6.2-sol"]);
+        assert_eq!(models[0].context_length, Some(400_000));
+        assert_eq!(models[1].context_length, Some(282_000));
     }
 }

@@ -17,6 +17,8 @@ pub mod catalog;
 pub mod claude;
 pub mod claude_endpoint;
 pub mod client_profile;
+pub mod codex;
+pub mod codex_login;
 pub mod combos;
 pub mod context_pruner;
 pub mod continuation;
@@ -25,11 +27,13 @@ pub mod credentials;
 pub mod developer_role;
 pub mod embeddings;
 pub mod exa;
+pub mod free_routes;
 pub mod gemini;
 pub mod grok_cli;
 pub mod guardrails;
 pub mod ids;
 pub mod inspector;
+pub mod loop_guard;
 pub mod model_spec;
 pub mod openai;
 pub mod placeholders;
@@ -44,6 +48,7 @@ pub mod responses;
 pub mod restart;
 pub mod routing;
 pub mod spread;
+pub mod sticky;
 pub mod trust;
 pub mod ui;
 pub mod usage_estimate;
@@ -240,6 +245,14 @@ pub struct AppState {
     pub(crate) prices: PriceTable,
     pub(crate) registry: Option<Arc<ProviderRegistry>>,
     pub(crate) backend_names: Vec<String>,
+    /// The live, immutable catalogue snapshot the router plans against.
+    ///
+    /// Shared with the sync pass, so a manual or background measurement
+    /// publishes a new generation without a restart (ADR-034).
+    pub(crate) catalog_state: Option<Arc<catalog::CatalogState>>,
+    /// The shared measurement coordinator: startup, manual sync and the
+    /// background probe loop coalesce through it (ADR-034).
+    pub(crate) sync_coordinator: Option<Arc<provider_sync::SyncCoordinator>>,
     /// The web providers the Camoufox driver has an adapter for.
     pub(crate) web_adapters: Vec<String>,
     pub(crate) data_dir: Option<std::path::PathBuf>,
@@ -264,6 +277,8 @@ pub struct AppState {
     /// with its own credential (the catalogue and the quota are only
     /// visible to a caller that carries the key).
     pub(crate) crypto: Option<Arc<heterion_router_crypto::FieldCrypto>>,
+    /// Pending Codex OAuth logins (one at a time).
+    pub(crate) codex_logins: Option<Arc<codex_login::CodexLoginManager>>,
 }
 
 /// Seconds since the unix epoch, or 0 when the clock is unavailable.
@@ -284,6 +299,8 @@ impl AppState {
             prices: PriceTable::with_defaults(),
             registry: None,
             backend_names: Vec::new(),
+            catalog_state: None,
+            sync_coordinator: None,
             web_adapters: Vec::new(),
             data_dir: None,
             ui_dir: None,
@@ -291,6 +308,7 @@ impl AppState {
             max_body_bytes: heterion_router_config::DEFAULT_MAX_BODY_BYTES,
             router: None,
             crypto: None,
+            codex_logins: None,
         }
     }
 
@@ -303,6 +321,8 @@ impl AppState {
             prices: PriceTable::with_defaults(),
             registry: None,
             backend_names: Vec::new(),
+            catalog_state: None,
+            sync_coordinator: None,
             web_adapters: Vec::new(),
             data_dir: None,
             ui_dir: None,
@@ -310,7 +330,14 @@ impl AppState {
             max_body_bytes: heterion_router_config::DEFAULT_MAX_BODY_BYTES,
             router: None,
             crypto: None,
+            codex_logins: None,
         }
+    }
+
+    /// Attach the Codex OAuth login manager.
+    pub fn with_codex_logins(mut self, manager: Arc<codex_login::CodexLoginManager>) -> Self {
+        self.codex_logins = Some(manager);
+        self
     }
 
     /// Attach the provider registry and the backend names left after
@@ -322,6 +349,21 @@ impl AppState {
     ) -> Self {
         self.registry = Some(registry);
         self.backend_names = backend_names;
+        self
+    }
+
+    /// Share the live catalogue snapshot with the sync pass (ADR-034).
+    pub fn with_catalog_state(mut self, state: Arc<catalog::CatalogState>) -> Self {
+        self.catalog_state = Some(state);
+        self
+    }
+
+    /// Share the measurement coordinator with the admin sync (ADR-034).
+    pub fn with_sync_coordinator(
+        mut self,
+        coordinator: Arc<provider_sync::SyncCoordinator>,
+    ) -> Self {
+        self.sync_coordinator = Some(coordinator);
         self
     }
 
@@ -417,6 +459,18 @@ pub fn build_router_with(state: AppState, cache_layer: cache::CacheLayer) -> Rou
             get(admin::connections).post(admin::create_connection),
         )
         .route("/api/connections/{id}", patch(admin::update_connection))
+        .route(
+            "/api/connections/oauth/codex/start",
+            post(admin::start_codex_login),
+        )
+        .route(
+            "/api/connections/oauth/codex/{login_id}",
+            get(admin::codex_login_status),
+        )
+        .route(
+            "/api/connections/oauth/codex/{login_id}/cancel",
+            post(admin::cancel_codex_login),
+        )
         .route("/api/providers", get(admin::providers))
         .route("/api/providers/{id}/probe", post(admin::probe_provider))
         .route("/api/providers/catalog", get(admin::provider_catalog))
@@ -424,6 +478,7 @@ pub fn build_router_with(state: AppState, cache_layer: cache::CacheLayer) -> Rou
         .route("/api/providers/sync", post(admin::sync_providers))
         .route("/api/providers/{id}/sync", post(admin::sync_provider))
         .route("/api/routing/plan", get(admin::routing_plan))
+        .route("/api/router/sticky/reset", post(admin::reset_sticky))
         .route("/api/usage", get(admin::usage))
         .route("/api/logs", get(admin::logs))
         .route("/api/logs/app", get(admin::logs_app))
@@ -633,14 +688,68 @@ async fn list_models(State(state): State<AppState>, _auth: Authenticated) -> imp
 
     Json(json!({ "object": "list", "data": data }))
 }
+/// Stamp the conversation identity the sticky layer may use (ADR-033).
+///
+/// Allow-listed incoming headers first, then the explicit body field. The
+/// tenant is the authenticated key id (or anonymous); both values ride in
+/// private request fields and are stripped before any upstream call.
+fn stamp_sticky_identity(
+    request: &mut ChatCompletionRequest,
+    headers: &axum::http::HeaderMap,
+    auth: &Authenticated,
+) {
+    const SESSION_HEADERS: [&str; 2] = ["x-heterion-session", "x-conversation-id"];
+    let from_header = SESSION_HEADERS
+        .iter()
+        .find_map(|name| headers.get(*name).and_then(|value| value.to_str().ok()));
+    let from_body = request
+        .extra
+        .get("conversation_id")
+        .and_then(serde_json::Value::as_str);
+    if let Some(raw) = from_header.or(from_body) {
+        let raw = raw.trim();
+        if !raw.is_empty()
+            && raw.len() <= sticky::MAX_IDENTITY_LEN
+            && !raw.chars().any(char::is_control)
+        {
+            request.extra.insert(
+                sticky::STICKY_SESSION_FIELD.to_string(),
+                serde_json::json!(raw),
+            );
+        }
+    }
+    let tenant = auth
+        .key
+        .as_ref()
+        .map(|key| key.id.clone())
+        .unwrap_or_else(|| "anonymous".to_string());
+    request.extra.insert(
+        sticky::STICKY_TENANT_FIELD.to_string(),
+        serde_json::json!(tenant),
+    );
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     auth: Authenticated,
+    headers: axum::http::HeaderMap,
     JsonBody(mut request): JsonBody<ChatCompletionRequest>,
 ) -> Response {
     if !auth.allows_model(&request.model) {
         return forbidden_response("model is not allowed for this api key");
     }
+    // A repeated (call, result) pair is a loop, not progress: stop it before
+    // the ladder pays for another full context (request-side guard).
+    if let Some(signal) = loop_guard::detect(&request) {
+        tracing::warn!(
+            tool = %signal.tool,
+            repeats = signal.repeats,
+            fingerprint = %signal.fingerprint,
+            "tool loop guard: the same call repeated with the same result"
+        );
+        return tool_loop_response(&signal);
+    }
+    stamp_sticky_identity(&mut request, &headers, &auth);
     let token = backend::stamp_attribution(&mut request);
     if request.stream {
         tracing::info!("completion model={} stream=true", request.model);
@@ -1474,10 +1583,16 @@ fn unsupported_builtin_tool(tools: Option<&Vec<Value>>) -> Option<String> {
 pub(crate) fn sanitized_error_payload(error: &GatewayError) -> Value {
     let message = match error {
         GatewayError::Upstream(_) => "upstream request failed".to_string(),
+        // Never echo the transport text: a proxy endpoint can appear in it.
+        GatewayError::Egress(_) => "egress unavailable".to_string(),
         other => other.to_string(),
     };
     let mut detail = Map::new();
     detail.insert("message".into(), json!(message));
+    if matches!(error, GatewayError::Egress(_)) {
+        detail.insert("type".into(), json!("egress_unavailable"));
+        detail.insert("code".into(), json!("egress_unavailable"));
+    }
     // The status is the one part of an upstream refusal the client can act
     // on, and it is ours to repeat: it came out of a structured field, not
     // out of the body the message carries.
@@ -1491,6 +1606,24 @@ pub(crate) fn error_event(error: &GatewayError) -> Event {
     // ponytail: SSE goes through the same sanitized shape as error_response
     // because raw upstream bodies must never reach the client on the wire.
     Event::default().data(sanitized_error_payload(error).to_string())
+}
+
+/// Refuse a request that is visibly repeating the same tool call.
+fn tool_loop_response(signal: &loop_guard::LoopSignal) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": {
+                "message": format!(
+                    "the same tool call repeated {} times with the same result (tool: {}); stop repeating it and summarize what you have",
+                    signal.repeats, signal.tool
+                ),
+                "type": "invalid_request_error",
+                "code": "tool_loop_detected",
+            }
+        })),
+    )
+        .into_response()
 }
 
 pub(crate) fn forbidden_response(message: &str) -> Response {
@@ -1685,6 +1818,7 @@ fn error_status(error: &GatewayError) -> StatusCode {
         GatewayError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
         GatewayError::UnknownModel(_) => StatusCode::NOT_FOUND,
         GatewayError::Upstream(_) => client_status(recovered_upstream_status(error)),
+        GatewayError::Egress(_) => StatusCode::BAD_GATEWAY,
     }
 }
 

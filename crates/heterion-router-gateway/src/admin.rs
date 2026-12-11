@@ -185,6 +185,7 @@ pub async fn connections(State(state): State<AppState>, _auth: ManageAuthenticat
                 "id": row.id,
                 "provider": row.provider,
                 "name": row.name,
+                "email": row.email,
                 "auth_type": row.auth_type,
                 "is_active": row.is_active,
                 "priority": row.priority,
@@ -192,6 +193,9 @@ pub async fn connections(State(state): State<AppState>, _auth: ManageAuthenticat
                 "test_status": row.test_status,
                 "last_error": row.last_error,
                 "has_credential": row.has_credential,
+                "has_proxy": row.has_proxy,
+                "proxy_enabled": row.proxy_enabled,
+                "proxy": proxy_summary_from_sidecar(row.provider_specific_data.as_deref()),
                 "servable": servable.contains(&row.provider),
             })
         })
@@ -642,6 +646,117 @@ fn is_stale(measured_at: &str, cutoff: &str) -> bool {
     normalized.as_str() < cutoff
 }
 
+/// Measure a connection after its credential changed (ADR-034).
+///
+/// The trigger checks only what the new credential is allowed to reach: the
+/// listing and the quota. Backends are still built at startup, so
+/// `restart_required` keeps its contract. The work runs in the background —
+/// an admin response is not held by a platform's timeout — and a measurement
+/// already in flight for the old credential is invalidated, so its late
+/// result cannot reopen the route.
+fn trigger_measurement(state: &AppState, provider: String, connection: Option<String>) {
+    let (Some(db), Some(registry), Some(coordinator)) = (
+        state.db.as_ref(),
+        state.registry.as_ref(),
+        state.sync_coordinator.as_ref(),
+    ) else {
+        return;
+    };
+    if let Some(connection) = connection.as_deref() {
+        coordinator.invalidate_credential(&provider, Some(connection));
+    }
+    let db = db.clone();
+    let registry = registry.clone();
+    let coordinator = coordinator.clone();
+    let crypto = state.crypto.clone();
+    let catalog_state = state.catalog_state.clone();
+    tokio::spawn(async move {
+        let Ok(http) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+        else {
+            return;
+        };
+        let targets: Vec<_> = crate::provider_sync::sync_targets(&db, &registry, crypto.as_deref())
+            .into_iter()
+            .filter(|target| {
+                target.provider == provider
+                    && connection
+                        .as_deref()
+                        .is_none_or(|id| target.connection_id == id)
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let outcomes = coordinator.measure_targets(&db, targets, &http).await;
+        if let Some(catalog) = catalog_state.as_ref() {
+            let models = crate::provider_sync::live_catalog(&db, &coordinator.health());
+            let generation = catalog.publish(models);
+            tracing::info!(
+                generation,
+                provider = %provider,
+                measured = outcomes.len(),
+                "credential-triggered measurement published"
+            );
+        }
+    });
+}
+
+/// The body of the sticky reset: one tenant, or every tenant when absent.
+#[derive(Debug, serde::Deserialize)]
+pub struct ResetStickyBody {
+    pub tenant: Option<String>,
+}
+
+/// `POST /api/router/sticky/reset` — clear conversation bindings (ADR-033).
+///
+/// The tenant id travels in the body and never reaches a URL or a log: only
+/// the number of cleared bindings is recorded.
+pub async fn reset_sticky(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    JsonBody(body): JsonBody<ResetStickyBody>,
+) -> impl IntoResponse {
+    let Some(router) = state.router.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "router unavailable"})),
+        );
+    };
+    let cleared = router.reset_sticky(body.tenant.as_deref());
+    tracing::info!(cleared, "sticky bindings cleared");
+    (
+        StatusCode::OK,
+        Json(json!({"status": "ok", "cleared": cleared})),
+    )
+}
+
+/// Publish the committed catalogue as a new immutable snapshot (ADR-034).
+///
+/// Called after a manual sync has stored its measurements: the router picks
+/// the new generation up without a restart, and a half-written measurement is
+/// never visible because the snapshot is built from committed rows only.
+fn publish_catalog_snapshot(state: &AppState) -> Option<u64> {
+    let db = state.db.as_ref()?;
+    let catalog = state.catalog_state.as_ref()?;
+    let models = match state.sync_coordinator.as_ref() {
+        Some(coordinator) => crate::provider_sync::live_catalog(db, &coordinator.health()),
+        None => {
+            let guard = db.connection();
+            heterion_router_db::repos::catalog_snapshot(&guard)
+        }
+    };
+    let providers = models.len();
+    let generation = catalog.publish(models);
+    tracing::info!(
+        generation,
+        providers,
+        "catalogue snapshot published after a manual sync"
+    );
+    Some(generation)
+}
+
 /// `POST /api/providers/{id}/sync` — measure one provider now.
 ///
 /// It fetches the platform's catalogue and reads its quota with the
@@ -700,20 +815,23 @@ pub async fn sync_provider(
     let free_only = entry.free_only.unwrap_or(false);
     let mut outcomes = Vec::new();
     for credential in credentials {
-        let outcome = crate::provider_sync::sync_connection(
-            &http,
-            &crate::provider_sync::SyncTarget {
-                provider: provider.clone(),
-                format: entry.format.clone().unwrap_or_default(),
-                base_url: base_url.clone(),
-                model: model.clone(),
-                connection_id: credential.connection_id.clone(),
-                token: credential.token.clone(),
-                free_only,
-            },
-        )
-        .await;
-        crate::provider_sync::store_outcome(db, &outcome);
+        let target = crate::provider_sync::SyncTarget {
+            provider: provider.clone(),
+            format: entry.format.clone().unwrap_or_default(),
+            base_url: base_url.clone(),
+            model: model.clone(),
+            connection_id: credential.connection_id.clone(),
+            token: credential.token.clone(),
+            proxy_url: credential.proxy_url.clone(),
+            free_only,
+        };
+        let outcome = match state.sync_coordinator.as_ref() {
+            Some(coordinator) => coordinator.measure(&http, target).await,
+            None => {
+                std::sync::Arc::new(crate::provider_sync::sync_connection(&http, &target).await)
+            }
+        };
+        crate::provider_sync::store_outcome(db, outcome.as_ref());
         outcomes.push(json!({
             "connection_id": outcome.connection_id,
             "models": outcome.catalog.len(),
@@ -727,9 +845,14 @@ pub async fn sync_provider(
             "error": outcome.error,
         }));
     }
+    let generation = publish_catalog_snapshot(&state);
     (
         StatusCode::OK,
-        Json(json!({ "provider": provider, "results": outcomes })),
+        Json(json!({
+            "provider": provider,
+            "results": outcomes,
+            "generation": generation,
+        })),
     )
 }
 
@@ -756,20 +879,33 @@ pub async fn sync_providers(
             Json(json!({"error": "http client unavailable"})),
         );
     };
-    let outcomes =
-        crate::provider_sync::sync_all(db, registry, state.crypto.as_deref(), &http).await;
+    let outcomes: Vec<std::sync::Arc<crate::provider_sync::SyncOutcome>> =
+        match state.sync_coordinator.as_ref() {
+            Some(coordinator) => {
+                coordinator
+                    .measure_all(db, registry, state.crypto.as_deref(), &http)
+                    .await
+            }
+            None => crate::provider_sync::sync_all(db, registry, state.crypto.as_deref(), &http)
+                .await
+                .into_iter()
+                .map(std::sync::Arc::new)
+                .collect(),
+        };
     let measured = outcomes.len();
     let models: usize = outcomes.iter().map(|outcome| outcome.catalog.len()).sum();
     let with_quota = outcomes
         .iter()
         .filter(|outcome| outcome.quota.is_some())
         .count();
+    let generation = publish_catalog_snapshot(&state);
     (
         StatusCode::OK,
         Json(json!({
             "measured": measured,
             "models": models,
             "quota_readings": with_quota,
+            "generation": generation,
             "failures": outcomes
                 .iter()
                 .filter_map(|outcome| outcome.error.as_ref().map(|error| json!({
@@ -885,6 +1021,14 @@ pub async fn create_connection(
             Json(json!({ "error": format!("unknown provider: {provider}") })),
         );
     };
+    if entry.executor.as_deref() == Some("codex") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "codex accounts sign in with OAuth: use POST /api/connections/oauth/codex/start"
+            })),
+        );
+    }
     if !is_key_provider(entry) {
         return (
             StatusCode::BAD_REQUEST,
@@ -943,20 +1087,27 @@ pub async fn create_connection(
         refresh_token: None,
         expires_at: None,
         api_key: stored_key,
+        proxy_url: None,
+        proxy_enabled: true,
         provider_specific_data: None,
     };
 
     let guard = db.connection();
     match repos::upsert_connection(&guard, &row) {
-        Ok(()) => (
-            StatusCode::CREATED,
-            Json(json!({
-                "status": "ok",
-                "id": row.id,
-                "provider": row.provider,
-                "restart_required": row.is_active,
-            })),
-        ),
+        Ok(()) => {
+            if row.is_active {
+                trigger_measurement(&state, row.provider.clone(), Some(row.id.clone()));
+            }
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "status": "ok",
+                    "id": row.id,
+                    "provider": row.provider,
+                    "restart_required": row.is_active,
+                })),
+            )
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
@@ -983,6 +1134,74 @@ fn encrypt_secret(data_dir: Option<&StdPath>, plaintext: &str) -> Result<String,
         );
     };
     Ok(crypto.encrypt(plaintext))
+}
+
+/// What an operator may see about a proxy URL: no userinfo, no full URL.
+///
+/// The URL never leaves the gateway in a response — a console log or a
+/// screenshot of the dashboard would otherwise leak proxy credentials.
+pub(crate) fn masked_proxy_summary(url: &str) -> Value {
+    let (scheme, authority) = url
+        .split_once("://")
+        .map(|(scheme, rest)| (scheme.to_ascii_lowercase(), rest))
+        .unwrap_or_else(|| (String::new(), url));
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((userinfo, host_port)) => (Some(userinfo), host_port),
+        None => (None, authority),
+    };
+    let (host, port) = split_host_port(host_port);
+    json!({
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "has_auth": userinfo.is_some_and(|value| !value.is_empty()),
+    })
+}
+
+/// Split a proxy authority into host and port, keeping IPv6 literals whole.
+fn split_host_port(host_port: &str) -> (String, Option<u16>) {
+    let host_port = host_port.split('/').next().unwrap_or(host_port);
+    if let Some(rest) = host_port.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok());
+        return (format!("[{host}]"), port);
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|digit| digit.is_ascii_digit()) => {
+            (host.to_string(), port.parse::<u16>().ok())
+        }
+        _ => (host_port.to_string(), None),
+    }
+}
+
+/// The masked proxy summary already stored on the row, if any.
+fn proxy_summary_from_sidecar(raw: Option<&str>) -> Value {
+    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|data| data.get("proxy_summary").cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// Store or drop the masked proxy summary inside provider_specific_data.
+///
+/// The sidecar holds no secret, so the admin list can render proxy state
+/// without decrypting anything.
+fn merge_proxy_summary(existing: Option<&str>, summary: Option<Value>) -> String {
+    let mut data = existing
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    match summary {
+        Some(summary) => data["proxy_summary"] = summary,
+        None => {
+            if let Some(object) = data.as_object_mut() {
+                object.remove("proxy_summary");
+            }
+        }
+    }
+    data.to_string()
 }
 
 /// A UUID v4 row id for a new connection.
@@ -1467,6 +1686,12 @@ pub struct UpdateConnectionBody {
     pub name: Option<String>,
     pub is_active: Option<bool>,
     pub priority: Option<i64>,
+    /// Full proxy URL to pin this account to; encrypted before storage.
+    pub proxy_url: Option<String>,
+    /// Remove the stored proxy so the row goes direct again.
+    pub clear_proxy: Option<bool>,
+    /// Toggle the stored proxy without deleting it.
+    pub proxy_enabled: Option<bool>,
 }
 
 /// A SQLite unique-constraint failure (duplicate combo name on rename).
@@ -1598,7 +1823,26 @@ pub async fn update_connection(
     Path(id): Path<String>,
     JsonBody(body): crate::JsonBody<UpdateConnectionBody>,
 ) -> impl IntoResponse {
-    if body.name.is_none() && body.is_active.is_none() && body.priority.is_none() {
+    let clear_proxy = body.clear_proxy.unwrap_or(false);
+    let proxy_url = body
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    if clear_proxy && proxy_url.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "send either proxy_url or clear_proxy, not both" })),
+        );
+    }
+    if body.name.is_none()
+        && body.is_active.is_none()
+        && body.priority.is_none()
+        && proxy_url.is_none()
+        && !clear_proxy
+        && body.proxy_enabled.is_none()
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "no fields to update" })),
@@ -1610,19 +1854,52 @@ pub async fn update_connection(
             Json(json!({ "error": "database not configured" })),
         );
     };
+    // The proxy URL is a secret like a token: encrypt before it reaches the
+    // row, and refuse the write (never downgrade to plaintext) when no storage
+    // key is configured.
+    let stored_proxy = match &proxy_url {
+        Some(url) => match encrypt_secret(state.data_dir.as_deref(), url) {
+            Ok(encrypted) => Some(encrypted),
+            Err(error) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": error })),
+                );
+            }
+        },
+        None => None,
+    };
+    let summary = proxy_url.as_deref().map(masked_proxy_summary);
     let guard = db.connection();
-    let previously_active = repos::get_connection(&guard, &id)
-        .ok()
-        .flatten()
-        .map(|row| row.is_active);
+    let current = repos::get_connection(&guard, &id).ok().flatten();
+    let previously_active = current.as_ref().map(|row| row.is_active);
+    let sidecar = if clear_proxy || summary.is_some() {
+        Some(merge_proxy_summary(
+            current
+                .as_ref()
+                .and_then(|row| row.provider_specific_data.as_deref()),
+            summary,
+        ))
+    } else {
+        None
+    };
+    let proxy_changed = clear_proxy || proxy_url.is_some() || body.proxy_enabled.is_some();
     let patch = repos::ConnectionMetaPatch {
         name: body.name,
         is_active: body.is_active,
         priority: body.priority,
+        proxy_url: stored_proxy,
+        clear_proxy,
+        proxy_enabled: body.proxy_enabled,
+        provider_specific_data: sidecar,
     };
     match repos::update_connection_meta(&guard, &id, &patch) {
         Ok(Some(row)) => {
-            let restart_required = previously_active.is_some_and(|active| active != row.is_active);
+            let restart_required =
+                previously_active.is_some_and(|active| active != row.is_active) || proxy_changed;
+            if row.is_active {
+                trigger_measurement(&state, row.provider.clone(), Some(row.id.clone()));
+            }
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1642,6 +1919,156 @@ pub async fn update_connection(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
         ),
+    }
+}
+
+/// Body of POST /api/connections/oauth/codex/start.
+#[derive(Debug, Deserialize)]
+pub struct StartCodexLoginBody {
+    /// browser (default) or device_code.
+    pub method: Option<String>,
+    /// Operator label; the email is used when omitted.
+    pub name: Option<String>,
+    /// Pinned egress for this account, used for the token exchange too.
+    pub proxy_url: Option<String>,
+}
+
+fn login_error_response(error: crate::codex_login::LoginError) -> (StatusCode, Json<Value>) {
+    use crate::codex_login::LoginError;
+    match error {
+        LoginError::Busy => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "another Codex login is already pending" })),
+        ),
+        LoginError::PortsBusy(reason) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("Codex OAuth callback port is already in use: {reason}")
+            })),
+        ),
+        LoginError::Config(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": reason })),
+        ),
+        LoginError::Upstream(reason) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": reason }))),
+    }
+}
+
+/// `POST /api/connections/oauth/codex/start` — begin a browser or device login.
+pub async fn start_codex_login(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    JsonBody(body): crate::JsonBody<StartCodexLoginBody>,
+) -> impl IntoResponse {
+    let Some(manager) = state.codex_logins.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Codex login is not configured" })),
+        );
+    };
+    let proxy_url = body
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    let method = body
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|method| !method.is_empty())
+        .unwrap_or("browser")
+        .to_string();
+    let name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let start = match method.as_str() {
+        "browser" => manager.start_browser(name, proxy_url).await,
+        "device_code" | "device" => manager.start_device(name, proxy_url).await,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("unknown login method: {other}") })),
+            );
+        }
+    };
+    match start {
+        Ok(start) => (
+            StatusCode::OK,
+            Json(json!({
+                "login_id": start.login_id,
+                "method": start.method,
+                "auth_url": start.auth_url,
+                "user_code": start.user_code,
+                "verification_uri": start.verification_uri,
+                "expires_at": start.expires_at,
+            })),
+        ),
+        Err(error) => login_error_response(error),
+    }
+}
+
+/// `GET /api/connections/oauth/codex/{login_id}` — pending/connected/failed.
+pub async fn codex_login_status(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    Path(login_id): Path<String>,
+) -> impl IntoResponse {
+    let Some(manager) = state.codex_logins.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Codex login is not configured" })),
+        );
+    };
+    match manager.status(&login_id).await {
+        Some(snapshot) => (
+            StatusCode::OK,
+            Json(json!({
+                "login_id": snapshot.login_id,
+                "method": snapshot.method,
+                "state": snapshot.state,
+                "connection_id": snapshot.connection_id,
+                "email": snapshot.email,
+                "plan_type": snapshot.plan_type,
+                "error": snapshot.error,
+                "expires_at": snapshot.expires_at,
+                // Backends are built once at startup, so a freshly connected
+                // account starts serving only after a restart.
+                "restart_required": snapshot.state == "connected",
+            })),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "login not found" })),
+        ),
+    }
+}
+
+/// `POST /api/connections/oauth/codex/{login_id}/cancel` — stop a pending login.
+pub async fn cancel_codex_login(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    Path(login_id): Path<String>,
+) -> impl IntoResponse {
+    let Some(manager) = state.codex_logins.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Codex login is not configured" })),
+        );
+    };
+    if manager.cancel(&login_id).await {
+        (
+            StatusCode::OK,
+            Json(json!({ "status": "cancelled", "login_id": login_id })),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "login not found" })),
+        )
     }
 }
 

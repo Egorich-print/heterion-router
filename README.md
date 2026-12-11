@@ -156,6 +156,43 @@ Admin-API (`/api/*`) — обзор, комбо, подключения, клю�
 guardrails; требует ключ оператора со scope `manage`. Полный контракт — в
 [`docs/AGENT-ROUTER-GUIDE.md`](docs/AGENT-ROUTER-GUIDE.md).
 
+### Codex (ChatGPT OAuth)
+
+Вход выполняется один раз на аккаунт через admin-API; дальше шлюз держит один
+активный аккаунт и переходит к следующему по исчерпанию квоты (ADR-037).
+Ответы не содержат ни токенов, ни proxy_url с userinfo. Новый аккаунт начинает
+обслуживать после рестарта (restart_required: true).
+
+    # 1. Начать вход; method: browser (по умолчанию) или device_code
+    curl -s -X POST http://127.0.0.1:20128/api/connections/oauth/codex/start \
+      -H "authorization: Bearer $ROUTER_KEY" -H 'content-type: application/json' \
+      -d '{"method":"browser","name":"plus-1","proxy_url":"socks5h://user:pass@host:1080"}'
+
+    # 2. Дождаться статуса (для browser — открыть auth_url из ответа)
+    curl -s http://127.0.0.1:20128/api/connections/oauth/codex/$LOGIN_ID \
+      -H "authorization: Bearer $ROUTER_KEY"
+
+    # 3. Прокси аккаунта можно заменить или снять позже
+    curl -s -X PATCH http://127.0.0.1:20128/api/connections/$ID \
+      -H "authorization: Bearer $ROUTER_KEY" -H 'content-type: application/json' \
+      -d '{"proxy_url":"socks5h://user:pass@another:1080"}'
+
+Выключатели: HETERION_ROUTER_CODEX=0 убирает исполнителя из лестницы;
+HETERION_ROUTER_CODEX_ROTATION=quota_failover|round_robin меняет режим;
+HETERION_ROUTER_CODEX_REQUIRE_PROXY=1 не пускает в пул аккаунты без прокси.
+
+### MiniMax Code: пул как провайдер
+
+Пул codex подключается к MiniMax Code отдельным custom-провайдером `chatgpt-router`
+(baseURL `http://127.0.0.1:20128/v1`, ключ — как у `heterion`): восемь моделей
+`codex/…` с контекстами 500k/272k и уровнями `low…max` (`Ultra` upstream отвергает —
+400 invalid_value). Правка `~/.minimax/config.yaml` подхватывается **без перезапуска**
+приложения: конфиг перечитывается по сигнатуре файла, достаточно переоткрыть меню
+моделей. Агенту запись в `~/.minimax` запрещена (host guard) — файл правит владелец.
+
+- Полный how-to: [`docs/MCODE-CODEX-POOL.md`](docs/MCODE-CODEX-POOL.md)
+- Механика hot-reload и доказательства: [`docs/research/MCODE-PROVIDER-HOT-RELOAD-2026-12-11.md`](docs/research/MCODE-PROVIDER-HOT-RELOAD-2026-12-11.md)
+
 ## Происхождение проекта
 
 Heterion Router вырос из **OmniRoute** — шлюза к LLM-провайдерам, который
@@ -189,3 +226,4 @@ JavaScript остался только веб-дашборд `desktop/ui` — н
 | Поддерживаемые провайдеры | [`docs/PROVIDERS.md`](docs/PROVIDERS.md) |
 | Установка на macOS | [`docs/INSTALL.md`](docs/INSTALL.md) |
 | Changelog | [`CHANGELOG.md`](CHANGELOG.md) |
+| Отчёт сессии: Codex OAuth пул (2026-12-11) | [`docs/SESSION-2026-12-11-CODEX-OAUTH-POOL.md`](docs/SESSION-2026-12-11-CODEX-OAUTH-POOL.md) |
