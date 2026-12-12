@@ -725,6 +725,16 @@ pub struct ProviderCatalogRow {
     pub context_length: Option<i64>,
     /// When the catalogue was fetched (SQLite timestamp).
     pub fetched_at: String,
+    /// Number of consecutive authoritative listing misses.
+    pub misses: i64,
+    /// When two misses first marked the model stale, if applicable.
+    pub stale_at: Option<String>,
+    /// Whether this route is admitted to Auto (not a support assertion).
+    pub admitted: bool,
+    /// Last authoritative observation time, Unix seconds.
+    pub observed_unix: i64,
+    /// First observation time, Unix seconds.
+    pub first_seen_unix: i64,
 }
 
 /// Replace the catalogue of one connection with a freshly fetched one.
@@ -982,7 +992,8 @@ fn catalog_snapshot_all(conn: &Connection) -> std::collections::HashMap<String, 
 /// Read the whole catalogue.
 pub fn list_provider_catalog(conn: &Connection) -> Vec<ProviderCatalogRow> {
     let mut statement = match conn.prepare(
-        "SELECT provider, connection_id, model_id, context_length, fetched_at
+        "SELECT provider, connection_id, model_id, context_length, fetched_at,
+                misses, stale_at, admitted, observed_unix, first_seen_unix
          FROM provider_catalog
          ORDER BY provider, model_id",
     ) {
@@ -996,6 +1007,11 @@ pub fn list_provider_catalog(conn: &Connection) -> Vec<ProviderCatalogRow> {
             model_id: row.get("model_id")?,
             context_length: row.get("context_length")?,
             fetched_at: row.get("fetched_at")?,
+            misses: row.get("misses")?,
+            stale_at: row.get("stale_at")?,
+            admitted: row.get::<_, i64>("admitted")? != 0,
+            observed_unix: row.get("observed_unix")?,
+            first_seen_unix: row.get("first_seen_unix")?,
         })
     });
     match rows {
@@ -1849,6 +1865,314 @@ pub fn count_active_api_keys(conn: &Connection) -> Result<usize> {
         }
     }
     Ok(count)
+}
+
+/// Dimensions an intelligence snapshot may score.
+///
+/// Kept in step with the migration CHECK: a typo is refused in SQL rather than
+/// stored as an extra dimension no selector would ever read.
+pub const INTELLIGENCE_DIMENSIONS: [&str; 4] = ["general", "coding", "agentic", "vision"];
+
+/// One row of the append-only `model_intelligence` journal.
+///
+/// `score` is the value for `dimension`; `None` means the source published no
+/// score (unknown), never 0. The fact columns (`context`, `tools`, `vision`,
+/// `reasoning`, `free_route`) are nullable for the same reason: unknown is not
+/// false and not zero.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntelligenceRow {
+    pub provider: String,
+    pub model_id: String,
+    pub dimension: String,
+    pub score: Option<f64>,
+    pub as_of: String,
+    pub source: String,
+    pub source_url: String,
+    pub confidence: Option<String>,
+    pub aa_slug: Option<String>,
+    pub slug_alias: Option<String>,
+    pub time_per_task_min: Option<f64>,
+    pub cost_per_task_usd: Option<f64>,
+    pub price_in: Option<f64>,
+    pub price_out: Option<f64>,
+    pub context: Option<i64>,
+    pub tools: Option<bool>,
+    pub vision: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub free_route: Option<bool>,
+    pub raw_ref: Option<String>,
+}
+
+const INTELLIGENCE_COLUMNS: &str = "provider, model_id, dimension, score, as_of, source, \
+    source_url, confidence, aa_slug, slug_alias, time_per_task_min, cost_per_task_usd, \
+    price_in, price_out, context, tools, vision, reasoning, free_route, raw_ref";
+
+fn map_intelligence(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntelligenceRow> {
+    Ok(IntelligenceRow {
+        provider: row.get("provider")?,
+        model_id: row.get("model_id")?,
+        dimension: row.get("dimension")?,
+        score: row.get("score")?,
+        as_of: row.get("as_of")?,
+        source: row.get("source")?,
+        source_url: row.get("source_url")?,
+        confidence: row.get("confidence")?,
+        aa_slug: row.get("aa_slug")?,
+        slug_alias: row.get("slug_alias")?,
+        time_per_task_min: row.get("time_per_task_min")?,
+        cost_per_task_usd: row.get("cost_per_task_usd")?,
+        price_in: row.get("price_in")?,
+        price_out: row.get("price_out")?,
+        context: row.get("context")?,
+        tools: row.get::<_, Option<i64>>("tools")?.map(|value| value != 0),
+        vision: row.get::<_, Option<i64>>("vision")?.map(|value| value != 0),
+        reasoning: row
+            .get::<_, Option<i64>>("reasoning")?
+            .map(|value| value != 0),
+        free_route: row
+            .get::<_, Option<i64>>("free_route")?
+            .map(|value| value != 0),
+        raw_ref: row.get("raw_ref")?,
+    })
+}
+
+/// Write one snapshot row.
+///
+/// A row is identified by (provider, model_id, dimension, as_of, source) and
+/// the journal is strictly append-only: an identical re-import is a no-op,
+/// while the same identity carrying different values is refused by the
+/// migration-008 trigger instead of being overwritten — a silent rewrite of a
+/// past reading destroys provenance. A newer as_of appends a new row and
+/// becomes the latest for the dimension. The Python importer applies the same
+/// rule, and rejects its whole snapshot when it meets such a conflict.
+pub fn insert_model_intelligence(conn: &Connection, row: &IntelligenceRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO model_intelligence (
+            provider, model_id, dimension, score, as_of, source, source_url,
+            confidence, aa_slug, slug_alias, time_per_task_min, cost_per_task_usd,
+            price_in, price_out, context, tools, vision, reasoning, free_route, raw_ref
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+         ) ON CONFLICT(provider, model_id, dimension, as_of, source) DO NOTHING",
+        params![
+            row.provider,
+            row.model_id,
+            row.dimension,
+            row.score,
+            row.as_of,
+            row.source,
+            row.source_url,
+            row.confidence,
+            row.aa_slug,
+            row.slug_alias,
+            row.time_per_task_min,
+            row.cost_per_task_usd,
+            row.price_in,
+            row.price_out,
+            row.context,
+            row.tools,
+            row.vision,
+            row.reasoning,
+            row.free_route,
+            row.raw_ref,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Import a whole snapshot in one transaction; returns the number of rows
+/// handed in. Re-importing the same snapshot is a no-op (see
+/// [`insert_model_intelligence`]).
+pub fn import_model_intelligence(conn: &mut Connection, rows: &[IntelligenceRow]) -> Result<usize> {
+    let transaction = conn.transaction()?;
+    for row in rows {
+        insert_model_intelligence(&transaction, row)?;
+    }
+    transaction.commit()?;
+    Ok(rows.len())
+}
+
+/// Source-url prefix that marks a test-only snapshot.
+///
+/// The importer already refuses these rows unless it runs with tests-only
+/// --allow-synthetic; the runtime readers below exclude them as well, so a
+/// fixture imported into a working database can neither be selected by Auto
+/// nor shadow a measured score with a newer date. The prefix is compared
+/// case-sensitively (GLOB) and matches the Python rule exactly.
+pub const SYNTHETIC_SOURCE_URL_PREFIX: &str = "synthetic:";
+
+/// Latest-row SQL over the journal, choosing the newest as_of per dimension
+/// among non-synthetic rows only.
+///
+/// It deliberately does not read model_intelligence_latest: that view is the
+/// shared artefact for the importer and picks by as_of alone, while the runtime
+/// must ignore synthetic rows before choosing a winner.
+fn latest_intelligence_sql() -> String {
+    format!(
+        "SELECT {INTELLIGENCE_COLUMNS} \
+         FROM model_intelligence AS mi \
+         WHERE mi.source_url NOT GLOB '{SYNTHETIC_SOURCE_URL_PREFIX}*' \
+           AND mi.id = ( \
+               SELECT cand.id \
+               FROM model_intelligence AS cand \
+               WHERE cand.provider = mi.provider \
+                 AND cand.model_id = mi.model_id \
+                 AND cand.dimension = mi.dimension \
+                 AND cand.source_url NOT GLOB '{SYNTHETIC_SOURCE_URL_PREFIX}*' \
+               ORDER BY cand.as_of DESC, cand.id DESC \
+               LIMIT 1 \
+           )"
+    )
+}
+
+/// The newest non-synthetic row of each dimension for one provider/model,
+/// ordered by dimension. A dimension the snapshot never scored is absent, not
+/// null.
+pub fn latest_intelligence_for(
+    conn: &Connection,
+    provider: &str,
+    model_id: &str,
+) -> Result<Vec<IntelligenceRow>> {
+    let mut statement = conn.prepare(&format!(
+        "{} AND provider = ?1 AND model_id = ?2 ORDER BY dimension",
+        latest_intelligence_sql()
+    ))?;
+    let rows = statement.query_map(params![provider, model_id], map_intelligence)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(crate::error::DbError::from)
+}
+
+/// The IntelligenceStore load path: same contract as
+/// [`latest_intelligence`] — fallible, synthetic rows excluded.
+pub fn read_latest_intelligence(conn: &Connection) -> Result<Vec<IntelligenceRow>> {
+    latest_intelligence(conn)
+}
+
+/// The newest non-synthetic row of every dimension of every model, for the
+/// startup load of the intelligence store.
+///
+/// Fallible on purpose: the store must be able to tell a database failure
+/// (retry, keep the previous snapshot, report the error on reload) from an
+/// empty snapshot (a real "no intelligence yet"). An unreadable query is an
+/// error, not an empty Vec.
+pub fn latest_intelligence(conn: &Connection) -> Result<Vec<IntelligenceRow>> {
+    let mut statement = conn.prepare(&format!(
+        "{} ORDER BY provider, model_id, dimension",
+        latest_intelligence_sql()
+    ))?;
+    let rows = statement.query_map([], map_intelligence)?;
+    rows.collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(crate::error::DbError::from)
+}
+
+/// One dimension requirement of a task class.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskDemandRequirement {
+    pub dimension: String,
+    pub min_score: f64,
+}
+
+/// A task class and the intelligence it needs, seeded from the plan and
+/// calibrated by snapshot. `None` flags mean the class states no requirement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskDemandRow {
+    pub task_class: String,
+    pub needs_tools: Option<bool>,
+    pub needs_vision: Option<bool>,
+    pub needs_reasoning: Option<bool>,
+    pub source: Option<String>,
+    pub as_of: Option<String>,
+    pub notes: Option<String>,
+    pub requirements: Vec<TaskDemandRequirement>,
+}
+
+/// Every task class with its dimension requirements, ordered by class.
+pub fn list_task_demand(conn: &Connection) -> Vec<TaskDemandRow> {
+    let mut classes: Vec<TaskDemandRow> = match conn.prepare(
+        "SELECT task_class, needs_tools, needs_vision, needs_reasoning, source, as_of, notes
+         FROM task_demand ORDER BY task_class",
+    ) {
+        Ok(mut statement) => {
+            let rows = statement.query_map([], |row| {
+                Ok(TaskDemandRow {
+                    task_class: row.get(0)?,
+                    needs_tools: row.get::<_, Option<i64>>(1)?.map(|value| value != 0),
+                    needs_vision: row.get::<_, Option<i64>>(2)?.map(|value| value != 0),
+                    needs_reasoning: row.get::<_, Option<i64>>(3)?.map(|value| value != 0),
+                    source: row.get(4)?,
+                    as_of: row.get(5)?,
+                    notes: row.get(6)?,
+                    requirements: Vec::new(),
+                })
+            });
+            match rows {
+                Ok(rows) => rows.flatten().collect(),
+                Err(_) => return Vec::new(),
+            }
+        }
+        Err(_) => return Vec::new(),
+    };
+
+    if let Ok(mut statement) = conn.prepare(
+        "SELECT task_class, dimension, min_score FROM task_demand_requirement
+         ORDER BY task_class, dimension",
+    ) && let Ok(rows) = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            TaskDemandRequirement {
+                dimension: row.get(1)?,
+                min_score: row.get(2)?,
+            },
+        ))
+    }) {
+        for (task_class, requirement) in rows.flatten() {
+            if let Some(class) = classes
+                .iter_mut()
+                .find(|class| class.task_class == task_class)
+            {
+                class.requirements.push(requirement);
+            }
+        }
+    }
+    classes
+}
+
+/// Insert or replace one task class and its requirements.
+pub fn upsert_task_demand(conn: &Connection, row: &TaskDemandRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO task_demand
+            (task_class, needs_tools, needs_vision, needs_reasoning, source, as_of, notes)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(task_class) DO UPDATE SET
+            needs_tools = excluded.needs_tools,
+            needs_vision = excluded.needs_vision,
+            needs_reasoning = excluded.needs_reasoning,
+            source = excluded.source,
+            as_of = excluded.as_of,
+            notes = excluded.notes",
+        params![
+            row.task_class,
+            row.needs_tools,
+            row.needs_vision,
+            row.needs_reasoning,
+            row.source,
+            row.as_of,
+            row.notes,
+        ],
+    )?;
+    conn.execute(
+        "DELETE FROM task_demand_requirement WHERE task_class = ?1",
+        params![row.task_class],
+    )?;
+    for requirement in &row.requirements {
+        conn.execute(
+            "INSERT INTO task_demand_requirement (task_class, dimension, min_score)
+             VALUES (?1, ?2, ?3)",
+            params![row.task_class, requirement.dimension, requirement.min_score],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3227,5 +3551,451 @@ mod tests {
             active_connection_ids(&guard, "grok-cl").unwrap().is_empty(),
             "a provider name is matched whole, never as a prefix"
         );
+    }
+
+    /// One snapshot row as the AA scraper writes it: every score present.
+    fn intelligence_row(
+        model: &str,
+        dimension: &str,
+        score: Option<f64>,
+        as_of: &str,
+    ) -> IntelligenceRow {
+        IntelligenceRow {
+            provider: "opencode-free".to_string(),
+            model_id: model.to_string(),
+            dimension: dimension.to_string(),
+            score,
+            as_of: as_of.to_string(),
+            source: "artificialanalysis".to_string(),
+            source_url: format!("https://artificialanalysis.ai/models/{model}"),
+            confidence: Some("high".to_string()),
+            aa_slug: Some(model.to_string()),
+            slug_alias: None,
+            time_per_task_min: Some(11.1),
+            cost_per_task_usd: Some(0.60),
+            price_in: Some(0.30),
+            price_out: Some(1.20),
+            context: Some(128_000),
+            tools: Some(true),
+            vision: Some(false),
+            reasoning: Some(true),
+            free_route: Some(true),
+            raw_ref: Some(format!("raw/{as_of}/aa/{model}.txt")),
+        }
+    }
+
+    /// Re-importing the same snapshot is a no-op; a newer snapshot appends a
+    /// row and becomes the latest for that dimension. Nothing is ever deleted.
+    #[test]
+    fn intelligence_snapshot_is_append_only_and_idempotent() {
+        let db = migrated();
+        let mut guard = db.connection();
+        let snapshot = vec![
+            intelligence_row(
+                "deepseek-v4.1-flash-free",
+                "general",
+                Some(32.0),
+                "2026-12-11",
+            ),
+            intelligence_row(
+                "deepseek-v4.1-flash-free",
+                "coding",
+                Some(28.0),
+                "2026-12-11",
+            ),
+        ];
+
+        assert_eq!(import_model_intelligence(&mut guard, &snapshot).unwrap(), 2);
+        assert_eq!(import_model_intelligence(&mut guard, &snapshot).unwrap(), 2);
+
+        let total: i64 = guard
+            .query_row("SELECT COUNT(*) FROM model_intelligence", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(total, 2, "the same snapshot must not duplicate rows");
+
+        // A newer reading for one dimension only.
+        let newer = vec![intelligence_row(
+            "deepseek-v4.1-flash-free",
+            "general",
+            Some(41.0),
+            "2027-01-15",
+        )];
+        import_model_intelligence(&mut guard, &newer).unwrap();
+
+        let total: i64 = guard
+            .query_row("SELECT COUNT(*) FROM model_intelligence", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(total, 3, "a newer snapshot appends, it does not overwrite");
+
+        // A same-identity row with different values is a conflict, not a
+        // correction: append-only refuses it (the Python importer rejects its
+        // whole snapshot for the same reason) and keeps the stored value.
+        let corrected = vec![intelligence_row(
+            "deepseek-v4.1-flash-free",
+            "general",
+            Some(33.0),
+            "2026-12-11",
+        )];
+        let conflict = import_model_intelligence(&mut guard, &corrected).unwrap_err();
+        assert!(
+            conflict.to_string().contains("append-only"),
+            "unexpected error: {conflict}"
+        );
+        let stored: f64 = guard
+            .query_row(
+                "SELECT score FROM model_intelligence
+                 WHERE model_id = 'deepseek-v4.1-flash-free'
+                   AND dimension = 'general' AND as_of = '2026-12-11'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 32.0, "the original reading is preserved");
+
+        let latest =
+            latest_intelligence_for(&guard, "opencode-free", "deepseek-v4.1-flash-free").unwrap();
+        assert_eq!(latest.len(), 2, "one row per dimension");
+        assert_eq!(latest[0].dimension, "coding");
+        assert_eq!(latest[0].score, Some(28.0));
+        assert_eq!(latest[1].dimension, "general");
+        assert_eq!(latest[1].score, Some(41.0), "newest as_of wins");
+        assert_eq!(latest[1].as_of, "2027-01-15");
+        assert_eq!(latest[1].source, "artificialanalysis");
+        assert_eq!(latest[1].confidence.as_deref(), Some("high"));
+    }
+
+    /// The latest view resolves each dimension independently — a fresh general
+    /// score never hides an older coding score, and an unknown dimension is
+    /// simply absent rather than null.
+    #[test]
+    fn latest_intelligence_is_per_dimension_not_per_model() {
+        let db = migrated();
+        let mut guard = db.connection();
+        import_model_intelligence(
+            &mut guard,
+            &[
+                intelligence_row("qwen3.5-4b", "general", Some(22.0), "2026-12-01"),
+                intelligence_row("qwen3.5-4b", "coding", Some(18.0), "2026-11-20"),
+                intelligence_row("qwen3.5-4b", "general", Some(24.0), "2026-12-11"),
+            ],
+        )
+        .unwrap();
+
+        let latest = latest_intelligence_for(&guard, "opencode-free", "qwen3.5-4b").unwrap();
+        assert_eq!(
+            latest
+                .iter()
+                .map(|row| (row.dimension.as_str(), row.score))
+                .collect::<Vec<_>>(),
+            vec![("coding", Some(18.0)), ("general", Some(24.0))]
+        );
+        assert!(
+            !latest.iter().any(|row| row.dimension == "agentic"),
+            "a dimension with no snapshot is absent, not a fabricated zero"
+        );
+    }
+
+    /// Unknown is NULL and zero is zero. The database must not collapse them:
+    /// an AA page that publishes no score is not a model rated 0.
+    #[test]
+    fn unknown_score_is_null_and_zero_score_is_zero() {
+        let db = migrated();
+        let mut guard = db.connection();
+        import_model_intelligence(
+            &mut guard,
+            &[
+                intelligence_row("unrated-model", "general", None, "2026-12-11"),
+                intelligence_row("rated-at-zero", "general", Some(0.0), "2026-12-11"),
+            ],
+        )
+        .unwrap();
+
+        let unrated = latest_intelligence_for(&guard, "opencode-free", "unrated-model").unwrap();
+        assert_eq!(unrated.len(), 1);
+        assert_eq!(unrated[0].score, None, "missing score stays NULL");
+
+        let zero = latest_intelligence_for(&guard, "opencode-free", "rated-at-zero").unwrap();
+        assert_eq!(zero[0].score, Some(0.0), "a real zero is kept as zero");
+        assert_ne!(zero[0].score, unrated[0].score);
+    }
+
+    /// A snapshot without a source URL, a source name or a real ISO date is
+    /// rejected by the schema, so provenance can never be lost on import.
+    #[test]
+    fn snapshot_without_source_or_date_is_rejected() {
+        let db = migrated();
+        let guard = db.connection();
+        let insert = |as_of: &str, source: &str, source_url: &str| {
+            guard.execute(
+                "INSERT INTO model_intelligence
+                    (provider, model_id, dimension, score, as_of, source, source_url)
+                 VALUES ('p', 'm', 'general', 10.0, ?1, ?2, ?3)",
+                params![as_of, source, source_url],
+            )
+        };
+
+        assert!(insert("2026-12-11", "aa", "").is_err(), "empty source_url");
+        assert!(
+            insert("2026-12-11", "", "https://x").is_err(),
+            "empty source"
+        );
+        assert!(
+            insert("not-a-date", "aa", "https://x").is_err(),
+            "as_of must be an ISO date"
+        );
+        assert!(insert("2026-12-11", "aa", "https://x").is_ok());
+    }
+
+    /// The dimension allowlist is enforced in SQL: a typo is an error, not a
+    /// silent extra dimension the selector would never read.
+    #[test]
+    fn intelligence_dimension_allowlist_rejects_typos() {
+        let db = migrated();
+        let guard = db.connection();
+        let inserted = guard.execute(
+            "INSERT INTO model_intelligence
+                (provider, model_id, dimension, score, as_of, source, source_url)
+             VALUES ('p', 'm', 'overall', 10.0, '2026-12-11', 'aa', 'https://x')",
+            [],
+        );
+        assert!(inserted.is_err());
+    }
+
+    /// import_snapshot.py writes raw SQL. This test pins the exact column
+    /// contract it may use and proves the repository reads the row back.
+    #[test]
+    fn python_style_insert_is_readable_through_the_latest_view() {
+        let db = migrated();
+        let guard = db.connection();
+        guard
+            .execute_batch(
+                "INSERT INTO model_intelligence (
+                    provider, model_id, dimension, score, as_of, source, source_url,
+                    confidence, aa_slug, slug_alias, time_per_task_min,
+                    cost_per_task_usd, price_in, price_out, context,
+                    tools, vision, reasoning, free_route, raw_ref
+                 ) VALUES (
+                    'mixlayer', 'qwen/qwen3.5-4b-free', 'general', NULL,
+                    '2026-12-11', 'artificialanalysis',
+                    'https://artificialanalysis.ai/models/qwen3-5-4b',
+                    'medium', 'qwen3-5-4b', NULL, NULL,
+                    NULL, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL, 'raw/2026-12-11/aa/qwen.txt'
+                 );",
+            )
+            .unwrap();
+
+        let rows = latest_intelligence(&guard).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.provider, "mixlayer");
+        assert_eq!(row.model_id, "qwen/qwen3.5-4b-free");
+        assert_eq!(row.score, None);
+        assert_eq!(row.confidence.as_deref(), Some("medium"));
+        assert_eq!(row.as_of, "2026-12-11");
+        assert_eq!(
+            row.source_url,
+            "https://artificialanalysis.ai/models/qwen3-5-4b"
+        );
+        assert_eq!(row.tools, None);
+        assert_eq!(row.free_route, None);
+    }
+
+    #[test]
+    fn task_demand_seed_covers_the_plan_classes() {
+        let db = migrated();
+        let guard = db.connection();
+        let demand = list_task_demand(&guard);
+        let classes: Vec<&str> = demand.iter().map(|row| row.task_class.as_str()).collect();
+        assert_eq!(
+            classes,
+            vec![
+                "debug",
+                "design",
+                "edit",
+                "general",
+                "io",
+                "mechanical",
+                "review",
+                "test",
+                "vision"
+            ],
+            "the allowlist from the plan is seeded once, sorted"
+        );
+
+        let debug = demand.iter().find(|row| row.task_class == "debug").unwrap();
+        assert_eq!(
+            debug.needs_reasoning, None,
+            "the plan names only scores for debug"
+        );
+        assert_eq!(
+            debug
+                .requirements
+                .iter()
+                .map(|req| (req.dimension.as_str(), req.min_score))
+                .collect::<Vec<_>>(),
+            vec![("agentic", 40.0), ("coding", 45.0)]
+        );
+
+        let vision = demand
+            .iter()
+            .find(|row| row.task_class == "vision")
+            .unwrap();
+        assert_eq!(vision.needs_vision, Some(true));
+
+        let general = demand
+            .iter()
+            .find(|row| row.task_class == "general")
+            .unwrap();
+        assert!(
+            general.requirements.is_empty(),
+            "general adds no constraint"
+        );
+        assert_eq!(general.needs_reasoning, None);
+        assert_eq!(general.needs_tools, None);
+
+        // Re-running the migration must not duplicate the seed.
+        drop(guard);
+        db.migrate().unwrap();
+        let guard = db.connection();
+        assert_eq!(list_task_demand(&guard).len(), 9);
+    }
+
+    #[test]
+    fn task_demand_upsert_replaces_requirements_idempotently() {
+        let db = migrated();
+        let guard = db.connection();
+        let calibrated = TaskDemandRow {
+            task_class: "debug".to_string(),
+            needs_tools: Some(true),
+            needs_vision: None,
+            needs_reasoning: Some(true),
+            source: Some("calibration".to_string()),
+            as_of: Some("2027-01-01".to_string()),
+            notes: Some("raised after the M1 snapshot".to_string()),
+            requirements: vec![TaskDemandRequirement {
+                dimension: "coding".to_string(),
+                min_score: 50.0,
+            }],
+        };
+        upsert_task_demand(&guard, &calibrated).unwrap();
+        upsert_task_demand(&guard, &calibrated).unwrap();
+
+        let demand = list_task_demand(&guard);
+        assert_eq!(demand.len(), 9, "an upsert never adds a class");
+        let debug = demand.iter().find(|row| row.task_class == "debug").unwrap();
+        assert_eq!(debug.source.as_deref(), Some("calibration"));
+        assert_eq!(debug.notes.as_deref(), Some("raised after the M1 snapshot"));
+        assert_eq!(debug.requirements.len(), 1, "old requirements are replaced");
+        assert_eq!(debug.requirements[0].dimension, "coding");
+        assert_eq!(debug.requirements[0].min_score, 50.0);
+    }
+
+    /// One conflicting row rejects the whole import, exactly like the Python
+    /// importer: a snapshot is atomic, never partially applied.
+    #[test]
+    fn a_conflict_in_the_batch_rejects_the_whole_import() {
+        let db = migrated();
+        let mut guard = db.connection();
+        import_model_intelligence(
+            &mut guard,
+            &[intelligence_row(
+                "existing",
+                "general",
+                Some(20.0),
+                "2026-12-11",
+            )],
+        )
+        .unwrap();
+
+        let batch = vec![
+            intelligence_row("fresh-model", "general", Some(10.0), "2026-12-11"),
+            intelligence_row("existing", "general", Some(21.0), "2026-12-11"),
+        ];
+        assert!(import_model_intelligence(&mut guard, &batch).is_err());
+
+        let fresh: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM model_intelligence WHERE model_id = 'fresh-model'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fresh, 0, "a rejected import leaves no rows behind");
+        let existing: f64 = guard
+            .query_row(
+                "SELECT score FROM model_intelligence WHERE model_id = 'existing'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(existing, 20.0);
+    }
+
+    /// A synthetic fixture imported for tests must stay unusable at runtime,
+    /// and must not shadow a measured reading with a newer date.
+    #[test]
+    fn synthetic_snapshots_stay_out_of_runtime_reads() {
+        let db = migrated();
+        let mut guard = db.connection();
+
+        let measured = intelligence_row(
+            "deepseek-v4.1-flash-free",
+            "general",
+            Some(32.0),
+            "2026-12-11",
+        );
+        let mut synthetic = intelligence_row(
+            "deepseek-v4.1-flash-free",
+            "general",
+            Some(99.0),
+            "2026-12-20",
+        );
+        synthetic.source_url = format!("{SYNTHETIC_SOURCE_URL_PREFIX}fixture/deepseek");
+        import_model_intelligence(&mut guard, &[measured, synthetic]).unwrap();
+
+        let total: i64 = guard
+            .query_row("SELECT COUNT(*) FROM model_intelligence", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(total, 2, "the journal keeps both rows for inspection");
+
+        let rows = latest_intelligence(&guard).unwrap();
+        assert_eq!(rows.len(), 1, "runtime sees only the measured row");
+        assert_eq!(rows[0].score, Some(32.0), "newer synthetic does not win");
+
+        let for_model =
+            latest_intelligence_for(&guard, "opencode-free", "deepseek-v4.1-flash-free").unwrap();
+        assert_eq!(for_model.len(), 1);
+        assert_eq!(for_model[0].score, Some(32.0));
+
+        // A model that exists only as a fixture is invisible at runtime.
+        let mut only_fixture =
+            intelligence_row("fixture-only", "general", Some(50.0), "2026-12-11");
+        only_fixture.source_url = format!("{SYNTHETIC_SOURCE_URL_PREFIX}fixture/only");
+        import_model_intelligence(&mut guard, &[only_fixture]).unwrap();
+        assert!(
+            latest_intelligence(&guard)
+                .unwrap()
+                .iter()
+                .all(|row| row.model_id != "fixture-only"),
+            "a tests-only row never reaches the runtime reader"
+        );
+    }
+
+    /// An unreadable schema is an error, not an empty snapshot: the store must
+    /// distinguish "the load failed" from "nothing has been measured yet".
+    #[test]
+    fn unreadable_intelligence_is_an_error_not_an_empty_snapshot() {
+        let db = Db::open_in_memory().unwrap();
+        let guard = db.connection();
+        assert!(latest_intelligence(&guard).is_err());
+        assert!(read_latest_intelligence(&guard).is_err());
+        assert!(latest_intelligence_for(&guard, "p", "m").is_err());
     }
 }

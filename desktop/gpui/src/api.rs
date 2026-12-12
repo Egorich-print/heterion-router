@@ -583,6 +583,98 @@ pub struct UsageBucket {
     pub tokens_output: i64,
 }
 
+/// UTC Unix seconds; from inclusive, to exclusive. Bucket size is in seconds.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeries {
+    pub from: i64,
+    pub to: i64,
+    pub as_of: i64,
+    pub bucket: u32,
+    pub points: Vec<UsageSeriesPoint>,
+    pub totals: UsageSeriesTotals,
+    pub by_provider: Vec<UsageSeriesBreakdown>,
+    pub by_model: Vec<UsageSeriesBreakdown>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesPoint {
+    pub start: i64,
+    pub end: i64,
+    pub requests: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesTotals {
+    pub requests: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub latency: UsageSeriesLatency,
+    pub coverage: UsageSeriesCoverage,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesLatency {
+    pub p50_ms: Option<u64>,
+    pub p95_ms: Option<u64>,
+    pub samples: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesCoverage {
+    pub input_tokens: UsageFieldCoverage,
+    pub output_tokens: UsageFieldCoverage,
+    pub cache_read_tokens: UsageFieldCoverage,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageFieldCoverage {
+    pub reported: u64,
+    pub estimated: u64,
+    pub historical: u64,
+    pub unknown: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesBreakdown {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub other: bool,
+    pub requests: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+}
+
+pub fn usage_series_path(days: u32, provider: Option<&str>, model: Option<&str>) -> String {
+    let mut path = format!("/api/usage/series?days={days}");
+    for (name, value) in [("provider", provider), ("model", model)] {
+        if let Some(value) = value {
+            use std::fmt::Write as _;
+            path.push('&');
+            path.push_str(name);
+            path.push('=');
+            for b in value.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                    path.push(char::from(b));
+                } else {
+                    let _ = write!(path, "%{b:02X}");
+                }
+            }
+        }
+    }
+    path
+}
+
 /// `GET /api/logs` — recent calls, newest first.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct LogsResponse {

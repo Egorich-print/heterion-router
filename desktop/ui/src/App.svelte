@@ -5,6 +5,7 @@
   import Providers from "./views/Providers.svelte";
   import Keys from "./views/Keys.svelte";
   import Usage from "./views/Usage.svelte";
+  import ModelsLimits from "./views/ModelsLimits.svelte";
   import Logs from "./views/Logs.svelte";
   import Playground from "./views/Playground.svelte";
 
@@ -14,11 +15,13 @@
     ["providers", "Providers", Providers],
     ["keys", "Keys", Keys],
     ["usage", "Usage", Usage],
+    ["models-limits", "Models & Limits", ModelsLimits],
     ["logs", "Logs", Logs],
     ["playground", "Playground", Playground],
   ];
 
   let tab = $state("overview");
+  let usageDays = $state(7);
   let key = $state(loadKey());
   let draft = $state("");
   let health = $state(null);
@@ -39,6 +42,12 @@
     return () => {
       cancelled = true;
     };
+  });
+
+  $effect(() => {
+    const expire = (event) => { if (event.detail === key) signOut(); };
+    window.addEventListener("heterion-session-expired", expire);
+    return () => window.removeEventListener("heterion-session-expired", expire);
   });
 
   function unlock(event) {
@@ -74,13 +83,13 @@
         <small>{health ? `${health.backend} · ${health.status}` : "checking…"}</small>
       </div>
       {#each TABS as [id, label]}
-        <button class="nav" class:active={tab === id} onclick={() => (tab = id)}>{label}</button>
+        <button class="nav" class:active={tab === id} onclick={() => { usageDays = 7; tab = id; }}>{label}</button>
       {/each}
       <div style="flex:1"></div>
       <button class="nav" onclick={signOut}>Sign out</button>
     </aside>
     <main class="content">
-      <View {key} />
+      <View {key} initialDays={usageDays} onUsage={() => { usageDays = 1; tab = "usage"; }} onModelsLimits={() => (tab = "models-limits")} />
     </main>
   </div>
 {/if}

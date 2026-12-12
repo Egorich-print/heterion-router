@@ -6,8 +6,11 @@ use heterion_router_db::Result;
 
 /// One accounted request. Mirrors the columns `saveRequestUsage` writes.
 ///
-/// Field order follows the table: every column `usage_history` declares is
-/// bindable here, so a caller that knows a value has somewhere to put it.
+/// Field order follows the table: every *count* column `usage_history` declares
+/// is bindable here. The three `*_provenance` columns are not fields of the
+/// record — a count and its evidence travel together only when a caller can
+/// actually vouch for the evidence, so they ride beside it in
+/// [`record_usage_with_provenance`].
 #[derive(Debug, Clone, Default)]
 pub struct UsageRecord {
     pub provider: Option<String>,
@@ -188,19 +191,69 @@ pub fn record_call_log(conn: &Connection, record: &CallLogRecord) -> Result<()> 
     Ok(())
 }
 
-/// Append a usage row.
-pub fn record_usage(conn: &Connection, record: &UsageRecord) -> Result<()> {
+/// What a booked token count is grounded in.
+///
+/// The value names the evidence, not a confidence: `Reported` means the
+/// upstream published the count in its own usage frame, `Estimated` means the
+/// gateway filled a count the upstream never sent, and `Unknown` means nothing
+/// here knows. `Unknown` is the honest label for a caller that states
+/// nothing, and it is how a row written before the provenance columns existed
+/// reads as well (that row keeps NULL): both mean "no evidence", never "zero
+/// reported".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TokenProvenance {
+    #[default]
+    Unknown,
+    Reported,
+    Estimated,
+}
+
+impl TokenProvenance {
+    /// The spelling the `usage_history` CHECK constraint allows.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reported => "reported",
+            Self::Estimated => "estimated",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Provenance of the three payable counts of one `usage_history` row.
+///
+/// `cache_read` has no `Estimated` state by construction: the gateway never
+/// estimates a cache hit, so a cache count is either the upstream's own or not
+/// evidence at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsageProvenance {
+    pub input: TokenProvenance,
+    pub output: TokenProvenance,
+    pub cache_read: TokenProvenance,
+}
+
+/// Append a usage row, stating where each count came from.
+///
+/// A new row always states a provenance — `unknown` when the caller says
+/// nothing — so a reader never has to guess whether NULL means "not answered
+/// here" or "written before the columns existed". Historical rows are never
+/// touched: this only ever inserts.
+pub fn record_usage_with_provenance(
+    conn: &Connection,
+    record: &UsageRecord,
+    provenance: UsageProvenance,
+) -> Result<()> {
     conn.execute(
         "INSERT INTO usage_history (
             provider, model, connection_id, account_key, account_label,
             account_label_priority, api_key_id, api_key_name,
             tokens_input, tokens_output, tokens_cache_read, tokens_cache_creation,
             tokens_reasoning, service_tier, status, success, latency_ms, ttft_ms,
-            error_code, timestamp
+            error_code, tokens_input_provenance, tokens_output_provenance,
+            tokens_cache_read_provenance, timestamp
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
             COALESCE(?14, 'standard'), ?15, ?16, ?17, ?18, ?19,
-            datetime('now')
+            ?20, ?21, ?22, datetime('now')
         )",
         params![
             record.provider,
@@ -222,9 +275,21 @@ pub fn record_usage(conn: &Connection, record: &UsageRecord) -> Result<()> {
             record.latency_ms,
             record.ttft_ms,
             record.error_code,
+            provenance.input.as_str(),
+            provenance.output.as_str(),
+            provenance.cache_read.as_str(),
         ],
     )?;
     Ok(())
+}
+
+/// Append a usage row whose counts carry no stated provenance.
+///
+/// Kept for callers that cannot say where their numbers came from — tests, and
+/// any path not yet wired to the estimate boundary. The row says `unknown`,
+/// never `reported`, so a count with no source is never mistaken for one.
+pub fn record_usage(conn: &Connection, record: &UsageRecord) -> Result<()> {
+    record_usage_with_provenance(conn, record, UsageProvenance::default())
 }
 
 #[cfg(test)]
@@ -639,6 +704,121 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    /// Where each payable count came from is part of the row, not a guess the
+    /// reader has to make: a report, an estimate, or no evidence at all.
+    #[test]
+    fn provenance_round_trips_through_the_writer() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let guard = db.connection();
+
+        record_usage_with_provenance(
+            &guard,
+            &UsageRecord {
+                tokens_input: 100,
+                tokens_output: 50,
+                tokens_cache_read: 20,
+                ..Default::default()
+            },
+            UsageProvenance {
+                input: TokenProvenance::Reported,
+                output: TokenProvenance::Estimated,
+                cache_read: TokenProvenance::Unknown,
+            },
+        )
+        .unwrap();
+
+        let (input, output, cache_read): (Option<String>, Option<String>, Option<String>) = guard
+            .query_row(
+                "SELECT tokens_input_provenance, tokens_output_provenance,
+                        tokens_cache_read_provenance
+                 FROM usage_history",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(input.as_deref(), Some("reported"), "input provenance");
+        assert_eq!(output.as_deref(), Some("estimated"), "output provenance");
+        // "No evidence" is written as the word, never left as NULL: a NULL is
+        // reserved for rows that predate the columns.
+        assert_eq!(
+            cache_read.as_deref(),
+            Some("unknown"),
+            "cache-read provenance"
+        );
+    }
+
+    /// A caller that states nothing must not look like a caller that proved
+    /// something: an unlabelled new row is unknown, not NULL and never
+    /// `reported`.
+    #[test]
+    fn a_new_row_without_a_statement_is_unknown_not_null() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let guard = db.connection();
+
+        record_usage(&guard, &UsageRecord::default()).unwrap();
+
+        let (input, output, cache_read): (Option<String>, Option<String>, Option<String>) = guard
+            .query_row(
+                "SELECT tokens_input_provenance, tokens_output_provenance,
+                        tokens_cache_read_provenance
+                 FROM usage_history",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(input.as_deref(), Some("unknown"), "input provenance");
+        assert_eq!(output.as_deref(), Some("unknown"), "output provenance");
+        assert_eq!(
+            cache_read.as_deref(),
+            Some("unknown"),
+            "cache-read provenance"
+        );
+    }
+
+    /// Rows written before the columns existed keep their NULL: a later write
+    /// never touches them, so history is not relabelled after the fact.
+    #[test]
+    fn a_later_write_never_backfills_a_historical_null() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let guard = db.connection();
+
+        // The shape a pre-provenance writer left behind.
+        guard
+            .execute(
+                "INSERT INTO usage_history (provider, model, tokens_input, timestamp)
+                 VALUES ('opencode-free', 'deepseek-v4.1-flash-free', 7, '2026-12-01 10:00:00')",
+                [],
+            )
+            .unwrap();
+        record_usage(&guard, &UsageRecord::default()).unwrap();
+
+        let mut statement = guard
+            .prepare(
+                "SELECT model, tokens_input_provenance FROM usage_history
+                 ORDER BY timestamp",
+            )
+            .unwrap();
+        let rows: Vec<(Option<String>, Option<String>)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(
+            rows[0].1, None,
+            "the historical row keeps its NULL provenance"
+        );
+        assert_eq!(rows[0].0.as_deref(), Some("deepseek-v4.1-flash-free"));
+        assert_eq!(
+            rows[1].1.as_deref(),
+            Some("unknown"),
+            "the new row states its provenance"
+        );
     }
 
     /// The five per-call token counters are five independent columns in each

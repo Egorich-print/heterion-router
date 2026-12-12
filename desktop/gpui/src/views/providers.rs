@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Entity, Hsla, IntoElement, Render, SharedString, Window,
-    div, px, rgba,
+    AnyElement, App, Context, CursorStyle, Entity, Hsla, IntoElement, Render, SharedString, Timer,
+    Window, div, px, rgba,
 };
 
 use crate::api::{
@@ -205,6 +205,25 @@ struct HealthProbe {
     started_unix: u64,
 }
 
+#[derive(Debug, serde::Serialize)]
+struct CodexLoginRequest {
+    method: &'static str,
+    name: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CodexLoginStart {
+    login_id: String,
+    auth_url: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CodexLoginStatus {
+    state: String,
+    email: Option<String>,
+    error: Option<String>,
+}
+
 /// The Providers section.
 pub struct ProvidersView {
     /// The loaded payload.
@@ -267,6 +286,10 @@ pub struct ProvidersView {
     matrix_group: &'static str,
     /// The provider being probed right now.
     probing_id: Option<String>,
+    /// A Codex browser login is pending.
+    codex_login_id: Option<String>,
+    /// Starting or polling the Codex login.
+    codex_login_busy: bool,
 }
 
 impl ProvidersView {
@@ -329,6 +352,8 @@ impl ProvidersView {
             matrix: Vec::new(),
             matrix_group: "all",
             probing_id: None,
+            codex_login_id: None,
+            codex_login_busy: false,
         };
 
         // The name editor reports every keystroke back to the view.
@@ -967,6 +992,116 @@ impl ProvidersView {
             .and_then(|data| data.connections.iter().find(|row| row.id == id))
     }
 
+    fn add_codex_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = api::session_client(cx) else {
+            self.error = Some("No active session.".to_string());
+            return;
+        };
+        self.codex_login_busy = true;
+        self.error = None;
+        self.notice = Some("Starting Codex browser login…".to_string());
+        api::spawn_request(
+            cx,
+            move || {
+                let start = client.post_json::<CodexLoginStart, _>(
+                    "/api/connections/oauth/codex/start",
+                    &CodexLoginRequest {
+                        method: "browser",
+                        name: "".to_string(),
+                    },
+                )?;
+                Ok(start)
+            },
+            move |result, view: &mut ProvidersView, cx| {
+                view.codex_login_busy = false;
+                match result {
+                    Ok(start) => {
+                        view.codex_login_id = Some(start.login_id.clone());
+                        if let Some(url) = start.auth_url.as_deref() {
+                            gpui::App::open_url(cx, url);
+                        }
+                        view.notice = Some(
+                            "Complete sign-in in your browser. This view will check the result."
+                                .to_string(),
+                        );
+                        view.poll_codex_login(cx, 0);
+                    }
+                    Err(error) => {
+                        view.notice = None;
+                        view.error = Some(error.to_string());
+                        crate::app::report_error(cx, &error);
+                    }
+                }
+                cx.notify();
+            },
+        );
+        let _ = window;
+    }
+
+    fn poll_codex_login(&mut self, cx: &mut Context<Self>, delay_seconds: u64) {
+        let Some(login_id) = self.codex_login_id.clone() else {
+            return;
+        };
+        let Some(client) = api::session_client(cx) else {
+            return;
+        };
+        let weak = cx.weak_entity();
+        let weak_done = weak.clone();
+        cx.spawn(async move |this, cx| {
+            if delay_seconds > 0 {
+                Timer::after(Duration::from_secs(delay_seconds)).await;
+            }
+            let Ok(is_pending) = this.update(cx, |view, _| {
+                view.codex_login_id.as_deref() == Some(login_id.as_str())
+            }) else {
+                return;
+            };
+            if !is_pending {
+                return;
+            }
+            let path = format!("/api/connections/oauth/codex/{login_id}");
+            let result = std::thread::spawn(move || client.get_json::<CodexLoginStatus>(&path))
+                .join();
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => return,
+            };
+            if let Some(view) = weak_done.upgrade() {
+                let _ = view.update(cx, |view, cx| {
+                    match result {
+                        Ok(status) if status.state == "connected" => {
+                            view.codex_login_id = None;
+                            view.restart_pending = true;
+                            view.notice = Some(format!(
+                                "Codex account connected{}; restart the gateway to add it to the active pool.",
+                                status.email.map(|email| format!(": {email}")).unwrap_or_default()
+                            ));
+                            view.refresh(cx);
+                        }
+                        Ok(status) if status.state == "failed" || status.state == "expired" => {
+                            view.codex_login_id = None;
+                            view.error = status.error.or_else(|| Some(format!(
+                                "Codex login {}.", status.state
+                            )));
+                        }
+                        Ok(_) => {
+                            if let Some(view) = weak.clone().upgrade() {
+                                view.update(cx, |view, cx| view.poll_codex_login(cx, 2));
+                            }
+                        }
+                        Err(error) => {
+                            view.codex_login_id = None;
+                            view.error = Some(error.to_string());
+                            crate::app::report_error(cx, &error);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Open or close the add-provider form.
     fn toggle_add_form(&mut self, cx: &mut Context<Self>) {
         if self.add_form_open {
@@ -1183,13 +1318,27 @@ impl ProvidersView {
             )
         };
 
+        let oauth_view = view.clone();
+        let oauth = widgets::compact_button(
+            "providers-add-codex-account",
+            if self.codex_login_busy {
+                "Checking Codex login…"
+            } else {
+                "Add Codex account"
+            },
+            !self.codex_login_busy && self.codex_login_id.is_none(),
+            move |window: &mut Window, cx: &mut App| {
+                oauth_view.update(cx, |view, cx| view.add_codex_account(window, cx));
+            },
+        );
+
         let mut section = div()
             .flex()
             .flex_col()
             .gap_2()
-            // The button is content-sized: inside a column it would stretch
+            // Buttons are content-sized: inside a column they would stretch
             // to the full width of the page.
-            .child(div().flex().child(toggle));
+            .child(div().flex().gap_2().child(toggle).child(oauth));
         if self.add_form_open {
             section = section.child(self.render_add_form(cx));
         }

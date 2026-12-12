@@ -546,10 +546,35 @@ pub async fn provider_catalog(
                 .iter()
                 .filter(|row| seen.insert(row.model_id.as_str()))
                 .map(|row| {
+                    let stale = row.stale_at.is_some();
+                    // Any authoritative observation proves the model was supported
+                    // then; misses change freshness, not that historical evidence.
+                    let support = if row.observed_unix > 0 {
+                        "supported"
+                    } else {
+                        "unknown"
+                    };
+                    let freshness = if stale {
+                        "stale"
+                    } else if row.observed_unix > 0 {
+                        "fresh"
+                    } else {
+                        "unknown"
+                    };
                     json!({
                         "id": row.model_id,
                         "context_length": row.context_length,
                         "connection_id": row.connection_id,
+                        "support": support,
+                        "freshness": freshness,
+                        "source": Value::Null,
+                        "as_of": row.fetched_at,
+                        "last_seen": (row.observed_unix > 0).then_some(row.observed_unix),
+                        "stale_at": row.stale_at,
+                        "misses": row.misses,
+                        "admitted": row.admitted,
+                        "admission": if row.observed_unix == 0 { "unknown" } else if row.admitted { "admitted_to_auto" } else { "excluded_from_auto" },
+                        "reason": (row.misses >= 2).then_some("two_consecutive_misses"),
                     })
                 })
                 .collect();
@@ -1499,6 +1524,115 @@ pub async fn usage(
         "by_provider": buckets(&summary.by_provider),
         "by_model": buckets(&summary.by_model),
     }))
+}
+
+/// List published benchmark observations; unknown scores remain JSON null.
+pub async fn intelligence_models(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> Json<Value> {
+    let now = crate::now_unix();
+    let snapshot = state.intelligence.snapshot();
+    let rows: Vec<_> = snapshot
+        .observations()
+        .map(|observation| {
+            json!({
+                "provider": observation.provider,
+                "model_id": observation.model_id,
+                "dimension": observation.dimension,
+                "score": observation.score,
+                "band": null,
+                "freshness": observation.freshness(now),
+                "source": observation.source,
+                "source_url": observation.source_url,
+                "as_of": observation.as_of,
+                "confidence": observation.confidence,
+                "time_per_task_min": observation.time_per_task_min,
+            })
+        })
+        .collect();
+    Json(json!({"models": rows}))
+}
+
+/// Publish a fresh immutable snapshot after an offline import; no DB writes.
+pub async fn reload_intelligence(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> (StatusCode, Json<Value>) {
+    let Some(db) = state.db.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "intelligence storage unavailable"})),
+        );
+    };
+    match tokio::task::spawn_blocking(move || state.intelligence.reload(&db)).await {
+        Ok(Ok(snapshot)) => (
+            StatusCode::OK,
+            Json(json!({"observations": snapshot.observations().count()})),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "intelligence reload failed"})),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSeriesQuery {
+    days: u32,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+fn usage_series_filter(value: Option<&str>, max: usize) -> bool {
+    value.is_none_or(|value| {
+        !value.is_empty()
+            && value.len() <= max
+            && value.trim() == value
+            && !value.chars().any(char::is_control)
+    })
+}
+
+/// One rolling UTC history window for the operator dashboard.
+pub async fn usage_series(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    Query(query): Query<UsageSeriesQuery>,
+) -> Result<Json<heterion_router_db::usage_series::Series>, (StatusCode, Json<Value>)> {
+    if !matches!(query.days, 1 | 7 | 30 | 90)
+        || !usage_series_filter(query.provider.as_deref(), 128)
+        || !usage_series_filter(query.model.as_deref(), 512)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid usage series filter"})),
+        ));
+    }
+    let Some(db) = state.db.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "usage storage unavailable"})),
+        ));
+    };
+    let to = crate::provider_sync::unix_now().min(i64::MAX as u64) as i64;
+    let result = tokio::task::spawn_blocking(move || {
+        heterion_router_db::usage_series::read(
+            &db.connection(),
+            query.days,
+            to,
+            query.provider.as_deref(),
+            query.model.as_deref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(series)) => Ok(Json(series)),
+        _ => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "usage series unavailable"})),
+        )),
+    }
 }
 
 /// `GET /api/logs?limit=50` — recent calls, newest first.
@@ -2567,6 +2701,41 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_catalog_projects_authoritative_support_and_freshness() {
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        db.connection().execute(
+            "INSERT INTO provider_catalog (provider, connection_id, model_id, context_length, fetched_at, misses, stale_at, admitted, observed_unix, first_seen_unix) VALUES ('p', 'c', 'm', 32768, '2026-12-10 12:00:00', 0, NULL, 0, 1796904000, 1796817600), ('p', 'c', 'old', NULL, '2026-12-01 12:00:00', 2, '2026-12-10 12:00:00', 1, 1796126400, 1795000000)", [],
+        ).unwrap();
+        let state = AppState::with_db(Arc::new(EchoBackend), db);
+        let body = body_of(
+            provider_catalog(State(state), ManageAuthenticated)
+                .await
+                .into_response(),
+        )
+        .await;
+        let models = body["providers"][0]["models"].as_array().unwrap();
+        let fresh = models.iter().find(|row| row["id"] == "m").unwrap();
+        assert_eq!(fresh["context_length"], 32768);
+        assert_eq!(fresh["connection_id"], "c");
+        assert_eq!(fresh["support"], "supported");
+        assert_eq!(fresh["freshness"], "fresh");
+        assert_eq!(fresh["source"], Value::Null);
+        assert_eq!(fresh["as_of"], "2026-12-10 12:00:00");
+        assert_eq!(fresh["last_seen"], 1796904000);
+        assert_eq!(fresh["stale_at"], Value::Null);
+        assert_eq!(fresh["admitted"], false);
+        assert_eq!(fresh["admission"], "excluded_from_auto");
+        let stale = models.iter().find(|row| row["id"] == "old").unwrap();
+        assert_eq!(stale["freshness"], "stale");
+        assert_eq!(stale["support"], "supported");
+        assert_eq!(stale["last_seen"], 1796126400);
+        assert_eq!(stale["stale_at"], "2026-12-10 12:00:00");
+        assert_eq!(stale["misses"], 2);
+        assert_eq!(stale["reason"], "two_consecutive_misses");
     }
 
     /// Exa Search speaks its own protocol (`executor: "exa"`), so it carries

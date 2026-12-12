@@ -412,10 +412,30 @@ fn serving_gateway() -> FakeGateway {
         "/api/connections" => Reply::ok(CONNECTIONS),
         "/api/keys" => Reply::ok(KEYS),
         "/api/usage" => Reply::ok(USAGE),
+        "/api/usage/series?days=1&provider=p&model=m%2Bx%2F%C3%A5" => {
+            Reply::ok(include_str!("../../shared-fixtures/usage-series.json"))
+        }
         "/api/logs" => Reply::ok(LOGS),
         "/api/logs/app" => Reply::ok(APP_LOGS),
         other => Reply::error(404, &format!(r#"{{"error":"no route {other}"}}"#)),
     })
+}
+
+#[test]
+fn usage_series_decodes_null_and_zero_from_the_gateway_fixture() {
+    let gateway = serving_gateway();
+    let client = api::ApiClient::new(gateway.base(), OPERATOR_KEY);
+    let path = api::usage_series_path(1, Some("p"), Some("m+x/å"));
+    let series: api::UsageSeries = client.get_json(&path).unwrap();
+    assert_eq!(series.to - series.from, 86_400);
+    assert_eq!(series.points.len(), 24);
+    assert_eq!(series.points[0].requests, 0);
+    assert_eq!(series.totals.requests, 2);
+    assert_eq!(series.totals.input_tokens, Some(0));
+    assert_eq!(series.totals.cache_read_tokens, None);
+    assert_eq!(series.totals.latency.p95_ms, None);
+    assert_eq!(series.totals.coverage.input_tokens.reported, 1);
+    assert_eq!(series.by_model[0].model.as_deref(), Some("m+x/å"));
 }
 
 #[test]

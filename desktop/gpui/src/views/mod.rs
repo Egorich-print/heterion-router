@@ -7,6 +7,7 @@ pub mod auto;
 pub mod combos;
 pub mod keys;
 pub mod logs;
+pub mod models_limits;
 pub mod overview;
 pub mod playground;
 pub mod providers;

@@ -37,6 +37,12 @@ pub fn model_context_limit(model: &str) -> u32 {
     crate::model_spec::model_spec(model).context_window
 }
 
+/// Provider-aware variant: the same slug behind two platforms can have two
+/// windows (Codex vs AgentRouter).
+pub fn model_context_limit_for(provider: &str, model: &str) -> u32 {
+    crate::model_spec::model_spec_for(provider, model).context_window
+}
+
 /// Partition result indicating initial user goal index and active tail cutoff boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartitionPlan {

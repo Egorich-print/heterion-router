@@ -8,6 +8,7 @@
 pub mod admin;
 pub mod antigravity;
 pub mod apikeys;
+pub mod auto_intelligence;
 pub mod auth;
 pub mod backend;
 pub mod budgets;
@@ -33,6 +34,7 @@ pub mod grok_cli;
 pub mod guardrails;
 pub mod ids;
 pub mod inspector;
+pub mod intelligence;
 pub mod loop_guard;
 pub mod model_spec;
 pub mod openai;
@@ -49,6 +51,7 @@ pub mod restart;
 pub mod routing;
 pub mod spread;
 pub mod sticky;
+pub mod task_class;
 pub mod trust;
 pub mod ui;
 pub mod usage_estimate;
@@ -241,6 +244,7 @@ const HEADER_MODEL_USED: &str = "x-router-model-used";
 pub struct AppState {
     pub(crate) backend: Arc<dyn ChatBackend>,
     pub(crate) db: Option<Arc<Db>>,
+    pub(crate) intelligence: Arc<intelligence::IntelligenceStore>,
     pub(crate) require_auth: bool,
     pub(crate) prices: PriceTable,
     pub(crate) registry: Option<Arc<ProviderRegistry>>,
@@ -295,6 +299,7 @@ impl AppState {
         Self {
             backend,
             db: None,
+            intelligence: Arc::default(),
             require_auth: false,
             prices: PriceTable::with_defaults(),
             registry: None,
@@ -316,6 +321,7 @@ impl AppState {
     pub fn with_db(backend: Arc<dyn ChatBackend>, db: Arc<Db>) -> Self {
         Self {
             backend,
+            intelligence: Arc::new(intelligence::IntelligenceStore::load(&db)),
             db: Some(db),
             require_auth: false,
             prices: PriceTable::with_defaults(),
@@ -369,6 +375,7 @@ impl AppState {
 
     /// Attach the router, so the admin API can explain the `auto` plan.
     pub fn with_router(mut self, router: Arc<routing::RoutingBackend>) -> Self {
+        router.attach_intelligence(Arc::clone(&self.intelligence));
         self.router = Some(router);
         self
     }
@@ -378,6 +385,9 @@ impl AppState {
     /// A gateway without a router (tests, the echo backend) has no plan to
     /// explain, and the admin API says so instead of pretending.
     pub fn with_router_opt(mut self, router: Option<Arc<routing::RoutingBackend>>) -> Self {
+        if let Some(router) = router.as_ref() {
+            router.attach_intelligence(Arc::clone(&self.intelligence));
+        }
         self.router = router;
         self
     }
@@ -480,6 +490,9 @@ pub fn build_router_with(state: AppState, cache_layer: cache::CacheLayer) -> Rou
         .route("/api/routing/plan", get(admin::routing_plan))
         .route("/api/router/sticky/reset", post(admin::reset_sticky))
         .route("/api/usage", get(admin::usage))
+        .route("/api/usage/series", get(admin::usage_series))
+        .route("/api/intelligence/models", get(admin::intelligence_models))
+        .route("/api/intelligence/reload", post(admin::reload_intelligence))
         .route("/api/logs", get(admin::logs))
         .route("/api/logs/app", get(admin::logs_app))
         .route("/api/keys", get(admin::keys).post(admin::create_key))
@@ -750,6 +763,7 @@ async fn chat_completions(
         return tool_loop_response(&signal);
     }
     stamp_sticky_identity(&mut request, &headers, &auth);
+    task_class::stamp_task_class(&mut request, &headers);
     let token = backend::stamp_attribution(&mut request);
     if request.stream {
         tracing::info!("completion model={} stream=true", request.model);
@@ -2257,6 +2271,7 @@ async fn delete_response(
 async fn responses(
     State(state): State<AppState>,
     auth: Authenticated,
+    headers: axum::http::HeaderMap,
     JsonBody(request): JsonBody<Value>,
 ) -> Response {
     let should_store = request
@@ -2282,6 +2297,7 @@ async fn responses(
     if !auth.allows_model(&request.model) {
         return forbidden_response("model is not allowed for this api key");
     }
+    task_class::stamp_task_class(&mut request, &headers);
     let token = backend::stamp_attribution(&mut request);
     if request.stream {
         tracing::info!("responses model={} stream=true", request.model);

@@ -1,112 +1,73 @@
 <script>
+  import { untrack } from "svelte";
   import { getJson } from "../api.js";
-
-  let { key } = $props();
-  let days = $state(7);
-  let data = $state(null);
-  let error = $state("");
-
+  const WINDOWS = [1, 7, 30, 90], FIELDS = ["input_tokens", "output_tokens", "cache_read_tokens"], NAMES = ["Input", "Output", "Cache read"], COLORS = ["#4f8cff", "#3fb950", "#d29922", "#f85149", "#a371f7", "#8b98a9"];
+  let { key, initialDays = 7 } = $props();
+  let days = $state(untrack(() => initialDays)), metric = $state("requests"), provider = $state(""), model = $state("");
+  let snapshot = $state(null), snapshotFilter = $state(""), filterOptions = $state(null), loading = $state(false), error = $state(""), requestId = 0;
+  function filterKey() { const p = new URLSearchParams({ days: String(days) }); if (provider) p.set("provider", provider); if (model) p.set("model", model); return p.toString(); }
   $effect(() => {
     if (!key) return;
-    const window = days;
-    let cancelled = false;
-    getJson(`/api/usage?days=${window}&limit=10`, key)
-      .then((payload) => {
-        if (!cancelled) {
-          data = payload;
-          error = payload.error ?? "";
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) error = err.message;
-      });
-    return () => {
-      cancelled = true;
-    };
+    const query = filterKey(), controller = new AbortController(), id = ++requestId;
+    loading = true; error = "";
+    getJson("/api/usage/series?" + query, key, controller.signal).then((value) => { if (id === requestId) { snapshot = value; snapshotFilter = query; if (!provider && !model) filterOptions = value; } }).catch((err) => { if (id === requestId && err.name !== "AbortError") error = err.message; }).finally(() => { if (id === requestId) loading = false; });
+    return () => controller.abort();
   });
-
-  const compact = (value) =>
-    value >= 1_000_000
-      ? `${(value / 1_000_000).toFixed(1)}M`
-      : value >= 1_000
-        ? `${(value / 1_000).toFixed(1)}k`
-        : String(value ?? 0);
-
-  const successRate = $derived(
-    data && data.requests > 0 ? Math.round((data.successes / data.requests) * 100) : null,
-  );
+  const current = $derived(snapshot && snapshotFilter === filterKey() ? snapshot : null);
+  const rows = $derived(current?.points ?? []), totals = $derived(current?.totals);
+  const chartFields = $derived(metric === "tokens" ? FIELDS : [metric === "errors" ? "failures" : "requests"]);
+  const chartMaximum = $derived(Math.max(1, ...rows.flatMap((p) => chartFields.map((f) => p[f] ?? 0))));
+  const topProviders = $derived(current ? (current.by_provider.length > 5 ? [...current.by_provider.slice(0, 5), { other: true, requests: current.by_provider.slice(5).reduce((sum, row) => sum + row.requests, 0) }] : current.by_provider) : []);
+  const providerTotal = $derived(topProviders.reduce((sum, row) => sum + row.requests, 0));
+  const donutCircumference = 276.46;
+  const providers = $derived((filterOptions?.by_provider ?? []).filter((row) => !row.other && row.provider));
+  const models = $derived((filterOptions?.by_model ?? []).filter((row) => !row.other && row.model && (!provider || row.provider === provider)));
+  function compact(n) { if (n == null) return "Unknown"; return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n); }
+  function dateLabel(s, date = false) { return new Intl.DateTimeFormat(undefined, date ? { timeZone:"UTC", month:"short", day:"numeric", hour:"2-digit", hour12:false } : { timeZone:"UTC", hour:"2-digit", hour12:false }).format(new Date(s * 1000)) + " UTC"; }
+  function coverage(field) { const c = totals?.coverage?.[field]; return c ? "Reported " + c.reported + " · estimated " + c.estimated + " · historical " + c.historical + " · unknown " + c.unknown : "Coverage unavailable"; }
+  function providerClick(row) { provider = row.other ? "" : (provider === row.provider ? "" : row.provider ?? ""); model = ""; }
+  function modelClick(row) { if (row.other) { model = ""; provider = ""; } else if (model === row.model && provider === row.provider) { model = ""; provider = ""; } else { provider = row.provider ?? ""; model = row.model ?? ""; } }
 </script>
-
-<h1>Usage</h1>
-<p class="sub">Aggregated from <code>usage_history</code>, the table both the JS and Rust gateways write.</p>
-
-{#if error}<div class="error">{error}</div>{/if}
-
-<div class="toolbar">
-  <label>
-    window
-    <select bind:value={days}>
-      <option value={1}>24 hours</option>
-      <option value={7}>7 days</option>
-      <option value={30}>30 days</option>
-      <option value={90}>90 days</option>
-    </select>
-  </label>
+<h1>Usage</h1><p class="sub">Recorded gateway requests · rolling UTC window</p>
+<div class="toolbar" aria-label="Usage filters">
+  <label>Window <select bind:value={days} aria-label="History window">{#each WINDOWS as d}<option value={d}>{d === 1 ? "24 hours" : d + " days"}</option>{/each}</select></label>
+  <label>Provider <select bind:value={provider} onchange={() => model = ""} aria-label="Filter by provider"><option value="">All providers</option>{#each providers as row}<option value={row.provider}>{row.provider}</option>{/each}</select></label>
+  <label>Model <select bind:value={model} aria-label="Filter by model"><option value="">All models</option>{#each models as row}<option value={row.model}>{row.provider}/{row.model}</option>{/each}</select></label>
+  <div class="metric-tabs" role="group" aria-label="Chart metric">{#each ["requests", "tokens", "errors"] as choice}<button class:active={metric === choice} aria-pressed={metric === choice} onclick={() => metric = choice}>{choice}</button>{/each}</div>
+  {#if loading}<span class="muted" role="status">Updating…</span>{/if}
 </div>
-
-{#if data && data.requests !== undefined}
-  <div class="cards">
-    <div class="card">
-      <div class="value">{compact(data.requests)}</div>
-      <div class="label">requests</div>
-    </div>
-    <div class="card">
-      <div class="value">{successRate === null ? "—" : `${successRate}%`}</div>
-      <div class="label">success</div>
-    </div>
-    <div class="card">
-      <div class="value">{compact(data.tokens_input)}</div>
-      <div class="label">tokens in</div>
-    </div>
-    <div class="card">
-      <div class="value">{compact(data.tokens_output)}</div>
-      <div class="label">tokens out</div>
-    </div>
-    <div class="card">
-      <div class="value">{compact(data.tokens_cache_read)}</div>
-      <div class="label">cache read</div>
-    </div>
-  </div>
-
-  <h2>Top providers</h2>
-  <table>
-    <thead><tr><th>provider</th><th class="num">requests</th><th class="num">tokens in</th><th class="num">tokens out</th></tr></thead>
-    <tbody>
-      {#each data.by_provider as row}
-        <tr>
-          <td class="mono">{row.key}</td>
-          <td class="num">{compact(row.requests)}</td>
-          <td class="num">{compact(row.tokens_input)}</td>
-          <td class="num">{compact(row.tokens_output)}</td>
-        </tr>
-      {/each}
-    </tbody>
-  </table>
-
-  <h2>Top models</h2>
-  <table>
-    <thead><tr><th>model</th><th class="num">requests</th><th class="num">tokens in</th><th class="num">tokens out</th></tr></thead>
-    <tbody>
-      {#each data.by_model as row}
-        <tr>
-          <td class="mono">{row.key}</td>
-          <td class="num">{compact(row.requests)}</td>
-          <td class="num">{compact(row.tokens_input)}</td>
-          <td class="num">{compact(row.tokens_output)}</td>
-        </tr>
-      {/each}
-    </tbody>
-  </table>
-{:else if !error}
-  <p class="muted">loading…</p>
-{/if}
+{#if error}<div class="error" role="alert">Could not load these filters: {error}{#if snapshot} Previous snapshot retained for {snapshotFilter.replaceAll("&", ", ")} only.{/if}</div>{/if}
+{#if snapshot && !current && !loading && !error}<p class="muted">Previous snapshot hidden; it belongs to different filters.</p>{/if}
+{#if current}
+  {#if totals.requests === 0}<p class="empty">No recorded requests in this UTC window.</p>{:else}
+  <section class="summary" aria-label="Usage totals"><div class="summary-main"><span class="eyebrow">Recorded requests</span><strong>{compact(totals.requests)}</strong><span>{compact(totals.successes)} succeeded · {compact(totals.failures)} failed</span></div>
+    <div class="summary-tokens">{#each FIELDS as field, i}<div><span class="eyebrow">{NAMES[i]} tokens</span><strong>{compact(totals[field])}</strong><small>{coverage(field)}</small></div>{/each}</div>
+    <div class="latency"><span class="eyebrow">Latency · {totals.latency.samples} samples</span><strong>p50 {totals.latency.p50_ms == null ? "Unknown" : compact(totals.latency.p50_ms) + " ms"}</strong><strong>p95 {totals.latency.p95_ms == null ? "Unknown" : compact(totals.latency.p95_ms) + " ms"}</strong></div>
+  </section>
+  <section class="panel chart-panel" aria-labelledby="history-title"><div class="section-heading"><div><h2 id="history-title">{metric === "tokens" ? "Token history" : metric === "errors" ? "Recorded errors" : "Requests over time"}</h2><p>{dateLabel(current.from, true)} — {dateLabel(current.to, true)}</p></div><div class="legend">{#each chartFields as field, i}<span><i style:--series={metric === "tokens" ? COLORS[i] : metric === "errors" ? COLORS[3] : COLORS[0]}></i>{metric === "tokens" ? NAMES[i] : metric === "errors" ? "Errors" : "Requests"}</span>{/each}</div></div>
+  <svg class="history-chart" viewBox="0 0 720 220" role="img" aria-labelledby="history-title history-desc" preserveAspectRatio="none"><desc id="history-desc">{metric} by UTC time bucket. Unknown token measurements are omitted, not drawn as zero.</desc>
+    {#each [0,1,2,3] as line}<line x1="42" x2="710" y1={18 + line * 52} y2={18 + line * 52} class="gridline" />{/each}
+    {#each chartFields as field, si}{#each rows as point, i}{@const value = point[field]}{@const unit = 668 / Math.max(1, rows.length)}{@const width = Math.max(2, unit - 2)}
+      {#if value != null && metric !== "tokens"}<rect x={46 + i * unit} y={194 - value / chartMaximum * 168} width={width} height={Math.max(1, value / chartMaximum * 168)} rx="2" style:fill={metric === "errors" ? COLORS[3] : COLORS[0]}><title>{dateLabel(point.start)}: {compact(value)}</title></rect>
+      {:else if value != null}<circle cx={46 + i * unit + width / 2} cy={194 - value / chartMaximum * 168} r="3" style:fill={COLORS[si]}><title>{dateLabel(point.start)} · {NAMES[si]}: {compact(value)}</title></circle>{/if}
+    {/each}{/each}<text x="42" y="215">{rows.length ? dateLabel(rows[0].start, true) : ""}</text><text x="710" y="215" text-anchor="end">{rows.length ? dateLabel(rows[rows.length-1].start, true) : ""}</text>
+  </svg>{#if metric === "tokens"}<p class="muted chart-note">Null token buckets are gaps; coverage is reported above.</p>{/if}</section>
+  <div class="details-grid"><section class="panel breakdown"><div class="section-heading"><div><h2>Requests by provider</h2><p>Server top-5 + other · select a row to filter</p></div></div><div class="donut-wrap">
+    <svg class="donut" viewBox="0 0 120 120" role="img" aria-label="Requests by provider: {topProviders.map((r) => (r.other ? "Other" : r.provider) + ": " + compact(r.requests)).join(", ")}">
+      {#each topProviders as row, i}{#if providerTotal > 0}{@const length = donutCircumference * row.requests / providerTotal}{@const offset = -donutCircumference * topProviders.slice(0,i).reduce((sum,prev) => sum + prev.requests,0) / providerTotal}<circle cx="60" cy="60" r="44" fill="none" stroke={row.other ? COLORS[5] : COLORS[i]} stroke-width="12" stroke-dasharray={length + " " + (donutCircumference-length)} stroke-dashoffset={offset} transform="rotate(-90 60 60)" />{/if}{/each}
+      <text x="60" y="57" text-anchor="middle">{compact(totals.requests)}</text><text x="60" y="72" text-anchor="middle" class="donut-caption">requests</text></svg>
+    <div class="donut-legend">{#each topProviders as row, i}<button class="legend-row" class:selected={row.other ? !provider : provider === row.provider} onclick={() => providerClick(row)}><i style:--series={row.other ? COLORS[5] : COLORS[i]}></i><span>{row.other ? "Other" : row.provider ?? "Unknown provider"}</span><b>{compact(row.requests)}</b></button>{/each}</div>
+  </div></section><section class="panel percentile"><h2>Latency percentiles</h2><p>Recorded samples only</p><div><span>p50</span><strong>{totals.latency.p50_ms == null ? "Unknown" : compact(totals.latency.p50_ms) + " ms"}</strong></div><div><span>p95</span><strong>{totals.latency.p95_ms == null ? "Unknown" : compact(totals.latency.p95_ms) + " ms"}</strong></div><small>{totals.latency.samples} samples</small></section></div>
+  <h2>Bucket details · UTC</h2><div class="table-wrap"><table><caption class="sr-only">UTC bucket totals</caption><thead><tr><th>Bucket (UTC)</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Input tokens</th><th class="num">Output tokens</th><th class="num">Cache read</th></tr></thead><tbody>{#each rows as p}<tr><td class="mono">{dateLabel(p.start,true)}</td><td class="num">{p.requests}</td><td class="num">{p.failures}</td><td class="num">{compact(p.input_tokens)}</td><td class="num">{compact(p.output_tokens)}</td><td class="num">{compact(p.cache_read_tokens)}</td></tr>{/each}</tbody></table></div>
+  <h2>Providers</h2><div class="table-wrap"><table><caption class="sr-only">Provider totals</caption><thead><tr><th>Provider</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th></tr></thead><tbody>{#each current.by_provider as row}<tr><td><button class="table-filter" aria-pressed={provider === row.provider && !row.other} onclick={() => providerClick(row)}>{row.other ? "Other" : row.provider ?? "Unknown"}</button></td><td class="num">{row.requests}</td><td class="num">{row.failures}</td><td class="num">{compact(row.input_tokens)}</td><td class="num">{compact(row.output_tokens)}</td><td class="num">{compact(row.cache_read_tokens)}</td></tr>{/each}</tbody></table></div>
+  <h2>Models</h2><div class="table-wrap"><table><caption class="sr-only">Model totals by provider</caption><thead><tr><th>Provider</th><th>Model</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Input</th><th class="num">Output</th><th class="num">Cache read</th></tr></thead><tbody>{#each current.by_model as row}<tr><td class="mono">{row.provider ?? "Unknown"}</td><td><button class="table-filter mono" aria-pressed={provider === row.provider && model === row.model} onclick={() => modelClick(row)}>{row.other ? "Other" : row.model ?? "Unknown"}</button></td><td class="num">{row.requests}</td><td class="num">{row.failures}</td><td class="num">{compact(row.input_tokens)}</td><td class="num">{compact(row.output_tokens)}</td><td class="num">{compact(row.cache_read_tokens)}</td></tr>{/each}</tbody></table></div>
+  {/if}
+{:else if loading}<p class="muted">Loading usage series…</p>{:else if !error}<p class="muted">Select filters to load recorded usage.</p>{/if}
+<style>
+  :global(.content){max-width:1440px}.toolbar label{display:flex;align-items:center;gap:7px;color:var(--muted);font-size:12px}.metric-tabs{display:inline-flex;gap:2px;padding:3px;border:1px solid var(--border);border-radius:7px;background:var(--panel)}.metric-tabs button{border:0;border-radius:5px;background:transparent;color:var(--muted);padding:5px 9px;font:inherit;text-transform:capitalize;cursor:pointer}.metric-tabs button.active{color:var(--text);background:var(--panel-2)}button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .panel,.summary{border:1px solid var(--border);border-radius:9px;background:var(--panel)}.summary{display:grid;grid-template-columns:minmax(150px,.7fr) 2fr minmax(190px,.8fr);gap:16px;padding:16px;margin-bottom:14px;align-items:center}.summary-main,.summary-tokens,.latency{display:flex;flex-direction:column;gap:4px}.summary-main strong{font-size:29px;font-variant-numeric:tabular-nums}.summary-main>span:last-child,.latency strong{color:var(--muted);font-size:12px}.eyebrow{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px}.summary-tokens{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.summary-tokens>div{min-width:0;display:flex;flex-direction:column;gap:3px}.summary-tokens strong{font-size:18px;font-variant-numeric:tabular-nums}.summary-tokens small{color:var(--muted);font-size:10px}.latency{border-left:1px solid var(--border);padding-left:14px}
+  .chart-panel,.breakdown,.percentile{padding:15px 16px}.section-heading{display:flex;justify-content:space-between;gap:12px;align-items:start}.section-heading h2,.breakdown h2,.percentile h2{margin:0 0 3px;color:var(--text);text-transform:none;letter-spacing:0}.section-heading p,.percentile p{margin:0;color:var(--muted);font-size:11px}.legend{display:flex;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:11px}.legend span,.legend-row{display:flex;align-items:center;gap:6px}.legend i,.legend-row i{width:9px;height:9px;border-radius:50%;background:var(--series);display:inline-block;flex:none}.history-chart{display:block;width:100%;height:260px;overflow:visible}.history-chart text{fill:var(--muted);font-size:10px}.gridline{stroke:var(--border);stroke-width:1}.chart-note{font-size:11px;margin:0 0 5px}
+  .details-grid{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(220px,.7fr);gap:12px;margin-top:14px}.donut-wrap{display:flex;align-items:center;gap:18px;padding-top:12px}.donut{width:135px;height:135px;flex:none}.donut text{fill:var(--text);font-size:13px;font-weight:650}.donut text.donut-caption{fill:var(--muted);font-size:8px;font-weight:400}.donut-legend{flex:1;min-width:0}.legend-row{width:100%;padding:6px 5px;border:0;border-radius:5px;background:transparent;color:var(--text);text-align:left;font:inherit;cursor:pointer}.legend-row span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.legend-row b{font-variant-numeric:tabular-nums}.legend-row.selected{background:var(--panel-2)}.percentile>div{display:flex;justify-content:space-between;padding-top:14px;color:var(--muted)}.percentile strong{color:var(--text);font-variant-numeric:tabular-nums}.percentile small{display:block;color:var(--muted);margin-top:12px}
+  .table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:8px}.table-wrap table{min-width:680px;border:0;border-radius:0}.table-wrap th,.table-wrap td{white-space:nowrap}.table-filter{padding:2px 4px;border:0;background:transparent;color:var(--accent);cursor:pointer;font:inherit;text-align:left}.table-filter:hover{text-decoration:underline}.empty{border:1px dashed var(--border);border-radius:8px;padding:30px;text-align:center;color:var(--muted)}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  @media(max-width:850px){.summary{grid-template-columns:1fr}.latency{border-left:0;border-top:1px solid var(--border);padding:10px 0 0}}@media(max-width:620px){.details-grid{grid-template-columns:1fr}.section-heading{flex-direction:column}.donut-wrap{flex-direction:column;align-items:stretch}.summary-tokens{grid-template-columns:1fr}}
+</style>
