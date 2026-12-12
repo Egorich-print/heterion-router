@@ -68,6 +68,14 @@ pub struct CatalogModel {
     /// `None` means the platform said nothing about the price — not that the
     /// model is free.
     pub cost_input: Option<f64>,
+    /// What the platform says the model is for, when the listing says it.
+    ///
+    /// Kept raw and lowercased: platforms name the field differently
+    /// (`type`, `model_type`, `modality`, `pipeline_tag`, `task`) and use
+    /// their own vocabulary. Reading it is what lets an embedding be
+    /// recognised *by the platform's own word* instead of by a pattern
+    /// guessed from its id; an absent field is not evidence either way.
+    pub kind: Option<String>,
 }
 
 impl CatalogModel {
@@ -79,6 +87,268 @@ impl CatalogModel {
     /// 2026-11-20), so an unknown price must not be treated as a free one.
     pub fn is_free(&self) -> bool {
         self.cost_input == Some(0.0)
+    }
+}
+
+/// The non-chat use a model id can name.
+///
+/// These are the classes seen in the platforms own listings: BAAI/bge-m3
+/// and BAAI/bge-reranker-v2-m3 on sealion, text-embedding-* on the
+/// OpenAI-shaped areas, whisper-* speech models, image generators. A chat
+/// endpoint refuses them («Unmapped LLM provider for this endpoint»,
+/// measured 17.11.2026), so they must not be offered as chat routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    /// *embedding*, bge-*.
+    Embedding,
+    /// *rerank*.
+    Rerank,
+    /// whisper-*, tts-*, speech-to-text.
+    Speech,
+    /// Image or video generation: dall-e-*, *-flux, stable-diffusion.
+    Image,
+}
+
+impl ModelKind {
+    /// Stable string for the API, the UI and the logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Embedding => "embedding",
+            Self::Rerank => "rerank",
+            Self::Speech => "speech",
+            Self::Image => "image",
+        }
+    }
+}
+
+/// Where a support verdict came from.
+///
+/// The distinction is the point: a verdict read off the platform own
+/// metadata is evidence, a verdict guessed from the model id is heuristic and
+/// says so (plan §6.1: «иначе по явному allow/deny паттерну с записью
+/// «эвристика»»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupportBasis {
+    /// The listing published the model kind.
+    PublishedMetadata,
+    /// The listing said nothing; the id was matched against the patterns.
+    IdHeuristic,
+}
+
+impl SupportBasis {
+    /// Stable string for the API and the UI.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PublishedMetadata => "metadata",
+            Self::IdHeuristic => "heuristic",
+        }
+    }
+}
+
+/// Whether a listed model may be offered to clients as a chat route.
+///
+/// Supported means *nothing known contradicts it* — the platform declared a
+/// chat kind, or the id matched none of the non-chat patterns. It is **not**
+/// a proof of chat capability: a 2xx answer to the listing proves only that
+/// the platform lists the id, never that a chat request is served (plan §6.1:
+/// «chat-способность не доказывается 2xx листинга»). A measured chat answer
+/// (or its refusal) is the only thing that proves that.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSupport {
+    /// The non-chat kind, when one was named.
+    pub kind: Option<ModelKind>,
+    /// Where the verdict came from.
+    pub basis: SupportBasis,
+    /// The id fragment or metadata value that decided it.
+    pub detail: String,
+}
+
+impl ModelSupport {
+    /// Whether the model is not known to be a non-chat model.
+    pub fn is_supported(&self) -> bool {
+        self.kind.is_none()
+    }
+}
+
+/// The non-chat kinds the id patterns name, as (needle, kind, whole_segment).
+///
+/// A substring needle is used only where it cannot appear inside a chat id
+/// (embed, rerank, whisper, stable-diffusion); the short needles are matched
+/// against whole id segments so influx-* is not read as the FLUX image
+/// generator. The list is deliberately short: a new pattern needs a measured
+/// id the platform actually lists.
+const NON_CHAT_IDS: &[(&str, ModelKind, bool)] = &[
+    ("embed", ModelKind::Embedding, false),
+    ("rerank", ModelKind::Rerank, false),
+    ("whisper", ModelKind::Speech, false),
+    ("text-to-speech", ModelKind::Speech, false),
+    ("text-to-image", ModelKind::Image, false),
+    ("stable-diffusion", ModelKind::Image, false),
+    ("dall-e", ModelKind::Image, false),
+    ("gpt-image", ModelKind::Image, false),
+    ("bge", ModelKind::Embedding, true),
+    ("tts", ModelKind::Speech, true),
+    ("flux", ModelKind::Image, true),
+    ("sdxl", ModelKind::Image, true),
+    ("imagen", ModelKind::Image, true),
+    ("veo", ModelKind::Image, true),
+    ("sora", ModelKind::Image, true),
+];
+
+/// The non-chat kind a model id names, with the fragment that named it.
+fn non_chat_id_kind(id: &str) -> Option<(ModelKind, String)> {
+    let lowered = id.to_ascii_lowercase();
+    let segments: Vec<&str> = lowered
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    for (needle, kind, whole_segment) in NON_CHAT_IDS {
+        if *whole_segment {
+            if segments.iter().any(|segment| segment.starts_with(needle)) {
+                return Some((*kind, (*needle).to_string()));
+            }
+        } else if lowered.contains(needle) {
+            return Some((*kind, (*needle).to_string()));
+        }
+    }
+    None
+}
+
+/// The non-chat kind the platform own metadata names.
+///
+/// Only unambiguous words count: embedding, rerank, text-to-speech,
+/// text-to-image (and their usual spellings). A word this function does not
+/// know — text-generation, language, chat — is not evidence against the
+/// model, and is not evidence for it either.
+fn published_kind_kind(kind: &str) -> Option<ModelKind> {
+    let lowered = kind.to_ascii_lowercase();
+    if lowered.contains("embed") {
+        Some(ModelKind::Embedding)
+    } else if lowered.contains("rerank") {
+        Some(ModelKind::Rerank)
+    } else if lowered.contains("text-to-speech")
+        || lowered.contains("speech-to-text")
+        || lowered.contains("speech")
+        || lowered.contains("audio")
+        || lowered.contains("tts")
+        || lowered.contains("asr")
+    {
+        Some(ModelKind::Speech)
+    } else if lowered.contains("text-to-image")
+        || lowered.contains("image-generation")
+        || lowered.contains("diffusion")
+    {
+        Some(ModelKind::Image)
+    } else {
+        None
+    }
+}
+
+/// Classify one listed model: chat-capable, or a non-chat model with a reason.
+///
+/// The platform own metadata is read first; the id patterns are the fallback,
+/// and the verdict records which one decided it.
+pub fn classify_support(model: &CatalogModel) -> ModelSupport {
+    if let Some(kind) = model.kind.as_deref()
+        && let Some(named) = published_kind_kind(kind)
+    {
+        return ModelSupport {
+            kind: Some(named),
+            basis: SupportBasis::PublishedMetadata,
+            detail: kind.to_string(),
+        };
+    }
+    if let Some((kind, fragment)) = non_chat_id_kind(&model.id) {
+        return ModelSupport {
+            kind: Some(kind),
+            basis: SupportBasis::IdHeuristic,
+            detail: fragment,
+        };
+    }
+    ModelSupport {
+        kind: None,
+        basis: if model.kind.is_some() {
+            SupportBasis::PublishedMetadata
+        } else {
+            SupportBasis::IdHeuristic
+        },
+        detail: model.kind.clone().unwrap_or_default(),
+    }
+}
+
+/// Where a catalogue entry came from: only a live listing is a measurement.
+///
+/// The registry is a snapshot taken when it was written; a client must be
+/// able to tell the two apart (plan §6.1: «источником (live listing)»).
+pub const OBSERVATION_SOURCE_LIVE_LISTING: &str = "live_listing";
+
+/// The state of one measured (provider, model), reported as three words.
+///
+/// Support and freshness are **separate axes**: a model can be supported and
+/// stale at once (the platform listed it, then stopped naming it twice). The
+/// single word exists for filters and badges, and stale wins: an absent model
+/// is not offered even if its id says chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelStatus {
+    /// Supported and named by a fresh listing.
+    Supported,
+    /// Listed, but the platform metadata or the id patterns name a non-chat
+    /// use: visible in the UI, never offered.
+    Unsupported,
+    /// Supported, but absent from the last two fresh authoritative listings
+    /// (ADR-034). Absence is not death: the direct route stays and nothing is
+    /// deleted.
+    Stale,
+}
+
+impl ModelStatus {
+    /// Stable string for the API, the UI and the logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::Unsupported => "unsupported",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+/// One measured catalogue entry with what is known about it.
+///
+/// The fields are kept separate on purpose: the UI shows support and
+/// freshness as different facts, and merging them would hide a supported model
+/// that merely went stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelObservation {
+    /// Provider id, as the registry spells it.
+    pub provider: String,
+    /// Model id, as the platform wrote it.
+    pub model: String,
+    /// Whether the model is chat-capable, and on what evidence.
+    pub support: ModelSupport,
+    /// Whether the last two fresh listings stopped naming it (ADR-034).
+    pub stale: bool,
+    /// When the listing that named it arrived (unix seconds); 0 when the row
+    /// predates the observation column.
+    pub as_of_unix: i64,
+    /// Where the entry came from; see OBSERVATION_SOURCE_LIVE_LISTING.
+    pub source: &'static str,
+}
+
+impl ModelObservation {
+    /// The one-word status a filter or a badge shows.
+    pub fn status(&self) -> ModelStatus {
+        if self.stale {
+            ModelStatus::Stale
+        } else if !self.support.is_supported() {
+            ModelStatus::Unsupported
+        } else {
+            ModelStatus::Supported
+        }
+    }
+
+    /// Whether the model may be offered to clients: supported and fresh.
+    pub fn is_offered(&self) -> bool {
+        self.status() == ModelStatus::Supported
     }
 }
 
@@ -112,6 +382,25 @@ fn input_price(object: &serde_json::Map<String, Value>) -> Option<f64> {
     None
 }
 
+/// The kind the platform published for one model, lowercased.
+///
+/// The field is named differently by different platforms: type
+/// (text-generation / embedding), model_type, modality, pipeline_tag
+/// (HuggingFace: feature-extraction, text-generation), task. An absent field
+/// stays None: the classifier must be able to say «the heuristic decided it»
+/// instead of pretending the platform spoke.
+fn published_kind(object: &serde_json::Map<String, Value>) -> Option<String> {
+    for key in ["type", "model_type", "modality", "pipeline_tag", "task"] {
+        if let Some(Value::String(value)) = object.get(key) {
+            let trimmed = value.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
 /// The URL a platform lists its models at.
 ///
 /// The registry declares either an API root or the endpoint itself, so the
@@ -135,6 +424,47 @@ pub fn models_url(format: Option<&str>, base_url: &str) -> Option<String> {
     }
 }
 
+/// How a registry entry can be measured.
+///
+/// The three cases of plan §6.1: an HTTP dialect with a models endpoint is
+/// listed; Codex publishes its catalogue on its own backend path; a web page,
+/// a CLI over stdio or a proprietary protocol has no listing at all — that is
+/// **not an error**, it is the absence of a measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Measurability {
+    /// A plain HTTP dialect: GET <root>/models is the measurement.
+    Http,
+    /// Codex: its own backend path, read through the account egress.
+    Codex,
+    /// No listing exists; nothing to measure.
+    NotMeasurable,
+}
+
+/// Classify one registry entry.
+///
+/// Only the generic transport (no executor, or default) and the executors
+/// with a measured models endpoint are listable. opencode is included because
+/// the platform publishes a live catalogue of its models (measured
+/// 2026-11-20: 103 entries); codex has its own path. Every other named
+/// executor speaks a web page, a CLI over stdio or a proprietary protocol, so
+/// a probe there would measure nothing (ADR-025).
+pub fn measurability(
+    format: Option<&str>,
+    executor: Option<&str>,
+    base_url: Option<&str>,
+) -> Measurability {
+    if executor == Some("codex") {
+        return Measurability::Codex;
+    }
+    if models_url(format, base_url.unwrap_or_default()).is_none() {
+        return Measurability::NotMeasurable;
+    }
+    match executor {
+        None | Some("default") | Some("opencode") => Measurability::Http,
+        Some(_) => Measurability::NotMeasurable,
+    }
+}
+
 /// The models a platform lists, as its answer says.
 ///
 /// Platforms write the catalogue differently: OpenAI-shaped areas answer
@@ -143,7 +473,7 @@ pub fn models_url(format: Option<&str>, base_url: &str) -> Option<String> {
 /// that is parsed strictly would report "no models" for a platform that
 /// listed a hundred.
 pub fn parse_catalog(body: &str) -> Vec<CatalogModel> {
-    parse_catalog_with(body, |_| true)
+    parse_catalog_with(body, true, |_| true)
 }
 
 /// The Codex catalogue: only the entries the platform marks visible.
@@ -152,7 +482,7 @@ pub fn parse_catalog(body: &str) -> Vec<CatalogModel> {
 /// publish a `visibility` field with its own vocabulary, and silently dropping
 /// its models would be a regression no measurement asked for.
 pub fn parse_codex_catalog(body: &str) -> Vec<CatalogModel> {
-    parse_catalog_with(body, |entry| {
+    parse_catalog_with(body, false, |entry| {
         entry
             .get("visibility")
             .and_then(Value::as_str)
@@ -160,7 +490,11 @@ pub fn parse_codex_catalog(body: &str) -> Vec<CatalogModel> {
     })
 }
 
-fn parse_catalog_with(body: &str, keep: impl Fn(&Value) -> bool) -> Vec<CatalogModel> {
+fn parse_catalog_with(
+    body: &str,
+    read_kind: bool,
+    keep: impl Fn(&Value) -> bool,
+) -> Vec<CatalogModel> {
     let Ok(value) = serde_json::from_str::<Value>(body) else {
         return Vec::new();
     };
@@ -179,6 +513,7 @@ fn parse_catalog_with(body: &str, keep: impl Fn(&Value) -> bool) -> Vec<CatalogM
                 id: id.clone(),
                 context_length: None,
                 cost_input: None,
+                kind: None,
             }),
             Value::Object(object) => {
                 // `slug` is the Codex catalogue's id (measured 2026-12-11).
@@ -196,6 +531,7 @@ fn parse_catalog_with(body: &str, keep: impl Fn(&Value) -> bool) -> Vec<CatalogM
                         .or_else(|| object.get("max_context_length"))
                         .and_then(Value::as_i64),
                     cost_input: input_price(object),
+                    kind: read_kind.then(|| published_kind(object)).flatten(),
                 })
             }
             _ => None,
@@ -213,11 +549,19 @@ fn parse_catalog_with(body: &str, keep: impl Fn(&Value) -> bool) -> Vec<CatalogM
 /// `x-opencode-session` outright, so a fetch that omits it would report "no
 /// models" for a platform that has hundreds.
 pub fn catalog_headers(provider: &str, format: Option<&str>, token: &str) -> Vec<(String, String)> {
-    // Gemini takes the key in its own header, not as a bearer token.
-    if format == Some("gemini") {
-        return vec![("x-goog-api-key".to_string(), token.to_string())];
+    let mut headers = Vec::new();
+    // A keyless backend gets no Authorization header at all (AGENTS.md:
+    // «Keyless-бэкенды не шлют Authorization»). An empty bearer is a
+    // different request, and a platform may refuse it where it would have
+    // answered — the same rule the executors obey (keyless_provider_sends_no_bearer).
+    if !token.is_empty() {
+        if format == Some("gemini") {
+            // Gemini takes the key in its own header, not as a bearer token.
+            headers.push(("x-goog-api-key".to_string(), token.to_string()));
+        } else {
+            headers.push(("authorization".to_string(), format!("Bearer {token}")));
+        }
     }
-    let mut headers = vec![("authorization".to_string(), format!("Bearer {token}"))];
     if provider.starts_with("opencode") {
         // The catalogue request is not part of a conversation, so a stable
         // per-provider id is enough — it only has to be present.
@@ -383,5 +727,233 @@ mod tests {
         assert_eq!(ids, vec!["gpt-5.6-sol", "gpt-6.2-sol"]);
         assert_eq!(models[0].context_length, Some(400_000));
         assert_eq!(models[1].context_length, Some(282_000));
+    }
+
+    /// Plan §6.1: support is read from the platform own metadata first, and a
+    /// verdict guessed from the id says so instead of pretending otherwise.
+    #[test]
+    fn published_metadata_outranks_the_id_heuristic() {
+        let body = r#"{"data":[
+            {"id":"glm-5.3","type":"embedding"},
+            {"id":"mystery-service","model_type":"Text-To-Image"},
+            {"id":"some-embedding-thing"},
+            {"id":"GLM-5.3"},
+            {"id":"influx-chat-1"}
+        ]}"#;
+        let models = parse_catalog(body);
+        let support = |id: &str| {
+            let model = models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap_or_else(|| panic!("{id} parsed"));
+            classify_support(model)
+        };
+
+        let metadata = support("glm-5.3");
+        assert_eq!(metadata.kind, Some(ModelKind::Embedding));
+        assert_eq!(
+            metadata.basis,
+            SupportBasis::PublishedMetadata,
+            "the platform said embedding: that is evidence, not a guess"
+        );
+        assert!(!metadata.is_supported());
+
+        let generated = support("mystery-service");
+        assert_eq!(generated.kind, Some(ModelKind::Image));
+        assert_eq!(generated.basis, SupportBasis::PublishedMetadata);
+
+        let guessed = support("some-embedding-thing");
+        assert_eq!(guessed.kind, Some(ModelKind::Embedding));
+        assert_eq!(
+            guessed.basis,
+            SupportBasis::IdHeuristic,
+            "no metadata: the id pattern decided, and the verdict says so"
+        );
+
+        let chat = support("GLM-5.3");
+        assert!(chat.is_supported());
+        assert_eq!(chat.basis, SupportBasis::IdHeuristic);
+
+        let influx = support("influx-chat-1");
+        assert!(
+            influx.is_supported(),
+            "a segment needle must not match inside another word"
+        );
+    }
+
+    /// Multimodal chat models name vision or image input and must stay in the
+    /// ladder; only generators and the non-chat families leave it.
+    #[test]
+    fn a_multimodal_chat_model_is_not_an_image_generator() {
+        let body = r#"{"data":[
+            {"id":"meta-llama/Llama-3.2-11B-Vision-Instruct"},
+            {"id":"gpt-4o"},
+            {"id":"dall-e-3"},
+            {"id":"black-forest-labs/FLUX.1-schnell"},
+            {"id":"BAAI/bge-m3"},
+            {"id":"BAAI/bge-reranker-v2-m3"},
+            {"id":"whisper-large-v3"}
+        ]}"#;
+        let models = parse_catalog(body);
+        let support = |id: &str| {
+            classify_support(
+                models
+                    .iter()
+                    .find(|model| model.id == id)
+                    .unwrap_or_else(|| panic!("{id} parsed")),
+            )
+        };
+        assert!(support("meta-llama/Llama-3.2-11B-Vision-Instruct").is_supported());
+        assert!(support("gpt-4o").is_supported());
+        assert_eq!(support("dall-e-3").kind, Some(ModelKind::Image));
+        assert_eq!(
+            support("black-forest-labs/FLUX.1-schnell").kind,
+            Some(ModelKind::Image)
+        );
+        assert_eq!(support("BAAI/bge-m3").kind, Some(ModelKind::Embedding));
+        assert_eq!(
+            support("BAAI/bge-reranker-v2-m3").kind,
+            Some(ModelKind::Rerank),
+            "a bge reranker is a non-chat model, like the embedding sibling"
+        );
+        assert_eq!(support("whisper-large-v3").kind, Some(ModelKind::Speech));
+    }
+
+    /// AGENTS.md: a keyless backend sends no Authorization header. The
+    /// catalogue request obeys the same rule, or a platform that answers an
+    /// anonymous listing would refuse an empty bearer instead.
+    #[test]
+    fn a_keyless_catalogue_request_carries_no_authorization() {
+        assert_eq!(
+            catalog_headers("sambanova", Some("openai"), ""),
+            Vec::new(),
+            "an empty token means no credential at all"
+        );
+        assert_eq!(
+            catalog_headers("gemini", Some("gemini"), ""),
+            Vec::new(),
+            "no empty api key is sent either"
+        );
+        let opencode = catalog_headers("opencode-free", Some("openai"), "");
+        assert!(!opencode.iter().any(|(name, _)| name == "authorization"));
+        assert!(
+            opencode
+                .iter()
+                .any(|(name, _)| name == "x-opencode-session"),
+            "the session header is still required: {opencode:?}"
+        );
+    }
+
+    /// Plan §6.1: an HTTP dialect with a models endpoint is listable; codex
+    /// has its own path; a web page or a CLI has no listing at all — the
+    /// absence is not an error.
+    #[test]
+    fn a_web_or_cli_executor_has_no_models_endpoint() {
+        assert_eq!(
+            measurability(
+                Some("openai"),
+                Some("default"),
+                Some("https://api.sambanova.ai/v1/chat/completions")
+            ),
+            Measurability::Http
+        );
+        assert_eq!(
+            measurability(Some("openai"), None, Some("https://api.x.ai/v1")),
+            Measurability::Http,
+            "the generic transport is listable without an executor name"
+        );
+        assert_eq!(
+            measurability(
+                Some("openai"),
+                Some("opencode"),
+                Some("https://opencode.ai/inference/openai/v1")
+            ),
+            Measurability::Http,
+            "OpenCode publishes a measured catalogue of 103 models"
+        );
+        assert_eq!(
+            measurability(
+                Some("openai"),
+                Some("duckduckgo-web"),
+                Some("https://duck.ai/duckchat/v1/chat")
+            ),
+            Measurability::NotMeasurable,
+            "a chat page answers anything and lists nothing"
+        );
+        assert_eq!(
+            measurability(Some("openai"), Some("zcode"), Some("https://example.test")),
+            Measurability::NotMeasurable,
+            "a CLI over stdio has no models endpoint"
+        );
+        assert_eq!(
+            measurability(
+                Some("openai-responses"),
+                Some("codex"),
+                Some("https://chatgpt.com/backend-api/codex/responses")
+            ),
+            Measurability::Codex,
+            "codex keeps its own catalogue path (ADR-037)"
+        );
+        assert_eq!(
+            measurability(Some("openai"), Some("default"), None),
+            Measurability::NotMeasurable,
+            "no address, nothing to list"
+        );
+    }
+
+    /// Support and freshness are reported separately; a stale model is not
+    /// offered even when its id says chat, and a stale row is not death.
+    #[test]
+    fn support_and_freshness_are_separate_facts() {
+        let chat = ModelSupport {
+            kind: None,
+            basis: SupportBasis::IdHeuristic,
+            detail: String::new(),
+        };
+        let embedding = ModelSupport {
+            kind: Some(ModelKind::Embedding),
+            basis: SupportBasis::IdHeuristic,
+            detail: "embed".to_string(),
+        };
+        let observation = |support: ModelSupport, stale: bool| ModelObservation {
+            provider: "sealion".to_string(),
+            model: "BAAI/bge-m3".to_string(),
+            support,
+            stale,
+            as_of_unix: 1_760_000_000,
+            source: OBSERVATION_SOURCE_LIVE_LISTING,
+        };
+
+        let fresh_chat = observation(chat.clone(), false);
+        assert_eq!(fresh_chat.status(), ModelStatus::Supported);
+        assert!(fresh_chat.is_offered());
+        assert_eq!(fresh_chat.source, "live_listing");
+
+        let stale_chat = observation(chat, true);
+        assert_eq!(stale_chat.status(), ModelStatus::Stale);
+        assert!(
+            !stale_chat.is_offered(),
+            "absence from two fresh listings removes the offer, not the route"
+        );
+
+        let fresh_embedding = observation(embedding, false);
+        assert_eq!(fresh_embedding.status(), ModelStatus::Unsupported);
+        assert!(!fresh_embedding.is_offered());
+    }
+
+    /// The three words are the API and UI contract; renaming them silently
+    /// would break every consumer that filters on them.
+    #[test]
+    fn status_words_are_stable() {
+        assert_eq!(ModelStatus::Supported.as_str(), "supported");
+        assert_eq!(ModelStatus::Unsupported.as_str(), "unsupported");
+        assert_eq!(ModelStatus::Stale.as_str(), "stale");
+        assert_eq!(ModelKind::Embedding.as_str(), "embedding");
+        assert_eq!(ModelKind::Rerank.as_str(), "rerank");
+        assert_eq!(ModelKind::Speech.as_str(), "speech");
+        assert_eq!(ModelKind::Image.as_str(), "image");
+        assert_eq!(SupportBasis::PublishedMetadata.as_str(), "metadata");
+        assert_eq!(SupportBasis::IdHeuristic.as_str(), "heuristic");
+        assert_eq!(OBSERVATION_SOURCE_LIVE_LISTING, "live_listing");
     }
 }

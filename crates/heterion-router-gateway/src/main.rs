@@ -927,7 +927,7 @@ fn select_backend(
     let routing = RoutingBackend::new(backends, Router::new(rules, default))
         .with_catalog_state(catalog)
         .with_free_gate(heterion_router_gateway::free_routes::FreeGate::configured())
-        .with_combo_source(db, registry.clone())
+        .with_combo_source(db.clone(), registry.clone())
         .with_capabilities(Arc::new(capabilities))
         .with_trust(Arc::new(trust))
         // The relay itself is on; the token-saving variant is the operator's
@@ -937,6 +937,22 @@ fn select_backend(
             std::env::var("HETERION_ROUTER_VISION_SAVING")
                 .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes")),
         );
+    let routing = if std::env::var("HETERION_ROUTER_INTELLIGENCE_ROUTING")
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
+    {
+        let path =
+            std::env::var_os("HETERION_ROUTER_TASK_DEMAND_PATH").map(std::path::PathBuf::from);
+        let demands = heterion_router_gateway::task_demand::TaskDemands::load(path.as_deref())
+            .map_err(|error| {
+                std::io::Error::other(format!("invalid task demand configuration: {error}"))
+            })?;
+        routing.with_intelligence(
+            Arc::new(heterion_router_gateway::intelligence::IntelligenceStore::load(&db)),
+            demands,
+        )
+    } else {
+        routing
+    };
     let routing = if let Some(sticky) = sticky {
         routing.with_sticky(sticky)
     } else {

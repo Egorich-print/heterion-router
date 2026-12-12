@@ -21,6 +21,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
+/// The connection id a keyless measurement is stored under.
+///
+/// A provider the registry declares usable without a key has no
+/// `provider_connections` row, so its measurement needs an identity of its
+/// own. The same word is used by `SyncCoordinator::invalidate_credential`
+/// when a keyless credential changes.
+pub const ANONYMOUS_CONNECTION: &str = "anonymous";
+
 /// What one connection's measurement produced.
 #[derive(Debug, Clone)]
 pub struct SyncOutcome {
@@ -590,7 +598,7 @@ impl SyncCoordinator {
     pub fn invalidate_credential(&self, provider: &str, connection: Option<&str>) {
         let key = match connection {
             Some(connection) => format!("{provider}|{connection}"),
-            None => format!("{provider}|anonymous"),
+            None => format!("{provider}|{ANONYMOUS_CONNECTION}"),
         };
         let mut generations = match self.generations.lock() {
             Ok(generations) => generations,
@@ -763,7 +771,15 @@ pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> Syn
     if let Some(model) = model.as_ref() {
         candidates.push(model.clone());
     }
-    for entry in catalog.iter().take(CATALOG_CANDIDATES) {
+    // A non-chat model must not be probed even when it sits first in the
+    // listing: the chat endpoint refuses it and the refusal says nothing
+    // about the platform (measured: sealion answers BAAI/bge-m3 with
+    // «Unmapped LLM provider for this endpoint»).
+    for entry in catalog
+        .iter()
+        .filter(|entry| provider == "codex" || catalog::classify_support(entry).is_supported())
+        .take(CATALOG_CANDIDATES)
+    {
         if !candidates.contains(&entry.id) {
             candidates.push(entry.id.clone());
         }
@@ -816,11 +832,15 @@ pub fn store_outcome(db: &heterion_router_db::Db, outcome: &SyncOutcome) {
             .observed_catalog
             .iter()
             .map(|model| {
-                (
-                    model.id.clone(),
-                    model.context_length,
-                    !outcome.free_only || model.is_free(),
-                )
+                // Admission is the free-only filter **and** support: a
+                // non-chat model is recorded (it proves the platform still
+                // lists it, and the UI shows it as unsupported) but never
+                // enters the catalogue Auto plans against, and never becomes
+                // a roster candidate (plan §6.1).
+                let offered = (!outcome.free_only || model.is_free())
+                    && (outcome.provider == "codex"
+                        || catalog::classify_support(model).is_supported());
+                (model.id.clone(), model.context_length, offered)
             })
             .collect();
         let observed_unix = std::time::SystemTime::now()
@@ -833,7 +853,17 @@ pub fn store_outcome(db: &heterion_router_db::Db, outcome: &SyncOutcome) {
             observed_unix,
             models: &models,
         };
-        if let Err(error) = repos::record_catalog_observation(&guard, &observation) {
+        let stored = if outcome.provider == "codex" {
+            repos::record_catalog_observation(&guard, &observation)
+        } else {
+            let kinds = outcome
+                .observed_catalog
+                .iter()
+                .filter_map(|model| Some((model.id.as_str(), model.kind.as_deref()?)))
+                .collect();
+            repos::record_catalog_observation_with_kinds(&guard, &observation, &kinds)
+        };
+        if let Err(error) = stored {
             tracing::warn!(
                 provider = %outcome.provider,
                 connection_id = %outcome.connection_id,
@@ -929,7 +959,15 @@ pub fn live_catalog_with(
         .collect()
 }
 
-/// The connections one measurement pass covers.
+/// The measurement pass covers: every active connection, plus every servable
+/// keyless provider of the registry (plan §6.1).
+///
+/// A provider with an `auth_type` that needs a key is measured only through an
+/// active connection: the credential is the only thing that opens its listing,
+/// and an inactive row is the operator's decision to stop using it. A keyless
+/// provider is fetched without a credential, under [`ANONYMOUS_CONNECTION`].
+/// Providers whose executor has no models endpoint are left out — see
+/// [`catalog::measurability`]; that is not an error.
 ///
 /// The database is read under its lock and the guard is dropped before any
 /// network work starts: a slow platform never blocks SQLite.
@@ -995,6 +1033,71 @@ pub fn sync_targets(
         }
     }
 
+    // Every servable provider of the registry is measured, not only the ones
+    // with a connection row (plan §6.1). A keyless provider (auth_type
+    // none/optional) is fetched without a credential; an apikey one is
+    // measured only through an active connection, because without one there is
+    // nothing to send — and nothing the gateway could serve.
+    //
+    // A provider whose executor has no models endpoint (a web page, a CLI over
+    // stdio, a proprietary protocol) is not measured: that is not an error but
+    // the absence of a measurement (ADR-025), and it stays visible through
+    // `catalog::measurability` instead of being reported as failing.
+    let covered: HashSet<String> = targets
+        .iter()
+        .map(|target| target.provider.clone())
+        .collect();
+    // A keyless provider is servable only once its keyless probe proved that
+    // it answers without a key (ADR-025/026 — the same gate select_backend
+    // uses). Measuring before that would fill the catalogue with models
+    // nobody can be served, and would put live traffic into a fresh database
+    // that asked for none; so the verdict is read here too.
+    let served: HashSet<String> = {
+        let guard = db.connection();
+        repos::list_provider_probes(&guard)
+            .into_iter()
+            .filter(|probe| probe.reason == crate::provider_status::ProviderReason::Served.as_str())
+            .map(|probe| probe.provider)
+            .collect()
+    };
+    for entry in registry.iter() {
+        if covered.contains(&entry.id) {
+            continue;
+        }
+        if !crate::provider_status::is_keyless(entry.auth_type.as_deref()) {
+            continue;
+        }
+        if !served.contains(&entry.id) {
+            continue;
+        }
+        if catalog::measurability(
+            entry.format.as_deref(),
+            entry.executor.as_deref(),
+            entry.base_url.as_deref(),
+        ) != catalog::Measurability::Http
+        {
+            continue;
+        }
+        let Some(base_url) = entry
+            .base_url
+            .as_ref()
+            .and_then(|url| crate::placeholders::expand_placeholders(url))
+        else {
+            continue;
+        };
+        targets.push(SyncTarget {
+            provider: entry.id.clone(),
+            format: entry.format.clone().unwrap_or_default(),
+            base_url,
+            model: entry.models.first().map(|model| model.id.clone()),
+            connection_id: ANONYMOUS_CONNECTION.to_string(),
+            // Keyless: no Authorization header is sent at all.
+            token: String::new(),
+            proxy_url: None,
+            free_only: entry.free_only.unwrap_or(false),
+        });
+    }
+
     targets
 }
 
@@ -1016,4 +1119,359 @@ pub async fn sync_all(
         .into_iter()
         .map(|outcome| (*outcome).clone())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heterion_router_db::{Db, repos};
+
+    fn model(id: &str, kind: Option<&str>) -> CatalogModel {
+        CatalogModel {
+            id: id.to_string(),
+            context_length: None,
+            cost_input: None,
+            kind: kind.map(str::to_string),
+        }
+    }
+
+    fn connection_row(
+        id: &str,
+        provider: &str,
+        active: bool,
+        api_key: Option<&str>,
+    ) -> repos::ConnectionRow {
+        repos::ConnectionRow {
+            id: id.to_string(),
+            provider: provider.to_string(),
+            auth_type: Some("apikey".to_string()),
+            name: None,
+            email: None,
+            priority: 0,
+            is_active: active,
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+            api_key: api_key.map(str::to_string),
+            proxy_url: None,
+            proxy_enabled: true,
+            provider_specific_data: None,
+        }
+    }
+
+    fn empty_db() -> Db {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        db
+    }
+
+    /// Plan §6.1: the pass covers every servable provider of the registry, not
+    /// only the ones with a connection row. A keyless provider is servable only
+    /// once its keyless probe said `served`; then it is fetched without a
+    /// credential, under ANONYMOUS_CONNECTION.
+    #[test]
+    fn every_servable_keyless_provider_gets_a_target_without_a_credential() {
+        let db = empty_db();
+        let registry = ProviderRegistry::load();
+        let candidates: Vec<&heterion_router_providers::ProviderEntry> = registry
+            .iter()
+            .filter(|entry| {
+                crate::provider_status::is_keyless(entry.auth_type.as_deref())
+                    && catalog::measurability(
+                        entry.format.as_deref(),
+                        entry.executor.as_deref(),
+                        entry.base_url.as_deref(),
+                    ) == catalog::Measurability::Http
+            })
+            .collect();
+        assert!(
+            candidates.len() >= 5,
+            "the registry ships servable keyless providers, found {}",
+            candidates.len()
+        );
+        {
+            let guard = db.connection();
+            for entry in &candidates {
+                repos::upsert_provider_probe(
+                    &guard,
+                    &repos::ProviderProbeRow {
+                        provider: entry.id.clone(),
+                        url: "https://probe.test/v1/chat/completions".to_string(),
+                        status: Some(200),
+                        reason: crate::provider_status::ProviderReason::Served
+                            .as_str()
+                            .to_string(),
+                        body_excerpt: String::new(),
+                        probed_at: "2026-12-11 00:00:00".to_string(),
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        let targets = sync_targets(&db, &registry, None);
+        for entry in &candidates {
+            let target = targets
+                .iter()
+                .find(|target| target.provider == entry.id)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} passed its keyless probe, but the pass does not measure it",
+                        entry.id
+                    )
+                });
+            assert_eq!(target.connection_id, ANONYMOUS_CONNECTION);
+            assert!(
+                target.token.is_empty(),
+                "{} is keyless: the listing must carry no credential",
+                entry.id
+            );
+        }
+        assert!(
+            targets
+                .iter()
+                .any(|target| target.provider == "heterion-local"),
+            "the local reserve is listed without any connection row"
+        );
+    }
+
+    /// A keyless provider that failed its probe is not servable: the platform
+    /// does not answer without a key, so there is nothing to list.
+    #[test]
+    fn a_keyless_provider_that_failed_its_probe_is_not_measured() {
+        let db = empty_db();
+        let registry = ProviderRegistry::load();
+        let candidate = registry
+            .iter()
+            .find(|entry| {
+                crate::provider_status::is_keyless(entry.auth_type.as_deref())
+                    && catalog::measurability(
+                        entry.format.as_deref(),
+                        entry.executor.as_deref(),
+                        entry.base_url.as_deref(),
+                    ) == catalog::Measurability::Http
+            })
+            .expect("a keyless provider exists");
+        {
+            let guard = db.connection();
+            repos::upsert_provider_probe(
+                &guard,
+                &repos::ProviderProbeRow {
+                    provider: candidate.id.clone(),
+                    url: "https://probe.test/v1/chat/completions".to_string(),
+                    status: Some(401),
+                    reason: crate::provider_status::ProviderReason::NeedsKey
+                        .as_str()
+                        .to_string(),
+                    body_excerpt: String::new(),
+                    probed_at: "2026-12-11 00:00:00".to_string(),
+                },
+            )
+            .unwrap();
+        }
+        let targets = sync_targets(&db, &registry, None);
+        assert!(
+            !targets.iter().any(|target| target.provider == candidate.id),
+            "a provider that wants a key is not served anonymously: {} measured",
+            candidate.id
+        );
+    }
+    /// Plan §6.1: a web page or a CLI has no models endpoint. Leaving it out
+    /// is not an error — there is simply nothing to measure.
+    #[test]
+    fn a_web_or_cli_provider_is_not_measured_and_not_an_error() {
+        let db = empty_db();
+        let registry = ProviderRegistry::load();
+        let targets = sync_targets(&db, &registry, None);
+
+        for provider in ["duckduckgo-web", "zcode", "auggie"] {
+            let entry = registry
+                .get(provider)
+                .unwrap_or_else(|| panic!("{provider} is in the registry"));
+            assert_eq!(
+                catalog::measurability(
+                    entry.format.as_deref(),
+                    entry.executor.as_deref(),
+                    entry.base_url.as_deref(),
+                ),
+                catalog::Measurability::NotMeasurable,
+                "{provider} has no models listing"
+            );
+            assert!(
+                !targets.iter().any(|target| target.provider == provider),
+                "{provider} must not be probed: a web answer measures nothing"
+            );
+        }
+        // Codex keeps its own path: measured through an account, never
+        // anonymously (ADR-037).
+        assert!(!targets.iter().any(|target| target.provider == "codex"));
+    }
+
+    /// Plan §6.1: an apikey provider is measured only through an active
+    /// connection — the credential is what opens its listing, and an inactive
+    /// row is the operator deciding not to use it.
+    #[test]
+    fn an_apikey_provider_is_measured_only_with_an_active_connection() {
+        let db = empty_db();
+        let registry = ProviderRegistry::load();
+        let candidates: Vec<_> = registry
+            .iter()
+            .filter(|entry| {
+                entry.auth_type.as_deref() == Some("apikey")
+                    && entry.executor.as_deref() == Some("default")
+                    && entry
+                        .base_url
+                        .as_deref()
+                        .is_some_and(|url| !url.contains('{'))
+            })
+            .take(2)
+            .collect();
+        assert_eq!(candidates.len(), 2, "the registry ships apikey providers");
+        let (active, inactive) = (candidates[0], candidates[1]);
+        {
+            let guard = db.connection();
+            repos::upsert_connection(
+                &guard,
+                &connection_row("conn-live", &active.id, true, Some("sk-live")),
+            )
+            .unwrap();
+            repos::upsert_connection(
+                &guard,
+                &connection_row("conn-off", &inactive.id, false, Some("sk-off")),
+            )
+            .unwrap();
+        }
+
+        let targets = sync_targets(&db, &registry, None);
+        let live: Vec<&SyncTarget> = targets
+            .iter()
+            .filter(|target| target.provider == active.id)
+            .collect();
+        assert_eq!(live.len(), 1, "one active connection, one measurement");
+        assert_eq!(live[0].token, "sk-live");
+        assert_eq!(live[0].connection_id, "conn-live");
+        assert!(
+            !targets.iter().any(|target| target.provider == inactive.id),
+            "an inactive connection is measured by nobody: {} was measured",
+            inactive.id
+        );
+    }
+
+    /// AGENTS.md: a keyless backend sends no Authorization header. The
+    /// catalogue request obeys it too.
+    #[tokio::test]
+    async fn a_keyless_listing_is_sent_without_a_bearer() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header_exists, method, path},
+        };
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header_exists("authorization"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(r#"{"data":[{"id":"openai-fast"}]}"#),
+            )
+            .mount(&upstream)
+            .await;
+
+        let http = reqwest::Client::new();
+        let catalog = fetch_catalog(
+            &http,
+            "pollinations",
+            Some("openai"),
+            &format!("{}/v1", upstream.uri()),
+            "",
+        )
+        .await
+        .expect("an anonymous listing must be served");
+        assert_eq!(catalog.len(), 1);
+        upstream.verify().await;
+    }
+
+    /// Plan §6.1: an unsupported model is recorded (the platform still lists
+    /// it, and the UI shows it) but never admitted to the catalogue Auto
+    /// plans against.
+    #[test]
+    fn an_unsupported_model_is_listed_but_never_admitted() {
+        let db = empty_db();
+        let outcome = SyncOutcome {
+            provider: "sealion".to_string(),
+            connection_id: "conn-1".to_string(),
+            catalog: Vec::new(),
+            observed_catalog: vec![model("GLM-5.3", None), model("BAAI/bge-m3", None)],
+            free_only: false,
+            quota: None,
+            error: None,
+        };
+        store_outcome(&db, &outcome);
+
+        let guard = db.connection();
+        let rows = repos::list_provider_catalog(&guard);
+        assert_eq!(rows.len(), 2, "both models are recorded: {:?}", rows);
+        let snapshot = repos::catalog_snapshot_evicted(&guard, false, 0);
+        assert_eq!(
+            snapshot.get("sealion").cloned().unwrap_or_default(),
+            vec!["GLM-5.3".to_string()],
+            "an embedding is visible but never offered"
+        );
+    }
+
+    #[test]
+    fn codex_catalog_keeps_the_adr037_admission_rule() {
+        let db = empty_db();
+        let outcome = SyncOutcome {
+            provider: "codex".to_string(),
+            connection_id: "fixture-account".to_string(),
+            catalog: Vec::new(),
+            observed_catalog: vec![model("unfamiliar-embedding-label", Some("embedding"))],
+            free_only: false,
+            quota: None,
+            error: None,
+        };
+        assert!(!catalog::classify_support(&outcome.observed_catalog[0]).is_supported());
+        store_outcome(&db, &outcome);
+        let snapshot = repos::catalog_snapshot_evicted(&db.connection(), false, 0);
+        assert_eq!(snapshot["codex"], ["unfamiliar-embedding-label"]);
+    }
+
+    /// Plan §6.1 (R2a): a fresh listing publishes a new snapshot the router
+    /// reads without a restart.
+    #[test]
+    fn a_newly_listed_model_is_published_without_a_restart() {
+        let db = empty_db();
+        let outcome = SyncOutcome {
+            provider: "sambanova".to_string(),
+            connection_id: "conn-1".to_string(),
+            catalog: Vec::new(),
+            observed_catalog: vec![model("GLM-5.3", None), model("glm-6-preview", None)],
+            free_only: false,
+            quota: None,
+            error: None,
+        };
+        store_outcome(&db, &outcome);
+
+        let health = ProviderHealth::default();
+        let models = live_catalog(&db, &health);
+        let state = catalog::CatalogState::new();
+        let generation = state.publish(models);
+        assert_eq!(generation, 1);
+        let snapshot = state.snapshot();
+        let published = snapshot
+            .models
+            .get("sambanova")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            published.contains(&"glm-6-preview".to_string()),
+            "a model listed now is offered now: {published:?}"
+        );
+    }
 }

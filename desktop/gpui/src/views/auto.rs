@@ -66,6 +66,7 @@ pub struct AutoView {
     deltas: HashMap<String, f64>,
     /// When the last answer arrived.
     last_update: Option<Instant>,
+    navigate_models: Option<super::overview::Navigate>,
 }
 
 impl AutoView {
@@ -83,9 +84,14 @@ impl AutoView {
             previous: HashMap::new(),
             deltas: HashMap::new(),
             last_update: None,
+            navigate_models: None,
         };
         view.start_poller(cx);
         view
+    }
+
+    pub fn set_navigation(&mut self, models: super::overview::Navigate) {
+        self.navigate_models = Some(models);
     }
 
     /// Ask the gateway once, right now.
@@ -767,6 +773,11 @@ impl Render for AutoView {
                         .flex_col()
                         .gap_2()
                         .child(widgets::section_title("Квота площадок"))
+                        .children(self.navigate_models.clone().map(|navigate| {
+                            widgets::nav_item("Models & Limits details", false, move |_, cx| {
+                                navigate(cx)
+                            })
+                        }))
                         .child(quota),
                 ),
         );

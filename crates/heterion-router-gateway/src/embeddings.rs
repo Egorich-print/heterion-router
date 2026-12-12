@@ -43,7 +43,10 @@ use heterion_router_core::GatewayError;
 use heterion_router_crypto::{FieldCrypto, load_secret};
 use heterion_router_http::{HttpClient, HttpTimeouts};
 use heterion_router_providers::ProviderRegistry;
-use heterion_router_usage::{CallLogRecord, UsageRecord, record_call_log, record_usage};
+use heterion_router_usage::{
+    CallLogRecord, TokenProvenance, UsageProvenance, UsageRecord, record_call_log,
+    record_usage_with_provenance,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -144,6 +147,11 @@ struct EmbeddingResponse {
     vectors: Vec<Vec<f32>>,
     /// Input tokens the provider reported.
     prompt_tokens: u32,
+    /// Whether the payload carried that count at all.
+    ///
+    /// A payload that spends tokens and never says how many is not a report of
+    /// zero: the row books 0 and states `unknown` instead.
+    prompt_tokens_reported: bool,
 }
 
 /// `POST /v1/embeddings`.
@@ -269,6 +277,7 @@ async fn dispatch(
                     request,
                     target,
                     tokens_in: response.prompt_tokens,
+                    tokens_in_reported: response.prompt_tokens_reported,
                     success: true,
                     status: 200,
                     latency_ms,
@@ -310,6 +319,7 @@ async fn dispatch(
                     target,
                     // A refused call reported no tokens at all.
                     tokens_in: 0,
+                    tokens_in_reported: false,
                     success: false,
                     status: i64::from(error_status(&error).as_u16()),
                     latency_ms,
@@ -415,7 +425,10 @@ fn parse_response(payload: &Value, expected: usize) -> Result<EmbeddingResponse,
             vectors.len()
         )));
     }
-    let prompt_tokens = payload
+    // Kept as an `Option` on purpose: "the provider said four" and "the
+    // provider said nothing" both end up as 0 in the column, and only this
+    // distinction tells the usage row which one it is.
+    let reported_tokens = payload
         .get("usage")
         .and_then(|usage| {
             usage
@@ -423,8 +436,7 @@ fn parse_response(payload: &Value, expected: usize) -> Result<EmbeddingResponse,
                 .or_else(|| usage.get("input_tokens"))
         })
         .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .min(u64::from(u32::MAX)) as u32;
+        .map(|tokens| tokens.min(u64::from(u32::MAX)) as u32);
     Ok(EmbeddingResponse {
         model: payload
             .get("model")
@@ -432,7 +444,8 @@ fn parse_response(payload: &Value, expected: usize) -> Result<EmbeddingResponse,
             .unwrap_or_default()
             .to_string(),
         vectors,
-        prompt_tokens,
+        prompt_tokens: reported_tokens.unwrap_or(0),
+        prompt_tokens_reported: reported_tokens.is_some(),
     })
 }
 
@@ -494,6 +507,8 @@ struct Booked<'a> {
     request: &'a EmbeddingRequest,
     target: &'a EmbeddingTarget,
     tokens_in: u32,
+    /// Whether the provider published `tokens_in` in its payload.
+    tokens_in_reported: bool,
     success: bool,
     status: i64,
     latency_ms: u32,
@@ -521,6 +536,7 @@ fn record(state: &AppState, auth: &Authenticated, booked: &Booked<'_>) {
         request,
         target,
         tokens_in,
+        tokens_in_reported,
         success,
         status,
         latency_ms,
@@ -545,7 +561,21 @@ fn record(state: &AppState, auth: &Authenticated, booked: &Booked<'_>) {
         error_code: error_code.map(str::to_string),
         ..Default::default()
     };
-    if let Err(error) = record_usage(&guard, &usage) {
+    // Both surfaces of a row's evidence are decided here: the input count is
+    // the provider's when its payload carried one, and an embedding has no
+    // completion side and no cache for anything to report — the vocabulary
+    // has no "not applicable", so those two stay unknown rather than claim a
+    // reported zero.
+    let provenance = UsageProvenance {
+        input: if tokens_in_reported {
+            TokenProvenance::Reported
+        } else {
+            TokenProvenance::Unknown
+        },
+        output: TokenProvenance::Unknown,
+        cache_read: TokenProvenance::Unknown,
+    };
+    if let Err(error) = record_usage_with_provenance(&guard, &usage, provenance) {
         tracing::warn!("embedding usage record failed: {error}");
     }
     let call = CallLogRecord {
@@ -905,6 +935,20 @@ mod tests {
                         row.get::<_, i64>(4)? != 0,
                     ))
                 },
+            )
+            .expect("a booked usage row")
+    }
+
+    /// `(input, output, cache_read)` provenance of the single booked row.
+    fn usage_provenance(db: &Db) -> (Option<String>, Option<String>, Option<String>) {
+        let guard = db.connection();
+        guard
+            .query_row(
+                "SELECT tokens_input_provenance, tokens_output_provenance,
+                        tokens_cache_read_provenance
+                 FROM usage_history LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .expect("a booked usage row")
     }
@@ -1445,6 +1489,72 @@ mod tests {
         assert_eq!(tokens_in, 4);
         assert_eq!(tokens_out, 0);
         assert_eq!(request_type, "embeddings");
+    }
+
+    /// The row has to say that the input count is the provider's, not the
+    /// gateway's: an embedding call is billed from it.
+    #[tokio::test]
+    async fn an_embedding_call_states_where_its_input_count_came_from() {
+        let server = MockServer::start().await;
+        serving(&server, upstream(1)).await;
+        let (state, db) = open();
+
+        let (status, _body) = call(
+            &state,
+            &server,
+            Some("tok"),
+            EncodingFormat::Float,
+            json!({"model": "heterion-local/e5-small", "input": "hello"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (input, output, cache_read) = usage_provenance(&db);
+        assert_eq!(
+            input.as_deref(),
+            Some("reported"),
+            "the payload published it"
+        );
+        // An embedding has no completion side and no cache, so nothing here
+        // knows a count for either — and the brief says unknown, not NULL.
+        assert_eq!(output.as_deref(), Some("unknown"));
+        assert_eq!(cache_read.as_deref(), Some("unknown"));
+    }
+
+    /// A payload that spends tokens and never says how many must not book a
+    /// reported zero.
+    #[tokio::test]
+    async fn an_embedding_payload_without_usage_books_unknown_not_a_reported_zero() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.5, -1.25]}],
+                "model": "e5-small",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (state, db) = open();
+
+        let (status, _body) = call(
+            &state,
+            &server,
+            Some("tok"),
+            EncodingFormat::Float,
+            json!({"model": "heterion-local/e5-small", "input": "hello"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (input, output, cache_read) = usage_provenance(&db);
+        assert_eq!(
+            input.as_deref(),
+            Some("unknown"),
+            "0 with no source is not a report"
+        );
+        assert_eq!(output.as_deref(), Some("unknown"));
+        assert_eq!(cache_read.as_deref(), Some("unknown"));
     }
 
     #[tokio::test]

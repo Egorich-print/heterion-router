@@ -106,8 +106,13 @@ pub async fn messages(
                     .first()
                     .and_then(|choice| choice.message.content.as_ref()),
             );
-            crate::usage_estimate::fill_missing(&mut usage, prompt_estimate, output_bytes);
             let details = cached_usage(&response);
+            let provenance = crate::usage_estimate::fill_missing_with_provenance(
+                &mut usage,
+                prompt_estimate,
+                output_bytes,
+                details.cache_read,
+            );
             record_completion_usage(
                 &state,
                 &auth,
@@ -117,6 +122,7 @@ pub async fn messages(
                     token: &token,
                     usage: &usage,
                     details,
+                    provenance,
                     success: true,
                     call_status: 200,
                     latency_ms,
@@ -164,6 +170,7 @@ pub async fn messages(
                     token: &token,
                     usage: &heterion_router_core::Usage::default(),
                     details: heterion_router_usage::CachedUsage::default(),
+                    provenance: heterion_router_usage::UsageProvenance::default(),
                     success: false,
                     call_status: i64::from(error_status(&error).as_u16()),
                     latency_ms,

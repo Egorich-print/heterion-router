@@ -139,6 +139,22 @@ pub struct PlanCandidate {
     /// `no_backend`, `no_vision`, `no_tools`, `pseudo_tools`, `context`,
     /// `cooldown`, `breaker`, `zero_score`.
     pub excluded: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intelligence: Option<IntelligenceDecision>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IntelligenceDecision {
+    pub task_class: &'static str,
+    pub band: Option<usize>,
+    pub dimension: Option<String>,
+    pub score: Option<f64>,
+    pub source: Option<String>,
+    pub as_of: Option<String>,
+    pub cost_class: &'static str,
+    pub cost_estimate: Option<f64>,
+    #[serde(skip)]
+    speed: Option<f64>,
 }
 
 /// Canonical dynamic priority ladder table according to NVIDIA Switchyard specifications.
@@ -354,6 +370,10 @@ pub struct RoutingBackend {
     /// cannot bill anyone, while live traffic must never leave without the
     /// evidence check. `main` attaches it before serving.
     free_gate: Option<crate::free_routes::FreeGate>,
+    intelligence: Option<(
+        Arc<crate::intelligence::IntelligenceStore>,
+        Arc<crate::task_demand::TaskDemands>,
+    )>,
     /// Conversation bindings (ADR-033); absent when the layer is off.
     sticky: Option<Arc<crate::sticky::StickyStore>>,
 }
@@ -519,6 +539,9 @@ fn attempt(
     let mut attempt = request.clone();
     attempt.model = model.to_string();
     attempt.extra.remove(ATTRIBUTION_TOKEN);
+    if is_auto_model(&request.model) {
+        crate::task_class::strip(&mut attempt);
+    }
     for field in OPENAI_ONLY_FIELDS {
         attempt.extra.remove(field);
     }
@@ -1020,6 +1043,7 @@ impl RoutingBackend {
             quality_tracker: Arc::new(ModelQualityTracker::new()),
             catalog: Arc::new(crate::catalog::CatalogState::new()),
             free_gate: None,
+            intelligence: None,
             sticky: None,
         }
     }
@@ -1055,6 +1079,23 @@ impl RoutingBackend {
     pub fn with_free_gate(mut self, gate: crate::free_routes::FreeGate) -> Self {
         self.free_gate = Some(gate);
         self
+    }
+
+    pub fn with_intelligence(
+        mut self,
+        store: Arc<crate::intelligence::IntelligenceStore>,
+        demands: crate::task_demand::TaskDemands,
+    ) -> Self {
+        self.intelligence = Some((store, Arc::new(demands)));
+        self
+    }
+
+    pub fn intelligence_store(&self) -> Option<Arc<crate::intelligence::IntelligenceStore>> {
+        self.intelligence.as_ref().map(|(store, _)| store.clone())
+    }
+
+    pub fn intelligence_enabled(&self) -> bool {
+        self.intelligence.is_some() && self.free_gate.is_some()
     }
 
     /// Attach the conversation stickiness layer (ADR-033).
@@ -1945,9 +1986,173 @@ impl RoutingBackend {
             .partition(|row| !self.is_local_reserve_provider(provider_of(&row.item)))
     }
 
+    fn intelligence_rows(
+        &self,
+        request: &ChatCompletionRequest,
+        inspection: &crate::inspector::RequestInspection,
+        now: Instant,
+    ) -> Option<Vec<PlanCandidate>> {
+        use crate::task_class::TaskClass;
+        use crate::task_demand::Assessment;
+
+        let (store, demands) = self.intelligence.as_ref()?;
+        self.free_gate.as_ref()?;
+        let class = crate::task_class::peek(request).unwrap_or_else(|| {
+            crate::task_class::classify_with_inspection(request, None, inspection).class
+        });
+        if class == TaskClass::General {
+            return None;
+        }
+        let demand = demands.get(class)?;
+        let snapshot = store.snapshot();
+        let admission = self.free_admission();
+        let now_unix = crate::now_unix();
+        let mut rows: Vec<_> = self
+            .auto_pool()
+            .into_iter()
+            .map(|candidate| {
+                let mut row = self.evaluate_candidate(
+                    &candidate,
+                    request,
+                    inspection,
+                    now,
+                    admission.as_ref(),
+                );
+                let mut detail = IntelligenceDecision {
+                    task_class: class.as_str(),
+                    band: None,
+                    dimension: None,
+                    score: None,
+                    source: None,
+                    as_of: None,
+                    cost_class: "unknown",
+                    cost_estimate: None,
+                    speed: None,
+                };
+                if row.excluded.is_empty() {
+                    detail.cost_class = "free";
+                    detail.cost_estimate = Some(0.0);
+                    let spec = self.spec_for(&row.provider, &row.model);
+                    let caps = self.capabilities_of(&row.provider, &row.model);
+                    let assessed = demand.assess(&snapshot, &row.provider, &row.model, now_unix);
+                    row.excluded = match assessed {
+                        Assessment::Unknown => "intelligence_unknown",
+                        Assessment::Stale if class == TaskClass::Mechanical => {
+                            detail.band =
+                                Some(usize::MAX - usize::from(class_rank(spec.tier) == 0));
+                            ""
+                        }
+                        Assessment::Stale => "intelligence_stale",
+                        Assessment::BelowMinimum => "below_intelligence_threshold",
+                        Assessment::Unconstrained => "missing_task_threshold",
+                        Assessment::Meets { observation, .. } => {
+                            detail.dimension = Some(observation.dimension.clone());
+                            detail.score = observation.score;
+                            detail.source = Some(observation.source.clone());
+                            detail.as_of = Some(observation.as_of.clone());
+                            detail.speed = observation.time_per_task_min;
+                            detail.band = demand
+                                .min
+                                .iter()
+                                .filter_map(|(dimension, minimum)| {
+                                    let score =
+                                        snapshot.get(&row.provider, &row.model, dimension)?.score?;
+                                    Some(demands.band(dimension, *minimum, score))
+                                })
+                                .max();
+                            ""
+                        }
+                    }
+                    .to_string();
+                    if demand.tools
+                        && (spec.tool_support != ToolSupport::Native
+                            || candidate.web_executor
+                            || crate::model_spec::is_pseudo_tool_model(&row.provider, &row.model))
+                    {
+                        row.excluded = "no_native_tools".into();
+                    } else if demand.vision && !spec.supports_vision {
+                        row.excluded = "no_vision".into();
+                    } else if demand.reasoning && !caps.is_some_and(|caps| caps.reasoning) {
+                        row.excluded = "no_reasoning_evidence".into();
+                    }
+                }
+                row.intelligence = Some(detail);
+                row
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let band = |row: &PlanCandidate| {
+                row.intelligence
+                    .as_ref()
+                    .and_then(|d| d.band)
+                    .unwrap_or(usize::MAX)
+            };
+            let speed = |row: &PlanCandidate| {
+                row.intelligence
+                    .as_ref()
+                    .and_then(|d| d.speed)
+                    .unwrap_or(f64::INFINITY)
+            };
+            (!a.excluded.is_empty())
+                .cmp(&(!b.excluded.is_empty()))
+                .then_with(|| {
+                    self.is_local_reserve_provider(&a.provider)
+                        .cmp(&self.is_local_reserve_provider(&b.provider))
+                })
+                .then_with(|| band(a).cmp(&band(b)))
+                .then_with(|| speed(a).total_cmp(&speed(b)))
+                .then_with(|| b.effective.total_cmp(&a.effective))
+                .then_with(|| (&a.provider, &a.model).cmp(&(&b.provider, &b.model)))
+        });
+        Some(rows)
+    }
+
+    fn same_intelligence_group(&self, a: &PlanCandidate, b: &PlanCandidate) -> bool {
+        let (Some(a_decision), Some(b_decision)) = (&a.intelligence, &b.intelligence) else {
+            return false;
+        };
+        a_decision.band == b_decision.band
+            && a_decision.cost_class == b_decision.cost_class
+            && self.is_local_reserve_provider(&a.provider)
+                == self.is_local_reserve_provider(&b.provider)
+    }
+
     /// Build a dynamic Switchyard candidate plan with deterministic time injection.
     pub fn auto_plan_at(&self, request: &ChatCompletionRequest, now: Instant) -> Plan {
         let inspection = crate::inspector::inspect_request(request);
+        if let Some(rows) = self.intelligence_rows(request, &inspection, now) {
+            let mut rows: Vec<_> = rows
+                .into_iter()
+                .filter(|row| row.excluded.is_empty())
+                .collect();
+            let mut sticky = None;
+            if self.rotation
+                && let Some(store) = self.sticky.as_ref()
+                && let Some(ticket) =
+                    store.ticket(request, tenant_of(request), crate::sticky::unix_now())
+            {
+                if let Some((provider, model)) = ticket.bound.as_ref()
+                    && let Some(first) = rows.first()
+                    && let Some(index) = rows
+                        .iter()
+                        .position(|row| &row.provider == provider && &row.model == model)
+                    && self.same_intelligence_group(first, &rows[index])
+                {
+                    let preferred = rows.remove(index);
+                    rows.insert(0, preferred);
+                }
+                sticky = Some(ticket);
+            }
+            return Plan {
+                config: ComboConfig::default(),
+                steps: rows
+                    .into_iter()
+                    .map(|row| (row.provider, row.model))
+                    .collect(),
+                combo_name: Some(AUTO_COMBO_NAME.to_string()),
+                sticky,
+            };
+        }
         let admission = self.free_admission();
         let mut scored_candidates: Vec<Scored<(String, String)>> = Vec::new();
 
@@ -2078,6 +2283,9 @@ impl RoutingBackend {
     pub fn auto_plan_debug(&self, request: &ChatCompletionRequest) -> Vec<PlanCandidate> {
         let inspection = crate::inspector::inspect_request(request);
         let now = Instant::now();
+        if let Some(rows) = self.intelligence_rows(request, &inspection, now) {
+            return rows;
+        }
         let admission = self.free_admission();
         let rows: Vec<Scored<PlanCandidate>> = self
             .auto_pool()
@@ -2130,6 +2338,7 @@ impl RoutingBackend {
             soft_cooldown: 0.0,
             effective: 0.0,
             excluded: String::new(),
+            intelligence: None,
         };
 
         // 1. Check if backend exists
@@ -3095,6 +3304,80 @@ mod tests {
             vec!["echo".to_string()],
         );
         RoutingBackend::with_breaker_settings(backends, router, 1, 3600)
+    }
+
+    #[test]
+    fn intelligence_auto_prefers_the_nearest_proven_free_band() {
+        use crate::free_routes::{ConnectionScope, FreeEvidence, FreeGate, ModelScope};
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        db.connection().execute_batch(r#"
+            INSERT INTO model_intelligence(provider,model_id,dimension,score,as_of,source,source_url)
+            VALUES ('gemini','gemini-3-flash-preview','general',78,date('now'),'fixture','https://example.test/benchmark'),
+                   ('gemini','gemini-3.1-flash-lite','general',16,date('now'),'fixture','https://example.test/benchmark'),
+                   ('agentrouter','gpt-6.1-sol','general',1,date('now'),'fixture','https://example.test/benchmark');
+        "#).unwrap();
+        let backends: HashMap<String, Arc<dyn ChatBackend>> = HashMap::from([
+            (
+                "gemini".into(),
+                Arc::new(EchoBackend) as Arc<dyn ChatBackend>,
+            ),
+            (
+                "agentrouter".into(),
+                Arc::new(EchoBackend) as Arc<dyn ChatBackend>,
+            ),
+        ]);
+        let baseline = RoutingBackend::new(backends, Router::new(vec![], vec![])).with_free_gate(
+            FreeGate::with_evidence(vec![FreeEvidence {
+                provider: "gemini",
+                models: ModelScope::Only(&[
+                    "gemini-3-flash-preview",
+                    "gemini-3.1-flash-lite",
+                    "gemini-3.5-flash-lite",
+                ]),
+                connections: ConnectionScope::FreePool,
+                source: "fixture",
+                expires_unix: None,
+            }]),
+        );
+        let router = baseline.clone().with_intelligence(
+            Arc::new(crate::intelligence::IntelligenceStore::load(&db)),
+            crate::task_demand::TaskDemands::load(None).unwrap(),
+        );
+        let mut req = request("auto");
+        assert_eq!(baseline.auto_plan(&req).steps, router.auto_plan(&req).steps);
+        crate::task_class::stamp(&mut req, crate::task_class::TaskClass::Mechanical);
+        assert_eq!(
+            router.auto_plan(&req).steps,
+            [
+                ("gemini".to_string(), "gemini-3.1-flash-lite".to_string()),
+                ("gemini".to_string(), "gemini-3-flash-preview".to_string()),
+            ]
+        );
+        let rows = router.auto_plan_debug(&req);
+        let choice = rows[0].intelligence.as_ref().unwrap();
+        assert_eq!(choice.band, Some(0));
+        assert_eq!(choice.cost_estimate, Some(0.0));
+        assert_eq!(choice.score, Some(16.0));
+        assert!(
+            rows.iter().any(|row| row.model == "gemini-3.5-flash-lite"
+                && row.excluded == "intelligence_unknown")
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.model == "gpt-6.1-sol" && row.excluded == "no_free_evidence")
+        );
+        crate::task_class::stamp(&mut req, crate::task_class::TaskClass::Debug);
+        assert!(router.auto_plan(&req).steps.is_empty());
+        assert!(
+            crate::task_class::peek(&attempt(&req, "gemini", "gemini-3-flash-preview", None))
+                .is_none()
+        );
+        let direct = request("gemini/gemini-3.1-flash-lite");
+        assert_eq!(
+            router.resolve(&direct.model, &direct).unwrap().steps,
+            baseline.resolve(&direct.model, &direct).unwrap().steps
+        );
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub mod grok_cli;
 pub mod guardrails;
 pub mod ids;
 pub mod inspector;
+pub mod intelligence;
 pub mod loop_guard;
 pub mod model_spec;
 pub mod openai;
@@ -49,6 +50,8 @@ pub mod restart;
 pub mod routing;
 pub mod spread;
 pub mod sticky;
+pub mod task_class;
+pub mod task_demand;
 pub mod trust;
 pub mod ui;
 pub mod usage_estimate;
@@ -78,7 +81,8 @@ use heterion_router_core::{
 use heterion_router_db::Db;
 use heterion_router_providers::ProviderRegistry;
 use heterion_router_usage::{
-    CachedUsage, CallLogRecord, PriceTable, UsageRecord, record_call_log, record_usage,
+    CachedUsage, CallLogRecord, PriceTable, UsageProvenance, UsageRecord, record_call_log,
+    record_usage_with_provenance,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -241,6 +245,7 @@ const HEADER_MODEL_USED: &str = "x-router-model-used";
 pub struct AppState {
     pub(crate) backend: Arc<dyn ChatBackend>,
     pub(crate) db: Option<Arc<Db>>,
+    pub(crate) intelligence: Arc<intelligence::IntelligenceStore>,
     pub(crate) require_auth: bool,
     pub(crate) prices: PriceTable,
     pub(crate) registry: Option<Arc<ProviderRegistry>>,
@@ -295,6 +300,7 @@ impl AppState {
         Self {
             backend,
             db: None,
+            intelligence: Arc::default(),
             require_auth: false,
             prices: PriceTable::with_defaults(),
             registry: None,
@@ -316,6 +322,7 @@ impl AppState {
     pub fn with_db(backend: Arc<dyn ChatBackend>, db: Arc<Db>) -> Self {
         Self {
             backend,
+            intelligence: Arc::new(intelligence::IntelligenceStore::load(&db)),
             db: Some(db),
             require_auth: false,
             prices: PriceTable::with_defaults(),
@@ -369,6 +376,9 @@ impl AppState {
 
     /// Attach the router, so the admin API can explain the `auto` plan.
     pub fn with_router(mut self, router: Arc<routing::RoutingBackend>) -> Self {
+        if let Some(store) = router.intelligence_store() {
+            self.intelligence = store;
+        }
         self.router = Some(router);
         self
     }
@@ -378,6 +388,12 @@ impl AppState {
     /// A gateway without a router (tests, the echo backend) has no plan to
     /// explain, and the admin API says so instead of pretending.
     pub fn with_router_opt(mut self, router: Option<Arc<routing::RoutingBackend>>) -> Self {
+        if let Some(store) = router
+            .as_ref()
+            .and_then(|router| router.intelligence_store())
+        {
+            self.intelligence = store;
+        }
         self.router = router;
         self
     }
@@ -480,6 +496,9 @@ pub fn build_router_with(state: AppState, cache_layer: cache::CacheLayer) -> Rou
         .route("/api/routing/plan", get(admin::routing_plan))
         .route("/api/router/sticky/reset", post(admin::reset_sticky))
         .route("/api/usage", get(admin::usage))
+        .route("/api/usage/series", get(admin::usage_series))
+        .route("/api/intelligence/models", get(admin::intelligence_models))
+        .route("/api/intelligence/reload", post(admin::reload_intelligence))
         .route("/api/logs", get(admin::logs))
         .route("/api/logs/app", get(admin::logs_app))
         .route("/api/keys", get(admin::keys).post(admin::create_key))
@@ -750,6 +769,19 @@ async fn chat_completions(
         return tool_loop_response(&signal);
     }
     stamp_sticky_identity(&mut request, &headers, &auth);
+    if routing::is_auto_model(&request.model)
+        && state
+            .router
+            .as_ref()
+            .is_some_and(|router| router.intelligence_enabled())
+    {
+        task_class::classify_and_stamp(
+            &mut request,
+            headers
+                .get(task_class::TASK_CLASS_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        );
+    }
     let token = backend::stamp_attribution(&mut request);
     if request.stream {
         tracing::info!("completion model={} stream=true", request.model);
@@ -802,8 +834,13 @@ async fn chat_completions(
                     .first()
                     .and_then(|choice| choice.message.content.as_ref()),
             );
-            usage_estimate::fill_missing(&mut usage, prompt_estimate, output_bytes);
             let details = cached_usage(&response);
+            let provenance = usage_estimate::fill_missing_with_provenance(
+                &mut usage,
+                prompt_estimate,
+                output_bytes,
+                details.cache_read,
+            );
             record_completion_usage(
                 &state,
                 &auth,
@@ -813,6 +850,7 @@ async fn chat_completions(
                     token: &token,
                     usage: &usage,
                     details,
+                    provenance,
                     success: true,
                     call_status: 200,
                     latency_ms,
@@ -860,6 +898,7 @@ async fn chat_completions(
                     usage: &heterion_router_core::Usage::default(),
                     // An upstream that failed reported no tokens at all.
                     details: CachedUsage::default(),
+                    provenance: UsageProvenance::default(),
                     success: false,
                     call_status: i64::from(error_status(&error).as_u16()),
                     latency_ms,
@@ -926,6 +965,7 @@ fn target_format(
 }
 
 struct CompletionUsage<'a> {
+    provenance: UsageProvenance,
     /// Model the client asked for.
     model: &'a str,
     /// Model that actually served the request, when the backend reports one.
@@ -973,6 +1013,7 @@ fn record_completion_usage(state: &AppState, auth: &Authenticated, context: Comp
         token,
         usage,
         details,
+        provenance,
         success,
         call_status,
         latency_ms,
@@ -1058,7 +1099,7 @@ fn record_completion_usage(state: &AppState, auth: &Authenticated, context: Comp
         ttft_ms,
         error_code: error_code.map(str::to_string),
     };
-    if let Err(error) = record_usage(&guard, &record) {
+    if let Err(error) = record_usage_with_provenance(&guard, &record, provenance) {
         tracing::warn!("usage record failed: {error}");
     }
     let id = ids::call_id();
@@ -1397,6 +1438,11 @@ impl StreamAccounting {
                 // The discounted counts ride the terminal chunk now, so a
                 // streamed row bills cached input at the cached rate.
                 details: self.details,
+                provenance: usage_estimate::stream_provenance(
+                    self.usage_reported,
+                    &self.usage,
+                    self.details.cache_read,
+                ),
                 success: self.success,
                 call_status: self.status,
                 latency_ms,
@@ -2318,8 +2364,13 @@ async fn responses(
                     .first()
                     .and_then(|choice| choice.message.content.as_ref()),
             );
-            usage_estimate::fill_missing(&mut usage, prompt_estimate, output_bytes);
             let details = cached_usage(&response);
+            let provenance = usage_estimate::fill_missing_with_provenance(
+                &mut usage,
+                prompt_estimate,
+                output_bytes,
+                details.cache_read,
+            );
             record_completion_usage(
                 &state,
                 &auth,
@@ -2329,6 +2380,7 @@ async fn responses(
                     token: &token,
                     usage: &usage,
                     details,
+                    provenance,
                     success: true,
                     call_status: 200,
                     latency_ms,
@@ -2377,6 +2429,7 @@ async fn responses(
                     usage: &heterion_router_core::Usage::default(),
                     // An upstream that failed reported no tokens at all.
                     details: CachedUsage::default(),
+                    provenance: UsageProvenance::default(),
                     success: false,
                     call_status: i64::from(error_status(&error).as_u16()),
                     latency_ms,

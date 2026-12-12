@@ -33,7 +33,7 @@ async fn platform() -> MockServer {
     Mock::given(method("GET"))
         .and(path("/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_string(
-            r#"{"data":[{"id":"model-b"},{"id":"model-a","context_length":131072}]}"#,
+            r#"{"data":[{"id":"model-b","type":"embedding"},{"id":"model-a","context_length":131072}]}"#,
         ))
         .mount(&upstream)
         .await;
@@ -86,6 +86,11 @@ async fn a_measured_catalogue_is_stored_as_it_arrived() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].provider, "sambanova");
     assert_eq!(rows[0].connection_id, "connection-1");
+    assert_eq!(rows[1].model_kind.as_deref(), Some("embedding"));
+    assert_eq!(
+        repos::catalog_snapshot_evicted(&guard, false, 0)["sambanova"],
+        ["model-a"]
+    );
 }
 
 #[tokio::test]
@@ -235,7 +240,13 @@ async fn the_admin_api_reports_both() {
     let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(payload["providers"][0]["provider"], "sambanova");
     assert_eq!(payload["providers"][0]["count"], 1);
-    assert_eq!(payload["providers"][0]["models"][0]["id"], "model-a");
+    let model = &payload["providers"][0]["models"][0];
+    assert_eq!(model["id"], "model-a");
+    assert_eq!(model["support"], "supported");
+    assert_eq!(model["support_basis"], "heuristic");
+    assert_eq!(model["freshness"], "listed");
+    assert_eq!(model["source"], "live_listing");
+    assert!(model["as_of"].is_null());
 
     let response = router
         .clone()
@@ -254,6 +265,8 @@ async fn the_admin_api_reports_both() {
     assert_eq!(payload["providers"][0]["provider"], "sambanova");
     assert_eq!(payload["providers"][0]["exhausted"], true);
     assert_eq!(payload["providers"][0]["remaining_percentage"], 13.7);
+    assert_eq!(payload["providers"][0]["remaining"], 13.7);
+    assert_eq!(payload["providers"][0]["unit"], "percent");
     assert_eq!(
         payload["providers"][0]["stale"], false,
         "a reading taken now is not stale"

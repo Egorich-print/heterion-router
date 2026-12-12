@@ -5,6 +5,7 @@
 //! while the operator moves around.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -29,6 +30,8 @@ pub enum Section {
     Combos,
     /// Provider connections.
     Providers,
+    /// Model catalogue and observed limits.
+    ModelsLimits,
     /// API keys.
     Keys,
     /// Token and latency usage.
@@ -41,11 +44,12 @@ pub enum Section {
 
 impl Section {
     /// Every section, in sidebar order.
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::Auto,
         Section::Overview,
         Section::Combos,
         Section::Providers,
+        Section::ModelsLimits,
         Section::Keys,
         Section::Usage,
         Section::Logs,
@@ -59,6 +63,7 @@ impl Section {
             Section::Overview => "Overview",
             Section::Combos => "Combos",
             Section::Providers => "Providers",
+            Section::ModelsLimits => "Models & Limits",
             Section::Keys => "Keys",
             Section::Usage => "Usage",
             Section::Logs => "Logs",
@@ -161,17 +166,89 @@ impl AppShell {
             return view.clone();
         }
         let view: AnyView = match section {
-            Section::Auto => cx.new(views::auto::AutoView::new).into(),
-            Section::Overview => cx.new(views::overview::OverviewView::new).into(),
+            Section::Auto => {
+                let shell = cx.entity().downgrade();
+                let view = cx.new(views::auto::AutoView::new);
+                view.update(cx, |view, _| {
+                    view.set_navigation(Arc::new(move |app| {
+                        let _ = shell.update(app, |shell, cx| {
+                            shell.navigate(Section::ModelsLimits, false, cx)
+                        });
+                    }));
+                });
+                view.into()
+            }
+            Section::Overview => {
+                let a = cx.entity().downgrade();
+                let b = a.clone();
+                let view = cx.new(views::overview::OverviewView::new);
+                view.update(cx, |view, view_cx| {
+                    view.set_navigation(
+                        Some(Arc::new(move |app| {
+                            let _ =
+                                a.update(app, |shell, cx| shell.navigate(Section::Usage, true, cx));
+                        })),
+                        Some(Arc::new(move |app| {
+                            let _ = b.update(app, |shell, cx| {
+                                shell.navigate(Section::ModelsLimits, false, cx)
+                            });
+                        })),
+                    );
+                    view.set_visible(true, view_cx);
+                });
+                view.into()
+            }
             Section::Combos => cx.new(views::combos::CombosView::new).into(),
             Section::Providers => cx.new(views::providers::ProvidersView::new).into(),
             Section::Keys => cx.new(views::keys::KeysView::new).into(),
-            Section::Usage => cx.new(views::usage::UsageView::new).into(),
+            Section::Usage => {
+                let view = cx.new(views::usage::UsageView::new);
+                view.update(cx, |view, cx| view.set_visible(true, cx));
+                view.into()
+            }
+            Section::ModelsLimits => {
+                let view = cx.new(views::models_limits::ModelsLimitsView::new);
+                view.update(cx, |view, cx| view.set_visible(true, cx));
+                view.into()
+            }
             Section::Logs => cx.new(views::logs::LogsView::new).into(),
             Section::Playground => cx.new(views::playground::PlaygroundView::new).into(),
         };
         self.views.insert(section, view.clone());
         view
+    }
+
+    fn set_view_visible(view: AnyView, active: bool, cx: &mut Context<Self>) {
+        if let Ok(view) = view.clone().downcast::<views::overview::OverviewView>() {
+            view.update(cx, |view, cx| view.set_visible(active, cx));
+        } else if let Ok(view) = view.clone().downcast::<views::usage::UsageView>() {
+            view.update(cx, |view, cx| view.set_visible(active, cx));
+        } else if let Ok(view) = view.downcast::<views::models_limits::ModelsLimitsView>() {
+            view.update(cx, |view, cx| view.set_visible(active, cx));
+        }
+    }
+
+    fn navigate(&mut self, section: Section, use_24_hours: bool, cx: &mut Context<Self>) {
+        if section == self.section && !use_24_hours {
+            return;
+        }
+        if let Some(view) = self.views.get(&self.section).cloned() {
+            Self::set_view_visible(view, false, cx);
+        }
+        self.section = section;
+        if use_24_hours && !self.views.contains_key(&section) {
+            let view = cx.new(views::usage::UsageView::new);
+            self.views.insert(section, view.into());
+        }
+        let existing = self.views.contains_key(&section);
+        let view = self.section_view(section, cx);
+        if use_24_hours && let Ok(usage) = view.clone().downcast::<views::usage::UsageView>() {
+            usage.update(cx, |usage, cx| usage.show_24_hours(cx));
+        }
+        if existing {
+            Self::set_view_visible(view, true, cx);
+        }
+        cx.notify();
     }
 
     /// Ask the gateway whether it is alive. Health needs no key.
@@ -421,14 +498,30 @@ impl AppShell {
 
         let mut items: Vec<AnyElement> = Vec::new();
         for section in Section::ALL {
+            let group = match section {
+                Section::Auto => Some("Activity"),
+                Section::Combos => Some("Configuration"),
+                Section::Usage => Some("Diagnostics"),
+                _ => None,
+            };
+            if let Some(group) = group {
+                items.push(
+                    div()
+                        .px(px(10.0))
+                        .pt(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(theme::muted())
+                        .child(group)
+                        .into_any_element(),
+                );
+            }
             let active = section == self.section;
             let shell = cx.entity();
             let label = section.label();
             items.push(
                 crate::widgets::nav_item(label, active, move |_: &mut Window, cx: &mut App| {
                     shell.update(cx, |shell, cx| {
-                        shell.section = section;
-                        cx.notify();
+                        shell.navigate(section, false, cx);
                     });
                 })
                 .into_any_element(),

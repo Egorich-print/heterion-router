@@ -244,6 +244,13 @@ fn serve(
                 r#"{{"status":"ok","backend":"routing","backends":["routing"],"counts":{{"combos":{count},"connections_active":1,"connections_total":2,"api_keys":3}}}}"#
             ),
         )
+    } else if path == "/api/usage/series" && authorized {
+        (
+            "200 OK",
+            include_str!("../../shared-fixtures/usage-series.json").to_string(),
+        )
+    } else if path == "/api/providers/quota" && authorized {
+        ("200 OK", r#"{"providers":[]}"#.to_string())
     } else {
         (
             "401 Unauthorized",
@@ -317,6 +324,22 @@ fn the_refresh_button_shows_the_new_number_of_active_combos(cx: &mut TestAppCont
     // The card shows the new number.
     wait_for(cx, |cx| combos(cx, &view) == Some(4));
     assert_eq!(gateway.overview_requests(), 2, "the button must ask again");
+}
+
+#[gpui::test]
+fn a_visible_overview_reads_the_shared_usage_series(cx: &mut TestAppContext) {
+    let gateway = FakeGateway::start(3);
+    sign_in(cx, &gateway);
+    let view = cx.new(OverviewView::new);
+    cx.update(|app| view.update(app, |view, cx| view.set_visible(true, cx)));
+    wait_for(cx, |cx| {
+        cx.read(|app| {
+            view.read(app).series.as_ref().is_some_and(|series| {
+                series.totals.requests == 2 && series.totals.input_tokens == Some(0)
+            })
+        })
+    });
+    cx.update(|app| view.update(app, |view, cx| view.set_visible(false, cx)));
 }
 
 /// Two clicks in a row must not show the older answer last: the reply of the

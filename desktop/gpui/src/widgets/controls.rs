@@ -53,8 +53,15 @@ pub fn nav_item(
         gpui::transparent_black()
     };
     let hover_bg = theme::panel_2();
+    let action = std::rc::Rc::new(on_click);
+    let keyboard_action = action.clone();
     div()
         .id(theme::element_id(format!("nav:{}", label)))
+        .focusable()
+        .tab_stop(true)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus(|style| style.border_color(theme::accent()))
         .flex()
         .items_center()
         .px(px(10.0))
@@ -75,7 +82,13 @@ pub fn nav_item(
         .hover(move |style| style.bg(hover_bg).text_color(theme::text()))
         .cursor(CursorStyle::PointingHand)
         .debug_selector(move || selector.clone())
-        .on_click(move |_event, window, cx| on_click(window, cx))
+        .on_key_down(move |event, window, cx| {
+            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                keyboard_action(window, cx);
+            }
+        })
+        .on_click(move |_event, window, cx| action(window, cx))
         .child(label)
 }
 

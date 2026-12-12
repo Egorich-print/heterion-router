@@ -358,7 +358,7 @@ pub async fn routing_plan(
             }
         ])
     });
-    let request = ChatCompletionRequest {
+    let mut request = ChatCompletionRequest {
         model: model.clone(),
         messages: vec![heterion_router_core::ChatMessage {
             role: "user".to_string(),
@@ -380,6 +380,9 @@ pub async fn routing_plan(
     // The candidates are written out here, and not taken from the router as a
     // value: the shape of a row of the plan is part of the contract, and the
     // client decodes it field by field.
+    if router.intelligence_enabled() {
+        crate::task_class::classify_and_stamp(&mut request, query.task_class.as_deref());
+    }
     let candidates: Vec<Value> = router
         .auto_plan_debug(&request)
         .iter()
@@ -393,6 +396,7 @@ pub async fn routing_plan(
                 "soft_cooldown": candidate.soft_cooldown,
                 "effective": candidate.effective,
                 "excluded": candidate.excluded,
+                "intelligence": candidate.intelligence,
             })
         })
         .collect();
@@ -419,6 +423,7 @@ pub struct PlanQuery {
     /// Whether the request carries an image.
     #[serde(default)]
     pub images: Option<String>,
+    pub task_class: Option<String>,
 }
 
 impl PlanQuery {
@@ -546,17 +551,29 @@ pub async fn provider_catalog(
                 .iter()
                 .filter(|row| seen.insert(row.model_id.as_str()))
                 .map(|row| {
+                    let support = (provider != "codex").then(|| crate::catalog::classify_support(&crate::catalog::CatalogModel {
+                        id: row.model_id.clone(), context_length: row.context_length,
+                        cost_input: None, kind: row.model_kind.clone(),
+                    }));
                     json!({
                         "id": row.model_id,
                         "context_length": row.context_length,
                         "connection_id": row.connection_id,
+                        "support": support.as_ref().map(|s| if s.is_supported() { "supported" } else { "unsupported" }),
+                        "support_basis": support.as_ref().map(|s| s.basis.as_str()),
+                        "support_reason": support.as_ref().map(|s| &s.detail),
+                        "freshness": if row.stale_at.is_some() { "stale" } else { "listed" },
+                        "last_seen": row.fetched_at,
+                        "stale_at": row.stale_at,
+                        "as_of": (row.observed_unix > 0).then_some(row.observed_unix),
+                        "source": crate::catalog::OBSERVATION_SOURCE_LIVE_LISTING,
                     })
                 })
                 .collect();
             json!({
                 "provider": provider,
                 "count": models.len(),
-                "fetched_at": rows.first().map(|row| row.fetched_at.clone()),
+                "fetched_at": rows.iter().map(|row| &row.fetched_at).max(),
                 "models": models,
             })
         })
@@ -593,6 +610,12 @@ pub async fn provider_quota(
                 "window": row.window_key,
                 "state": quota_state(row.raw_data.as_deref()),
                 "remaining_percentage": row.remaining_percentage,
+                "remaining": row.remaining_percentage,
+                "unit": row.remaining_percentage.map(|_| "percent"),
+                "scope": if row.provider == "opencode-free" { "pool" } else { "connection" },
+                "window_duration_ms": row.window_duration_ms,
+                "source": "stored_provider_observation",
+                "as_of": row.created_at,
                 "exhausted": row.is_exhausted,
                 "resets_at": row.next_reset_at,
                 "detail": row.raw_data,
@@ -1499,6 +1522,115 @@ pub async fn usage(
         "by_provider": buckets(&summary.by_provider),
         "by_model": buckets(&summary.by_model),
     }))
+}
+
+/// List published benchmark observations; unknown scores remain JSON null.
+pub async fn intelligence_models(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> Json<Value> {
+    let now = crate::now_unix();
+    let snapshot = state.intelligence.snapshot();
+    let rows: Vec<_> = snapshot
+        .observations()
+        .map(|observation| {
+            json!({
+                "provider": observation.provider,
+                "model_id": observation.model_id,
+                "dimension": observation.dimension,
+                "score": observation.score,
+                "band": null,
+                "freshness": observation.freshness(now),
+                "source": observation.source,
+                "source_url": observation.source_url,
+                "as_of": observation.as_of,
+                "confidence": observation.confidence,
+                "time_per_task_min": observation.time_per_task_min,
+            })
+        })
+        .collect();
+    Json(json!({"models": rows}))
+}
+
+/// Publish a fresh immutable snapshot after an offline import; no DB writes.
+pub async fn reload_intelligence(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> (StatusCode, Json<Value>) {
+    let Some(db) = state.db.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "intelligence storage unavailable"})),
+        );
+    };
+    match tokio::task::spawn_blocking(move || state.intelligence.reload(&db)).await {
+        Ok(Ok(snapshot)) => (
+            StatusCode::OK,
+            Json(json!({"observations": snapshot.observations().count()})),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "intelligence reload failed"})),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSeriesQuery {
+    days: u32,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+fn usage_series_filter(value: Option<&str>, max: usize) -> bool {
+    value.is_none_or(|value| {
+        !value.is_empty()
+            && value.len() <= max
+            && value.trim() == value
+            && !value.chars().any(char::is_control)
+    })
+}
+
+/// One rolling UTC history window for the operator dashboard.
+pub async fn usage_series(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    Query(query): Query<UsageSeriesQuery>,
+) -> Result<Json<heterion_router_db::usage_series::Series>, (StatusCode, Json<Value>)> {
+    if !matches!(query.days, 1 | 7 | 30 | 90)
+        || !usage_series_filter(query.provider.as_deref(), 128)
+        || !usage_series_filter(query.model.as_deref(), 512)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid usage series filter"})),
+        ));
+    }
+    let Some(db) = state.db.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "usage storage unavailable"})),
+        ));
+    };
+    let to = crate::provider_sync::unix_now().min(i64::MAX as u64) as i64;
+    let result = tokio::task::spawn_blocking(move || {
+        heterion_router_db::usage_series::read(
+            &db.connection(),
+            query.days,
+            to,
+            query.provider.as_deref(),
+            query.model.as_deref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(series)) => Ok(Json(series)),
+        _ => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "usage series unavailable"})),
+        )),
+    }
 }
 
 /// `GET /api/logs?limit=50` — recent calls, newest first.
