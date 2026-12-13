@@ -1,0 +1,307 @@
+{
+  "from": 1767225600,
+  "to": 1767312000,
+  "as_of": 1767312000,
+  "bucket": 3600,
+  "points": [
+    {
+      "start": 1767225600,
+      "end": 1767229200,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767229200,
+      "end": 1767232800,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767232800,
+      "end": 1767236400,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767236400,
+      "end": 1767240000,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767240000,
+      "end": 1767243600,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767243600,
+      "end": 1767247200,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767247200,
+      "end": 1767250800,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767250800,
+      "end": 1767254400,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767254400,
+      "end": 1767258000,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767258000,
+      "end": 1767261600,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767261600,
+      "end": 1767265200,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767265200,
+      "end": 1767268800,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767268800,
+      "end": 1767272400,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767272400,
+      "end": 1767276000,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767276000,
+      "end": 1767279600,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767279600,
+      "end": 1767283200,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767283200,
+      "end": 1767286800,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767286800,
+      "end": 1767290400,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767290400,
+      "end": 1767294000,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767294000,
+      "end": 1767297600,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767297600,
+      "end": 1767301200,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767301200,
+      "end": 1767304800,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767304800,
+      "end": 1767308400,
+      "requests": 0,
+      "successes": 0,
+      "failures": 0,
+      "input_tokens": null,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    },
+    {
+      "start": 1767308400,
+      "end": 1767312000,
+      "requests": 2,
+      "successes": 1,
+      "failures": 1,
+      "input_tokens": 0,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    }
+  ],
+  "totals": {
+    "requests": 2,
+    "successes": 1,
+    "failures": 1,
+    "input_tokens": 0,
+    "output_tokens": null,
+    "cache_read_tokens": null,
+    "latency": {
+      "p50_ms": null,
+      "p95_ms": null,
+      "samples": 0
+    },
+    "coverage": {
+      "input_tokens": {
+        "reported": 1,
+        "estimated": 0,
+        "historical": 1,
+        "unknown": 0
+      },
+      "output_tokens": {
+        "reported": 0,
+        "estimated": 0,
+        "historical": 2,
+        "unknown": 0
+      },
+      "cache_read_tokens": {
+        "reported": 0,
+        "estimated": 0,
+        "historical": 2,
+        "unknown": 0
+      }
+    }
+  },
+  "by_provider": [
+    {
+      "provider": "p",
+      "model": null,
+      "other": false,
+      "requests": 2,
+      "successes": 1,
+      "failures": 1,
+      "input_tokens": 0,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    }
+  ],
+  "by_model": [
+    {
+      "provider": "p",
+      "model": "m+x/å",
+      "other": false,
+      "requests": 2,
+      "successes": 1,
+      "failures": 1,
+      "input_tokens": 0,
+      "output_tokens": null,
+      "cache_read_tokens": null
+    }
+  ]
+}

@@ -1,0 +1,125 @@
+{
+  "note": "Public pages only. No auth, no captcha/CF bypass. CI never uses this file; live runs are ops commands with --confirm.",
+  "parser_status": "unverified",
+  "parser_status_note": "AA/LMArena markup has not been captured yet. Parsers are anchored on the wording recorded in plan §7 and must be confirmed by the first --confirm run.",
+  "aa_slugs": {
+    "deepseek-v4.1-flash": "opencode-free/deepseek-v4.1-flash-free",
+    "qwen3.5-4b": "mixlayer/qwen/qwen3.5-4b-free",
+    "claude-fable-5-1": "anthropic/claude-fable-5-1",
+    "codestral-latest": "mistral/codestral-latest",
+    "gemini-3.1-flash-lite": "gemini/gemini-3.1-flash-lite",
+    "gpt-5.6-sol": "agentrouter/gpt-5.6-sol"
+  },
+  "sources": [
+    {
+      "id": "aa-model",
+      "kind": "aa-model",
+      "url_template": "https://artificialanalysis.ai/models/{slug}",
+      "parser": "aa_model_page",
+      "enabled": true,
+      "notes": "Primary numeric source: Intelligence/Coding/Agentic index, time and cost per task."
+    },
+    {
+      "id": "aa-leaderboard",
+      "kind": "aa-leaderboard",
+      "url_template": "https://artificialanalysis.ai/leaderboards/models",
+      "parser": "raw-only",
+      "enabled": true,
+      "notes": "Fallback when a model page is missing; raw evidence only until a table parser is measured."
+    },
+    {
+      "id": "lmarena",
+      "kind": "lmarena-api",
+      "url_template": "https://api.wulong.dev/arena-ai-leaderboards/v1/leaderboard",
+      "parser": "raw-only",
+      "enabled": true,
+      "notes": "Secondary source. If Cloudflare challenges the API, mark needs_operator and stop — do not bypass."
+    },
+    {
+      "id": "provider-openai",
+      "kind": "provider-page",
+      "url_template": "https://openai.com/api/pricing/",
+      "parser": "raw-only",
+      "enabled": true,
+      "notes": "Prices, context, modalities for OpenAI models."
+    },
+    {
+      "id": "provider-anthropic",
+      "kind": "provider-page",
+      "url_template": "https://www.anthropic.com/pricing",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "provider-google",
+      "kind": "provider-page",
+      "url_template": "https://ai.google.dev/gemini-api/docs/pricing",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "provider-deepseek",
+      "kind": "provider-page",
+      "url_template": "https://api-docs.deepseek.com/quick_start/pricing",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "provider-qwen",
+      "kind": "provider-page",
+      "url_template": "https://qwen.ai",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "provider-zai",
+      "kind": "provider-page",
+      "url_template": "https://z.ai",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "provider-moonshot",
+      "kind": "provider-page",
+      "url_template": "https://platform.moonshot.ai",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "provider-minimax",
+      "kind": "provider-page",
+      "url_template": "https://www.minimax.io",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "provider-xai",
+      "kind": "provider-page",
+      "url_template": "https://docs.x.ai",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "bench-swebench",
+      "kind": "benchmark",
+      "url_template": "https://www.swebench.com",
+      "parser": "raw-only",
+      "enabled": true,
+      "notes": "Secondary; never overrides AA when both exist."
+    },
+    {
+      "id": "bench-terminal-bench",
+      "kind": "benchmark",
+      "url_template": "https://www.tbench.ai",
+      "parser": "raw-only",
+      "enabled": true
+    },
+    {
+      "id": "bench-livebench",
+      "kind": "benchmark",
+      "url_template": "https://livebench.ai",
+      "parser": "raw-only",
+      "enabled": true
+    }
+  ]
+}

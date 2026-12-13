@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "note": "Operator-maintained. Slugs are hypotheses until the first --confirm run confirms URL -> page marker; tests only assert they resolve to real registry models.",
+  "coverage_required": [
+    "opencode-free/deepseek-v4.1-flash-free",
+    "mixlayer/qwen/qwen3.5-4b-free",
+    "agentrouter/gpt-5.6-sol",
+    "mistral/codestral-latest",
+    "gemini/gemini-3.1-flash-lite",
+    "anthropic/claude-fable-5-1",
+    "deepseek/deepseek-v4-flash",
+    "deepseek/deepseek-v4-pro"
+  ],
+  "aa": {
+    "opencode-free/deepseek-v4.1-flash-free": "deepseek-v4.1-flash",
+    "opencode/deepseek-v4.1-flash-free": "deepseek-v4.1-flash",
+    "mixlayer/qwen/qwen3.5-4b-free": "qwen3.5-4b",
+    "agentrouter/gpt-5.6-sol": "gpt-5.6-sol",
+    "agentrouter/gpt-6-astra": "gpt-6-astra",
+    "agentrouter/gpt-6.1-sol": "gpt-6.1-sol",
+    "mistral/codestral-latest": "codestral-latest",
+    "gemini/gemini-3.1-flash-lite": "gemini-3.1-flash-lite",
+    "anthropic/claude-fable-5-1": "claude-fable-5-1",
+    "deepseek/deepseek-v4-flash": "deepseek-v4-flash",
+    "deepseek/deepseek-v4-pro": "deepseek-v4-pro"
+  },
+  "lmarena": {
+    "opencode-free/deepseek-v4.1-flash-free": "deepseek-v4.1-flash",
+    "anthropic/claude-fable-5-1": "claude-fable-5-1"
+  }
+}

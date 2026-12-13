@@ -1,0 +1,18 @@
+SYNTHETIC-FIXTURE: hand-written for parser tests; NOT a captured page. See fixtures/README.md.
+
+Artificial Analysis — DeepSeek V4.1 Flash
+
+DeepSeek V4.1 Flash scores 32 on the Artificial Analysis Intelligence Index.
+It scores 28 on the Artificial Analysis Coding Index.
+It scores 21 on the Artificial Analysis Agentic Index.
+
+Time per task: 11.1 minutes
+Cost per task: $0.60
+
+Input price: $0.30 / 1M tokens
+Output price: $1.20 / 1M tokens
+Context window: 128,000 tokens
+
+Function calling: Yes
+Reasoning model: No
+Modalities: text, image

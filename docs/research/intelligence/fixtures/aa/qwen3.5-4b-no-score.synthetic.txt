@@ -1,0 +1,8 @@
+SYNTHETIC-FIXTURE: hand-written for parser tests; NOT a captured page. See fixtures/README.md.
+
+Artificial Analysis — Qwen3.5 4B
+
+This page exists but the project has not published an Intelligence Index for it.
+
+Context window: 32,000 tokens
+Function calling: Yes
