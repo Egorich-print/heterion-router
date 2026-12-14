@@ -66,6 +66,7 @@ async fn a_measured_catalogue_is_stored_as_it_arrived() {
             model: Some("model-a".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -101,6 +102,7 @@ async fn a_quota_reading_is_read_from_the_answer() {
             model: Some("model-a".to_string()),
             connection_id: "connection-1".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -140,6 +142,7 @@ async fn a_refusal_names_the_remaining_budget() {
             model: Some("gpt-5.6-sol".to_string()),
             connection_id: "connection-2".to_string(),
             token: "sk-test".to_string(),
+            proxy_url: None,
             free_only: false,
         },
     )
@@ -352,6 +355,8 @@ async fn a_reading_with_a_multiline_answer_keeps_its_state() {
         provider: "gemini".to_string(),
         connection_id: "connection-1".to_string(),
         catalog: Vec::new(),
+        observed_catalog: Vec::new(),
+        free_only: false,
         quota: Some(heterion_router_gateway::quota::QuotaReading {
             state: heterion_router_gateway::quota::QuotaState::Exhausted,
             window_key: "rate_limit".to_string(),
@@ -362,6 +367,8 @@ async fn a_reading_with_a_multiline_answer_keeps_its_state() {
                 .to_string(),
         }),
         error: None,
+        measured_unix: 0,
+        generation: 0,
     };
     provider_sync::store_outcome(&db, &outcome);
 
@@ -418,6 +425,7 @@ async fn a_free_only_provider_keeps_only_the_models_the_platform_prices_at_zero(
             model: Some("free-model".to_string()),
             connection_id: "connection-1".to_string(),
             token: "public".to_string(),
+            proxy_url: None,
             free_only: true,
         },
     )
@@ -432,5 +440,140 @@ async fn a_free_only_provider_keeps_only_the_models_the_platform_prices_at_zero(
         ids,
         vec!["free-model"],
         "only the zero-priced model may be offered: {ids:?}"
+    );
+}
+
+/// A token shaped like the platform's: the account id is a JWT claim, not a
+/// separate field.
+fn codex_token(account: &str) -> String {
+    fn encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let mut buffer = 0u32;
+            for (index, byte) in chunk.iter().enumerate() {
+                buffer |= u32::from(*byte) << (16 - index * 8);
+            }
+            for index in 0..=chunk.len() {
+                let shift = 18 - index * 6;
+                out.push(ALPHABET[((buffer >> shift) & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+    let payload =
+        format!("{{\"https://api.openai.com/auth\":{{\"chatgpt_account_id\":\"{account}\"}}}}");
+    format!(
+        "{}.{}.signature",
+        encode(b"{\"alg\":\"none\"}"),
+        encode(payload.as_bytes())
+    )
+}
+
+/// The Codex catalogue lives on its own backend path and needs the account
+/// header; a measurement must read it there and never send a generation
+/// request (that would spend the quota the pool rotates on).
+#[tokio::test]
+async fn a_codex_catalogue_is_read_through_the_accounts_headers() {
+    use wiremock::matchers::{header, query_param};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/codex/models"))
+        .and(query_param("client_version", "0.200.0"))
+        .and(header("chatgpt-account-id", "acct-1"))
+        .and(header("originator", "pi"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"models":[
+                {"slug":"gpt-6.2-sol","visibility":"list","context_window":282000},
+                {"slug":"internal-hidden","visibility":"hidden"}
+            ]}"#,
+        ))
+        .mount(&upstream)
+        .await;
+
+    let http = reqwest::Client::new();
+    let outcome = provider_sync::sync_connection(
+        &http,
+        &provider_sync::SyncTarget {
+            provider: "codex".to_string(),
+            format: "openai-responses".to_string(),
+            base_url: format!("{}/backend-api/codex/responses", upstream.uri()),
+            model: Some("gpt-6.2-sol".to_string()),
+            connection_id: "codex-1".to_string(),
+            token: codex_token("acct-1"),
+            proxy_url: None,
+            free_only: false,
+        },
+    )
+    .await;
+
+    assert_eq!(
+        outcome.error, None,
+        "a listing-only target must not be failed over an expected-absent quota"
+    );
+    assert!(outcome.quota.is_none(), "no quota probe may be sent");
+    assert_eq!(outcome.catalog.len(), 1, "hidden models are not offered");
+    assert_eq!(outcome.catalog[0].id, "gpt-6.2-sol");
+    assert_eq!(outcome.catalog[0].context_length, Some(282_000));
+
+    let posts = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .count();
+    assert_eq!(posts, 0, "discovery must not generate");
+}
+
+/// An empty or failed listing is not evidence of disappearance: the stored
+/// catalogue survives (ADR-034, rule B2/B3).
+#[tokio::test]
+async fn an_empty_codex_catalogue_does_not_erase_the_stored_one() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/codex/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"models":[]}"#))
+        .mount(&upstream)
+        .await;
+
+    let db = Db::open_in_memory().unwrap();
+    db.migrate().unwrap();
+    {
+        let guard = db.connection();
+        repos::replace_provider_catalog(
+            &guard,
+            "codex",
+            "codex-1",
+            &[("gpt-5.6-sol".to_string(), None)],
+        )
+        .unwrap();
+    }
+
+    let http = reqwest::Client::new();
+    let outcome = provider_sync::sync_connection(
+        &http,
+        &provider_sync::SyncTarget {
+            provider: "codex".to_string(),
+            format: "openai-responses".to_string(),
+            base_url: format!("{}/backend-api/codex/responses", upstream.uri()),
+            model: Some("gpt-5.6-sol".to_string()),
+            connection_id: "codex-1".to_string(),
+            token: codex_token("acct-1"),
+            proxy_url: None,
+            free_only: false,
+        },
+    )
+    .await;
+
+    provider_sync::store_outcome(&db, &outcome);
+    let guard = db.connection();
+    let snapshot = repos::catalog_snapshot_evicted(&guard, false, 0);
+    let models = snapshot.get("codex").cloned().unwrap_or_default();
+    assert!(
+        models.iter().any(|model| model == "gpt-5.6-sol"),
+        "an empty listing must not erase the stored catalogue: {models:?}"
     );
 }

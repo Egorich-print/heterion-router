@@ -12,111 +12,38 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Entity, Hsla, IntoElement, Render, SharedString, Window,
-    div, px, rgba,
+    AnyElement, App, Context, CursorStyle, Entity, FocusHandle, Hsla, IntoElement, Render,
+    ScrollHandle, SharedString, Window, div, px, rems, rgba,
 };
 
 use crate::api::{
-    self, Connection, ConnectionsResponse, CreateConnectionBody, CreateConnectionResponse,
-    MatrixEntry, ProviderCatalog, ProviderInfo, RestartResponse, UpdateConnectionBody,
+    self, AccountQuota, AccountQuotas, Connection, ConnectionsResponse, CreateConnectionBody,
+    CreateConnectionResponse, MatrixEntry, ProviderCatalog, ProviderInfo, RestartResponse,
+    UpdateConnectionBody,
 };
 use crate::theme;
 use crate::widgets::{self, ColumnAlign, ColumnDef, ColumnSizing, TextInput, Tone};
 
-/// The subtitle under the page heading.
-const SUBTITLE: &str = "Connections from the shared database. \"servable\" means a backend is built \
-for that provider, which requires an active row with a credential and an executor for its \
-format. Toggling activity needs a gateway restart; priority and name apply on the next read.";
+mod oauth;
+#[cfg(test)]
+#[allow(dead_code)]
+mod quota;
 
-/// The table columns, in the order of the Svelte view.
-const COLUMNS: [&str; 10] = [
-    "provider",
-    "name",
-    "auth",
-    "credential",
-    "test",
-    "active",
-    "priority",
-    "servable",
-    "expires",
-    "last error",
-];
-
-/// The height of one connection row.
-const ROW_HEIGHT: f32 = 30.0;
-
-/// The layout of the connections table.
-///
-/// The header and every row are drawn from this one description, so a column
-/// cannot drift from its label. The narrow columns are fixed — a badge, a
-/// button and a number need a known width — and the two free-text columns
-/// take what is left: the name grows, the error message grows with a basis.
-fn connection_columns() -> [ColumnDef; 10] {
-    [
-        ColumnDef {
-            label: COLUMNS[0],
-            sizing: ColumnSizing::Fixed(110),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[1],
-            sizing: ColumnSizing::GrowBasis(180),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[2],
-            sizing: ColumnSizing::Fixed(64),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[3],
-            sizing: ColumnSizing::Fixed(72),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[4],
-            sizing: ColumnSizing::Fixed(62),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[5],
-            sizing: ColumnSizing::Fixed(60),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[6],
-            sizing: ColumnSizing::Fixed(92),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[7],
-            sizing: ColumnSizing::Fixed(62),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[8],
-            sizing: ColumnSizing::Fixed(124),
-            align: ColumnAlign::Left,
-        },
-        ColumnDef {
-            label: COLUMNS[9],
-            sizing: ColumnSizing::GrowBasis(150),
-            align: ColumnAlign::Left,
-        },
-    ]
-}
+use super::overview::{
+    click, parse_utc, percentage, report_auth, safe_error, stored_utc, unix_now, unix_utc,
+};
 
 /// The columns of the provider matrix.
 ///
 /// The last column holds the probe button, so it carries no label — the
 /// header cell is empty rather than missing.
 const MATRIX_COLUMNS: [&str; 7] = [
-    "provider",
-    "name",
-    "format",
-    "models",
-    "reason",
-    "last probe",
+    "Провайдер",
+    "Название",
+    "Формат",
+    "Модели",
+    "Причина",
+    "Проверка UTC",
     "",
 ];
 
@@ -166,18 +93,19 @@ fn matrix_columns() -> [ColumnDef; 7] {
 /// The groups are the reasons of the matrix, folded into the four the
 /// operator works with: served, needs code, dead, waiting for a key — plus
 /// the leftovers that belong to none of them.
-const MATRIX_GROUPS: [(&str, &str); 5] = [
-    ("all", "all"),
-    ("served", "served now"),
-    ("code", "needs code"),
-    ("dead", "dead"),
-    ("key", "waiting for a key"),
+const MATRIX_GROUPS: [(&str, &str); 6] = [
+    ("all", "Все"),
+    ("served", "Обслуживается"),
+    ("code", "Нужна поддержка"),
+    ("dead", "Недоступен"),
+    ("key", "Нужен ключ"),
+    ("other", "Прочие"),
 ];
 
 /// The notice shown when a save flipped the active flag.
-const RESTART_NOTICE: &str = "Saved. Connection activity changed — restart the gateway to apply it (backends are built at startup).";
+const RESTART_NOTICE: &str = "Активность сохранена. Чтобы применить изменение, перезапустите шлюз.";
 /// The notice shown while the gateway is coming back.
-const RESTART_WAITING: &str = "Restart requested — waiting for the gateway to come back…";
+const RESTART_WAITING: &str = "Перезапуск запрошен · ждём ответа шлюза…";
 
 /// The response of `PATCH /api/connections/{id}`.
 ///
@@ -217,6 +145,23 @@ pub struct ProvidersView {
     notice: Option<String>,
     /// Show only the connections that need attention.
     only_problems: bool,
+    connection_search: Entity<TextInput>,
+    matrix_search: Entity<TextInput>,
+    registry: bool,
+    opened: Option<String>,
+    target: Option<(String, String)>,
+    details_focus: FocusHandle,
+    row_focus: std::collections::HashMap<String, FocusHandle>,
+    scroll: ScrollHandle,
+    matrix_scroll: ScrollHandle,
+    row_height: gpui::Pixels,
+    connections_error: Option<String>,
+    connections_at: Option<u64>,
+    matrix_error: Option<String>,
+    matrix_at: Option<u64>,
+    matrix_loading: bool,
+    quota_at: Option<u64>,
+    quota_loading: bool,
     /// The connection being saved right now.
     saving_id: Option<String>,
     /// The gateway must restart before the last change takes effect.
@@ -267,6 +212,12 @@ pub struct ProvidersView {
     matrix_group: &'static str,
     /// The provider being probed right now.
     probing_id: Option<String>,
+    /// The latest per-account quota readings, when loaded.
+    quotas: Option<AccountQuotas>,
+    /// The last failure while loading the account quotas.
+    quota_error: Option<String>,
+    /// The native OAuth login panel.
+    oauth: oauth::OAuthState,
 }
 
 impl ProvidersView {
@@ -274,37 +225,62 @@ impl ProvidersView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(|cx| TextInput::new(cx, ""));
         name_input.update(cx, |input, _| {
-            input.set_placeholder("connection name");
+            input.set_placeholder("Название подключения");
         });
 
         let add_name_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "");
-            input.set_placeholder("Connection name");
+            input.set_placeholder("Название подключения");
             input
         });
         let add_key_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "");
-            input.set_placeholder("API key");
+            input.set_placeholder("Ключ API");
             input.set_password(true);
             input
         });
         let add_priority_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "");
-            input.set_placeholder("optional");
+            input.set_placeholder("Необязательно");
             input
         });
         let catalog_filter_input = cx.new(|cx| {
             let mut input = TextInput::new(cx, "");
-            input.set_placeholder("Search providers");
+            input.set_placeholder("Найти площадку");
             input
         });
 
         let mut view = Self {
             data: None,
             error: None,
-            loading: true,
+            loading: false,
             notice: None,
             only_problems: false,
+            connection_search: cx.new(|cx| {
+                let mut input = TextInput::new(cx, "");
+                input.set_placeholder("Найти провайдера или подключение");
+                input
+            }),
+            matrix_search: cx.new(|cx| {
+                let mut input = TextInput::new(cx, "");
+                input.set_placeholder("Найти площадку");
+                input
+            }),
+            registry: false,
+            opened: None,
+            target: None,
+            details_focus: cx.focus_handle(),
+            row_focus: Default::default(),
+            scroll: ScrollHandle::new(),
+            matrix_scroll: ScrollHandle::new(),
+            row_height: px(36.),
+            connections_error: None,
+            connections_at: None,
+            matrix_error: None,
+            matrix_at: None,
+            matrix_loading: false,
+            quota_at: None,
+            quota_loading: false,
             saving_id: None,
             restart_pending: false,
             restarting: false,
@@ -329,7 +305,24 @@ impl ProvidersView {
             matrix: Vec::new(),
             matrix_group: "all",
             probing_id: None,
+            quotas: None,
+            quota_error: None,
+            oauth: oauth::OAuthState::new(),
         };
+
+        for (search, scroll) in [
+            (&view.connection_search, &view.scroll),
+            (&view.matrix_search, &view.matrix_scroll),
+        ] {
+            let owner = cx.weak_entity();
+            let scroll = scroll.clone();
+            search.update(cx, |input, _| {
+                input.set_on_change(move |_, cx| {
+                    scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    let _ = owner.update(cx, |_, cx| cx.notify());
+                });
+            });
+        }
 
         // The name editor reports every keystroke back to the view.
         let weak = cx.weak_entity();
@@ -421,85 +414,193 @@ impl ProvidersView {
         view
     }
 
-    /// Reload the connections from the gateway.
+    /// Called by the shell after navigating from Models & Limits. No API read by ID.
+    #[allow(dead_code)] // caller is owned by the shell
+    pub fn open_connection(&mut self, provider: &str, connection_id: &str, cx: &mut Context<Self>) {
+        if provider.is_empty() || connection_id.is_empty() {
+            return;
+        }
+        self.registry = false;
+        self.target = Some((provider.into(), connection_id.into()));
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.load_connections(cx);
+        self.load_matrix(cx);
+        self.load_accounts(cx);
+        self.load_oauth_providers(cx);
+    }
+
+    fn load_connections(&mut self, cx: &mut Context<Self>) {
         let Some(client) = api::session_client(cx) else {
-            self.loading = false;
             return;
         };
+        if self.loading {
+            return;
+        }
         self.loading = true;
         api::spawn_request(
             cx,
             move || client.get_json::<ConnectionsResponse>("/api/connections"),
-            |result, view: &mut ProvidersView, cx| {
+            |result, view: &mut Self, cx| {
+                view.loading = false;
                 match result {
-                    Ok(data) => {
-                        // The gateway reports a broken connection list in the
-                        // payload, not as a failed request.
-                        view.error = data.connection_error.clone();
+                    Ok(data) if data.connection_error.is_none() => {
+                        let old = view.keys(cx, false);
+                        view.row_focus
+                            .retain(|id, _| data.connections.iter().any(|row| row.id == *id));
                         view.data = Some(data);
+                        if view
+                            .opened
+                            .as_deref()
+                            .is_some_and(|id| view.connection(id).is_none())
+                        {
+                            view.opened = None;
+                            view.editing_id = None;
+                        }
+                        restore_scroll(&view.scroll, &old, &view.keys(cx, false), view.row_height);
+                        view.connections_error = None;
+                        view.connections_at = u64::try_from(unix_now()).ok();
+                    }
+                    Ok(_) => {
+                        view.connections_error = Some("Хранилище подключений недоступно".into())
                     }
                     Err(error) => {
-                        view.error = Some(error.to_string());
-                        crate::app::report_error(cx, &error);
+                        view.connections_error = Some(safe_error(&error));
+                        report_auth(cx, &error);
                     }
                 }
-                view.loading = false;
                 cx.notify();
             },
         );
-
-        // The matrix answers a different question than the connections, but it
-        // changes with them — one reload carries both.
-        self.load_matrix(cx);
+        cx.notify();
     }
 
-    /// Load the provider matrix — the whole registry with the *measured*
-    /// reason of each provider (ADR-032).
-    ///
-    /// The reason is the platform's own answer, not the registry's claim, so
-    /// the matrix is what tells "needs a key" from "needs code" from "gone".
     fn load_matrix(&mut self, cx: &mut Context<Self>) {
+        if self.probing_id.is_some() {
+            return;
+        }
         let Some(client) = api::session_client(cx) else {
             return;
         };
+        if self.matrix_loading {
+            return;
+        }
+        self.matrix_loading = true;
         api::spawn_request(
             cx,
             move || client.get_json::<ProviderCatalog>("/api/providers"),
-            |result, view: &mut ProvidersView, cx| {
+            |result, view: &mut Self, cx| {
+                view.matrix_loading = false;
                 match result {
                     Ok(catalog) => {
+                        let old = view.keys(cx, true);
                         view.matrix = catalog.matrix;
+                        restore_scroll(
+                            &view.matrix_scroll,
+                            &old,
+                            &view.keys(cx, true),
+                            view.row_height,
+                        );
+                        view.matrix_error = None;
+                        view.matrix_at = u64::try_from(unix_now()).ok();
                     }
                     Err(error) => {
-                        view.error = Some(error.to_string());
-                        crate::app::report_error(cx, &error);
+                        view.matrix_error = Some(safe_error(&error));
+                        report_auth(cx, &error);
                     }
                 }
                 cx.notify();
             },
         );
+        cx.notify();
+    }
+
+    fn load_accounts(&mut self, cx: &mut Context<Self>) {
+        let Some(client) = api::session_client(cx) else {
+            return;
+        };
+        if self.quota_loading {
+            return;
+        }
+        self.quota_loading = true;
+        api::spawn_request(
+            cx,
+            move || client.get_json::<AccountQuotas>("/api/accounts/quota"),
+            |result, view: &mut Self, cx| {
+                view.quota_loading = false;
+                match result {
+                    Ok(data) if data.connection_error.is_none() => {
+                        view.quotas = Some(data);
+                        view.quota_error = None;
+                        view.quota_at = u64::try_from(unix_now()).ok();
+                    }
+                    Ok(_) => view.quota_error = Some("Хранилище подключений недоступно".into()),
+                    Err(error) => {
+                        view.quota_error = Some(safe_error(&error));
+                        report_auth(cx, &error);
+                    }
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn matrix_matches(&self, row: &MatrixEntry, query: &str) -> bool {
+        (self.matrix_group == "all" || matrix_group_of(&row.reason) == self.matrix_group)
+            && (row.id.to_lowercase().contains(query) || row.name.to_lowercase().contains(query))
+    }
+
+    fn keys(&self, cx: &Context<Self>, registry: bool) -> Vec<String> {
+        if registry {
+            let query = self.matrix_search.read(cx).value().trim().to_lowercase();
+            self.matrix
+                .iter()
+                .filter(|row| self.matrix_matches(row, &query))
+                .map(|row| row.id.clone())
+                .collect()
+        } else {
+            let query = self
+                .connection_search
+                .read(cx)
+                .value()
+                .trim()
+                .to_lowercase();
+            self.data
+                .iter()
+                .flat_map(|data| &data.connections)
+                .filter(|row| matches_connection(row, &query, self.only_problems))
+                .map(|row| row.id.clone())
+                .collect()
+        }
     }
 
     /// Probe one provider again — a measurement goes stale.
     fn probe_provider(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.probing_id.is_some() || self.matrix_loading {
+            return;
+        }
         let Some(client) = api::session_client(cx) else {
             return;
         };
         let path = format!("/api/providers/{id}/probe");
         self.probing_id = Some(id.to_string());
-        self.error = None;
+        self.matrix_error = None;
 
         api::spawn_request(
             cx,
             move || client.post_json::<serde_json::Value, _>(&path, &serde_json::json!({})),
             |result, view: &mut ProvidersView, cx| {
-                if let Err(error) = result {
-                    view.error = Some(error.to_string());
-                    crate::app::report_error(cx, &error);
-                }
                 view.probing_id = None;
-                view.load_matrix(cx);
+                match result {
+                    Ok(_) => view.load_matrix(cx),
+                    Err(error) => {
+                        view.matrix_error = Some(safe_error(&error));
+                        report_auth(cx, &error);
+                    }
+                }
                 cx.notify();
             },
         );
@@ -517,13 +618,12 @@ impl ProvidersView {
             .w_full()
             .gap_2()
             .child(widgets::page_header(
-                "Provider matrix",
-                "The whole registry with the measured reason for each provider — the platform's own \
-                 answer, not what the registry claims. Probe a provider to refresh its reason.",
+                "Реестр",
+                "Статус площадки не определяет состояние авторизации аккаунта.",
             ));
 
         // The group filter: the active group is the highlighted one.
-        let mut filters = div().flex().items_center().gap_2();
+        let mut filters = div().flex().flex_wrap().items_center().gap_2();
         for (id, label) in MATRIX_GROUPS {
             let count = self
                 .matrix
@@ -536,6 +636,7 @@ impl ProvidersView {
             let on_click = move |_window: &mut Window, cx: &mut App| {
                 view.update(cx, |view, cx| {
                     view.matrix_group = group;
+                    view.matrix_scroll.set_offset(gpui::point(px(0.), px(0.)));
                     cx.notify();
                 });
             };
@@ -557,24 +658,43 @@ impl ProvidersView {
             };
             filters = filters.child(button);
         }
-        section = section.child(filters);
-
-        // The rows of the selected group.
-        let mut rows: Vec<AnyElement> = vec![widgets::defined_header(&matrix_columns())];
-        let mut shown = 0usize;
-        for row in &self.matrix {
-            if self.matrix_group != "all" && matrix_group_of(&row.reason) != self.matrix_group {
-                continue;
-            }
-            shown += 1;
-            rows.push(self.render_matrix_row(row, cx));
-        }
-        section = section.child(widgets::table(rows));
-
-        if shown == 0 {
-            section = section.child(widgets::muted("No provider matches this group."));
-        }
-
+        let query = self.matrix_search.read(cx).value().trim().to_lowercase();
+        let rows: Vec<_> = self
+            .matrix
+            .iter()
+            .filter(|row| self.matrix_matches(row, &query))
+            .map(|row| self.render_matrix_row(row, cx))
+            .collect();
+        section = section
+            .child(snapshot_status(
+                "Реестр",
+                self.matrix_at,
+                self.matrix_loading,
+                self.matrix_error.as_deref(),
+            ))
+            .child(widgets::button(
+                "providers-reload-matrix",
+                "Прочитать реестр",
+                click(cx, |view, _, cx| view.load_matrix(cx)),
+            ))
+            .child(self.matrix_search.clone())
+            .child(filters)
+            .when(rows.is_empty() && self.matrix_at.is_some(), |panel| {
+                panel.child(widgets::empty_state(
+                    "Нет совпадений · очистите поиск или смените группу",
+                ))
+            })
+            .child(widgets::defined_header(&matrix_columns()))
+            .child(
+                div()
+                    .id("providers-registry-list")
+                    .overflow_y_scroll()
+                    .track_scroll(&self.matrix_scroll)
+                    .flex()
+                    .flex_col()
+                    .max_h(rems(20.))
+                    .children(rows),
+            );
         section.into_any_element()
     }
 
@@ -588,8 +708,12 @@ impl ProvidersView {
         };
         let probe = widgets::compact_button(
             format!("providers-matrix-probe:{}", row.id),
-            if probing { "probing…" } else { "probe" },
-            !probing,
+            if probing {
+                "Проверяем…"
+            } else {
+                "Проверить"
+            },
+            self.probing_id.is_none() && !self.matrix_loading,
             on_click,
         );
 
@@ -599,9 +723,9 @@ impl ProvidersView {
                     .status
                     .map(|status| status.to_string())
                     .unwrap_or_else(|| "—".to_string());
-                format!("{status} · {}", short_time(dash(&probe.at)))
+                format!("{status} · {}", stored_utc(Some(&probe.at)))
             }
-            None => "never".to_string(),
+            None => "Не проверялось".to_string(),
         };
 
         let cells = vec![
@@ -618,7 +742,7 @@ impl ProvidersView {
             probe.into_any_element(),
         ];
 
-        widgets::defined_row(&matrix_columns(), cells, ROW_HEIGHT)
+        widgets::defined_row(&matrix_columns(), cells, f32::from(self.row_height))
     }
 
     /// Patch one connection.
@@ -627,6 +751,9 @@ impl ProvidersView {
     /// gateway builds its backends at startup, so the change waits for a
     /// restart.
     fn save(&mut self, id: &str, patch: UpdateConnectionBody, cx: &mut Context<Self>) {
+        if self.saving_id.is_some() {
+            return;
+        }
         let Some(client) = api::session_client(cx) else {
             return;
         };
@@ -645,13 +772,13 @@ impl ProvidersView {
                             view.restart_pending = true;
                             RESTART_NOTICE.to_string()
                         } else {
-                            "Saved.".to_string()
+                            "Сохранено.".to_string()
                         });
                         view.refresh(cx);
                     }
                     Err(error) => {
-                        view.error = Some(error.to_string());
-                        crate::app::report_error(cx, &error);
+                        view.error = Some(safe_error(&error));
+                        report_auth(cx, &error);
                     }
                 }
                 view.saving_id = None;
@@ -710,7 +837,7 @@ impl ProvidersView {
 
         let name = name.trim().to_string();
         if name.is_empty() {
-            self.error = Some("the connection name must not be empty".to_string());
+            self.error = Some("Введите название подключения".to_string());
             cx.notify();
             return;
         }
@@ -727,9 +854,11 @@ impl ProvidersView {
 
     /// Ask the gateway to restart and wait until it serves again.
     ///
-    /// The gateway refuses the request with 409 when launchd does not
-    /// supervise it; its message says so and is worth showing as is.
+    /// An unsupervised gateway requires a manual restart.
     fn restart_gateway(&mut self, cx: &mut Context<Self>) {
+        if self.restarting {
+            return;
+        }
         let Some(client) = api::session_client(cx) else {
             return;
         };
@@ -764,23 +893,23 @@ impl ProvidersView {
                 view.restarting = false;
                 match result {
                     Ok(true) => {
-                        view.notice = Some("Gateway restarted and serving.".to_string());
+                        view.notice = Some("Шлюз перезапущен и доступен.".to_string());
                         view.restart_pending = false;
                         view.refresh(cx);
                     }
                     Ok(false) => {
-                        view.error = Some(
-                            "Gateway did not come back within a minute — check the service."
-                                .to_string(),
-                        );
+                        view.error =
+                            Some("Шлюз не ответил в течение минуты. Проверьте службу.".to_string());
                     }
                     Err(error) => {
-                        // The gateway's own words: "gateway is not supervised
-                        // by launchd; restart it yourself" — show them as they
-                        // are, the operator has to act on them.
                         view.notice = None;
-                        view.error = Some(error.message.clone());
-                        crate::app::report_error(cx, &error);
+                        view.error = Some(if error.status == 409 {
+                            "Перезапустите шлюз вручную: он не управляется launchd (HTTP 409)"
+                                .into()
+                        } else {
+                            safe_error(&error)
+                        });
+                        report_auth(cx, &error);
                     }
                 }
                 cx.notify();
@@ -810,6 +939,9 @@ impl ProvidersView {
             .text_color(theme::text())
             .truncate()
             .cursor(CursorStyle::PointingHand)
+            .focusable()
+            .tab_stop(true)
+            .focus(|style| style.shadow(theme::focus_ring()))
             .on_click(move |_event, window, cx| {
                 view.update(cx, |view, cx| view.start_editing(&id, cx));
                 // The editor is open — put the caret in the field.
@@ -831,7 +963,7 @@ impl ProvidersView {
         let saver = view.clone();
         let save = widgets::compact_button(
             "providers-name-save",
-            "Save",
+            "Сохранить",
             true,
             move |_window: &mut Window, cx: &mut App| {
                 saver.update(cx, |view, cx| {
@@ -844,7 +976,7 @@ impl ProvidersView {
         let canceller = view.clone();
         let cancel = widgets::compact_button(
             "providers-name-cancel",
-            "Cancel",
+            "Отмена",
             true,
             move |_window: &mut Window, cx: &mut App| {
                 canceller.update(cx, |view, cx| {
@@ -866,8 +998,8 @@ impl ProvidersView {
     }
 
     /// One row of the connections table.
-    fn render_row(&self, row: &Connection, cx: &Context<Self>) -> AnyElement {
-        let saving = self.saving_id.as_deref() == Some(row.id.as_str());
+    fn render_details(&self, row: &Connection, cx: &Context<Self>) -> AnyElement {
+        let saving = self.saving_id.is_some();
         let view = cx.entity();
 
         // active — on/off, disabled while this row is being saved
@@ -875,7 +1007,11 @@ impl ProvidersView {
         let active_id = row.id.clone();
         let active_button = widgets::compact_button(
             format!("providers-active:{}", row.id),
-            if row.is_active { "on" } else { "off" },
+            if row.is_active {
+                "Отключить"
+            } else {
+                "Включить"
+            },
             !saving,
             move |_window: &mut Window, cx: &mut App| {
                 active_row.update(cx, |view, cx| {
@@ -900,7 +1036,7 @@ impl ProvidersView {
                     let Some(row) = view.connection(&lower_id) else {
                         return;
                     };
-                    let priority = row.priority - 1;
+                    let priority = row.priority.saturating_sub(1);
                     view.set_priority(&lower_id, priority, cx);
                 });
             },
@@ -917,7 +1053,7 @@ impl ProvidersView {
                     let Some(row) = view.connection(&upper_id) else {
                         return;
                     };
-                    let priority = row.priority + 1;
+                    let priority = row.priority.saturating_add(1);
                     view.set_priority(&upper_id, priority, cx);
                 });
             },
@@ -932,32 +1068,119 @@ impl ProvidersView {
             .child(upper);
 
         let (credential_label, credential_tone) = credential_label(row);
-        let test = row.test_status.clone().unwrap_or_default();
-        let test_label = if test.is_empty() {
-            "—".to_string()
-        } else {
-            test.clone()
+        let test = row.test_status.as_deref().unwrap_or_default();
+        let (test_label, test_tone) = match test {
+            "ok" | "success" | "passed" | "valid" | "active" => {
+                ("Проверка пройдена", Tone::Neutral)
+            }
+            "expired" | "needs_relogin" => ("Авторизация истекла", Tone::Warn),
+            "error" | "failed" | "failure" | "invalid" => ("Проверка не пройдена", Tone::Bad),
+            "stale" | "warning" => ("Проверка устарела", Tone::Warn),
+            _ => ("Нет результата проверки", Tone::Neutral),
         };
-
-        let cells = vec![
-            mono_truncated(row.provider.clone()).into_any_element(),
-            self.render_name_cell(row, cx),
-            muted_truncated(dash(&row.auth_type)).into_any_element(),
-            widgets::compact_badge(credential_label, credential_tone).into_any_element(),
-            widgets::compact_badge(test_label, test_tone(&test)).into_any_element(),
-            active_button.into_any_element(),
-            priority.into_any_element(),
-            widgets::compact_badge(
-                if row.servable { "yes" } else { "no" },
-                if row.servable { Tone::Ok } else { Tone::Bad },
+        let account = self.account_for(row);
+        let reading = account.and_then(|quota| quota.reading.as_ref());
+        div()
+            .id("providers-connection-details")
+            .track_focus(&self.details_focus)
+            .tab_stop(true)
+            .focus(|style| style.shadow(theme::focus_ring()))
+            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    view.close_details(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(theme::raised())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.render_name_cell(row, cx)),
+                    )
+                    .child(widgets::compact_button(
+                        "providers-close-details",
+                        "Свернуть",
+                        true,
+                        click(cx, Self::close_details),
+                    )),
             )
-            .into_any_element(),
-            mono_muted(short_time(dash(row.expires_at.as_deref().unwrap_or(""))))
-                .into_any_element(),
-            muted_truncated(dash(row.last_error.as_deref().unwrap_or(""))).into_any_element(),
-        ];
+            .child(widgets::muted(format!("Авторизация · {}", row.auth_type)))
+            .child(widgets::compact_badge(credential_label, credential_tone))
+            .child(widgets::compact_badge(test_label, test_tone))
+            .child(widgets::muted(format!(
+                "Срок авторизации: {}",
+                stored_utc(row.expires_at.as_deref())
+            )))
+            .when(
+                row.last_error
+                    .as_ref()
+                    .is_some_and(|error| !error.is_empty()),
+                |d| d.child(widgets::muted("Зафиксирован сбой подключения")),
+            )
+            .child(widgets::muted(if row.servable {
+                "Площадка: есть бэкенд"
+            } else {
+                "Площадка: нет бэкенда"
+            }))
+            .child(widgets::muted(format!(
+                "Квота аккаунта · {}",
+                quota_state(account)
+            )))
+            .child(widgets::mono(quota_windows(account)))
+            .child(widgets::muted(format!(
+                "Сброс короткого окна: {} · Сброс недельного: {}",
+                unix_utc(reading.and_then(|r| r.short_reset_at)),
+                unix_utc(reading.and_then(|r| r.weekly_reset_at))
+            )))
+            .child(widgets::muted(format!(
+                "Измерено: {}",
+                unix_utc(reading.map(|r| r.checked_at))
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(widgets::muted("Приоритет"))
+                    .child(priority),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(active_button)
+                    .child(widgets::muted(if self.restart_pending {
+                        "Нужен перезапуск шлюза, чтобы применить изменения"
+                    } else {
+                        "Изменение активности требует перезапуска шлюза"
+                    })),
+            )
+            .into_any_element()
+    }
 
-        widgets::defined_row(&connection_columns(), cells, ROW_HEIGHT)
+    fn account_for(&self, row: &Connection) -> Option<&AccountQuota> {
+        account_for(&self.quotas.as_ref()?.accounts, &row.provider, &row.id)
+    }
+
+    fn close_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.opened.take().and_then(|id| self.row_focus.get(&id));
+        self.editing_id = None;
+        window.focus(focus.unwrap_or(self.connection_search.read(cx).focus_handle()));
+        cx.notify();
     }
 
     /// The connection with that id, if the gateway still knows it.
@@ -1004,7 +1227,7 @@ impl ProvidersView {
     /// Load the provider catalogue once and keep it in memory.
     fn load_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(client) = api::session_client(cx) else {
-            self.catalog_error = Some("No active session.".to_string());
+            self.catalog_error = Some("Нет активной сессии.".to_string());
             return;
         };
         self.catalog_loading = true;
@@ -1019,8 +1242,8 @@ impl ProvidersView {
                         view.catalog_error = None;
                     }
                     Err(error) => {
-                        view.catalog_error = Some(error.to_string());
-                        crate::app::report_error(cx, &error);
+                        view.catalog_error = Some(safe_error(&error));
+                        report_auth(cx, &error);
                     }
                 }
                 view.catalog_loading = false;
@@ -1066,28 +1289,26 @@ impl ProvidersView {
         self.error = None;
 
         let Some(provider_id) = self.selected_provider.clone() else {
-            self.add_form_error = Some("Select a provider.".to_string());
+            self.add_form_error = Some("Выберите провайдера.".to_string());
             cx.notify();
             return;
         };
         let Some(info) = self.selected_provider_info().cloned() else {
-            self.add_form_error = Some("The selected provider is unavailable.".to_string());
+            self.add_form_error = Some("Выбранный провайдер недоступен.".to_string());
             cx.notify();
             return;
         };
 
         let name = self.new_connection_name.trim().to_string();
         if name.is_empty() {
-            self.add_form_error = Some("Enter a connection name.".to_string());
+            self.add_form_error = Some("Введите название подключения.".to_string());
             cx.notify();
             return;
         }
 
         if info.auth_type == "oauth" {
-            self.add_form_error = Some(
-                "OAuth connections must be configured manually. Adding a key through this form is not available."
-                    .to_string(),
-            );
+            self.add_form_error =
+                Some("Для этого провайдера воспользуйтесь входом через OAuth.".to_string());
             cx.notify();
             return;
         }
@@ -1095,7 +1316,7 @@ impl ProvidersView {
         let needs_key = info.needs_key;
         let api_key = self.new_api_key.trim().to_string();
         if needs_key && api_key.is_empty() {
-            self.add_form_error = Some("Enter a key.".to_string());
+            self.add_form_error = Some("Введите ключ.".to_string());
             cx.notify();
             return;
         }
@@ -1106,7 +1327,7 @@ impl ProvidersView {
             match self.new_priority.trim().parse::<i64>() {
                 Ok(value) => Some(value),
                 Err(_) => {
-                    self.add_form_error = Some("Priority must be a whole number.".to_string());
+                    self.add_form_error = Some("Приоритет должен быть целым числом.".to_string());
                     cx.notify();
                     return;
                 }
@@ -1114,7 +1335,7 @@ impl ProvidersView {
         };
 
         let Some(client) = api::session_client(cx) else {
-            self.add_form_error = Some("No active session.".to_string());
+            self.add_form_error = Some("Нет активной сессии.".to_string());
             cx.notify();
             return;
         };
@@ -1145,16 +1366,16 @@ impl ProvidersView {
                         view.error = None;
                         view.restart_pending = created.restart_required || created_active;
                         view.notice = Some(if view.restart_pending {
-                            "Provider added. Restart the gateway for the provider to start serving requests.".to_string()
+                            "Провайдер добавлен. Чтобы начать обслуживание, перезапустите шлюз."
+                                .to_string()
                         } else {
-                            "Provider added.".to_string()
+                            "Провайдер добавлен.".to_string()
                         });
                         view.refresh(cx);
                     }
                     Err(error) => {
-                        // The message comes from the gateway's `error` field; show it as is.
-                        view.add_form_error = Some(error.message.clone());
-                        crate::app::report_error(cx, &error);
+                        view.add_form_error = Some(safe_error(&error));
+                        report_auth(cx, &error);
                     }
                 }
                 view.creating = false;
@@ -1172,9 +1393,9 @@ impl ProvidersView {
             widgets::compact_button(
                 "providers-add-toggle",
                 if self.add_form_open {
-                    "Hide form"
+                    "Скрыть форму"
                 } else {
-                    "Add provider"
+                    "Добавить провайдера"
                 },
                 !self.creating,
                 move |_window: &mut Window, cx: &mut App| {
@@ -1183,15 +1404,32 @@ impl ProvidersView {
             )
         };
 
+        let oauth_view = view.clone();
+        let oauth = widgets::compact_button(
+            "providers-oauth-toggle",
+            if self.oauth.open {
+                "Скрыть OAuth"
+            } else {
+                "Вход через OAuth"
+            },
+            true,
+            move |_window: &mut Window, cx: &mut App| {
+                oauth_view.update(cx, |view, cx| view.toggle_oauth_panel(cx));
+            },
+        );
+
         let mut section = div()
             .flex()
             .flex_col()
             .gap_2()
-            // The button is content-sized: inside a column it would stretch
+            // Buttons are content-sized: inside a column they would stretch
             // to the full width of the page.
-            .child(div().flex().child(toggle));
+            .child(div().flex().gap_2().child(toggle).child(oauth));
         if self.add_form_open {
             section = section.child(self.render_add_form(cx));
+        }
+        if self.oauth.open {
+            section = section.child(self.render_oauth_panel(cx));
         }
         section.into_any_element()
     }
@@ -1216,7 +1454,7 @@ impl ProvidersView {
                 let view = view.clone();
                 widgets::compact_button(
                     "providers-catalog-retry",
-                    "Retry",
+                    "Повторить",
                     !self.catalog_loading,
                     move |_window: &mut Window, cx: &mut App| {
                         view.update(cx, |view, cx| view.load_catalog(cx));
@@ -1225,7 +1463,7 @@ impl ProvidersView {
             };
             form = form.child(retry);
         } else if self.catalog_loading || self.catalog.is_none() {
-            form = form.child(widgets::muted("Loading providers…"));
+            form = form.child(widgets::muted("Получаем список провайдеров…"));
             return form.into_any_element();
         }
 
@@ -1236,7 +1474,7 @@ impl ProvidersView {
             .unwrap_or(&[]);
 
         if all_providers.is_empty() {
-            form = form.child(widgets::muted("No providers available."));
+            form = form.child(widgets::muted("Список провайдеров пуст."));
             return form.into_any_element();
         }
 
@@ -1251,14 +1489,12 @@ impl ProvidersView {
             div()
                 .text_size(px(13.0))
                 .text_color(theme::text())
-                .child("Provider"),
+                .child("Провайдер"),
         );
         form = form.child(self.catalog_filter_input.clone());
 
         if providers.is_empty() {
-            form = form.child(widgets::muted(
-                "No provider matches the search. Clear it to see the whole catalogue.",
-            ));
+            form = form.child(widgets::muted("Нет совпадений · очистите поиск."));
             return form.into_any_element();
         }
 
@@ -1269,9 +1505,9 @@ impl ProvidersView {
             let label = format!("{} ({})", provider.name, provider.id);
             let mut details = vec![provider.auth_type.clone(), provider.format.clone()];
             if provider.needs_key {
-                details.push("needs key".to_string());
+                details.push("Нужен ключ".to_string());
             } else {
-                details.push("no key needed".to_string());
+                details.push("Ключ не нужен".to_string());
             }
             let details = details
                 .into_iter()
@@ -1337,15 +1573,14 @@ impl ProvidersView {
                         div()
                             .text_size(px(13.0))
                             .text_color(theme::text())
-                            .child("Connection name"),
+                            .child("Название подключения"),
                     )
                     .child(self.add_name_input.clone()),
             );
 
             if selected.auth_type == "oauth" {
                 form = form.child(widgets::notice_banner(
-                    "OAuth connections must be configured manually. Adding a key through this form is not available."
-                        .to_string(),
+                    "Для этого провайдера воспользуйтесь входом через OAuth.".to_string(),
                 ));
             } else if selected.needs_key {
                 form = form.child(
@@ -1357,12 +1592,12 @@ impl ProvidersView {
                             div()
                                 .text_size(px(13.0))
                                 .text_color(theme::text())
-                                .child("API key"),
+                                .child("Ключ API"),
                         )
                         .child(self.add_key_input.clone()),
                 );
             } else {
-                form = form.child(widgets::muted("This provider does not need a key."));
+                form = form.child(widgets::muted("Этому провайдеру ключ не нужен."));
             }
 
             form = form.child(
@@ -1374,7 +1609,7 @@ impl ProvidersView {
                         div()
                             .text_size(px(13.0))
                             .text_color(theme::text())
-                            .child("Priority (optional)"),
+                            .child("Приоритет (необязательно)"),
                     )
                     .child(self.add_priority_input.clone()),
             );
@@ -1388,7 +1623,11 @@ impl ProvidersView {
                 let view = view.clone();
                 widgets::primary_button(
                     "providers-add-save",
-                    if self.creating { "Saving…" } else { "Save" },
+                    if self.creating {
+                        "Сохраняем…"
+                    } else {
+                        "Сохранить"
+                    },
                     can_submit,
                     move |_window: &mut Window, cx: &mut App| {
                         view.update(cx, |view, cx| view.submit_add_connection(cx));
@@ -1399,7 +1638,7 @@ impl ProvidersView {
                 let view = view.clone();
                 widgets::compact_button(
                     "providers-add-cancel",
-                    "Cancel",
+                    "Отмена",
                     !self.creating,
                     move |_window: &mut Window, cx: &mut App| {
                         view.update(cx, |view, cx| view.close_add_form(cx));
@@ -1416,9 +1655,7 @@ impl ProvidersView {
                     .child(cancel),
             );
         } else {
-            form = form.child(widgets::muted(
-                "Select a provider from the catalog to fill in the connection.",
-            ));
+            form = form.child(widgets::muted("Выберите провайдера из реестра."));
         }
 
         form.into_any_element()
@@ -1426,113 +1663,367 @@ impl ProvidersView {
 }
 
 impl Render for ProvidersView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.row_height = window.rem_size() * 2.25;
+        if let Some((provider, id)) = self.target.clone()
+            && self
+                .connection(&id)
+                .is_some_and(|row| row.provider == provider)
+        {
+            if !self.keys(cx, false).contains(&id) {
+                self.only_problems = false;
+                self.connection_search.update(cx, |input, _| input.clear());
+            }
+            if let Some(index) = self.keys(cx, false).iter().position(|key| *key == id) {
+                self.scroll.scroll_to_item(index);
+            }
+            self.opened = Some(id);
+            self.editing_id = None;
+            self.target = None;
+            window.focus(&self.details_focus);
+        }
+        let mut tabs = div().flex().gap_2();
+        for (registry, label) in [(false, "Подключения"), (true, "Реестр")] {
+            tabs = tabs.child(
+                div()
+                    .id(theme::element_id(format!("providers-tab-{registry}")))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(|style| style.shadow(theme::focus_ring()))
+                    .cursor(CursorStyle::PointingHand)
+                    .px_2()
+                    .py_1()
+                    .border_b_2()
+                    .border_color(if self.registry == registry {
+                        theme::paper()
+                    } else {
+                        theme::bg()
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.registry = registry;
+                        cx.notify();
+                    })),
+            );
+        }
         let mut page = div()
             .flex()
             .flex_col()
             .w_full()
-            .gap_2()
-            .child(widgets::page_header("Providers", SUBTITLE));
-
+            .gap_3()
+            .child(widgets::page_header(
+                "Провайдеры",
+                "Подключения и доступность площадок — разные сведения.",
+            ))
+            .child(tabs);
         if let Some(error) = &self.error {
             page = page.child(widgets::error_banner(error.clone()));
         }
-
         if let Some(notice) = &self.notice {
             page = page.child(widgets::notice_banner(notice.clone()));
-
-            if self.restart_pending {
-                let view = cx.entity();
-                let restart = move |_window: &mut Window, cx: &mut App| {
-                    view.update(cx, |view, cx| view.restart_gateway(cx));
-                };
-                page = page.child(div().flex().items_center().gap_2().child(
-                    widgets::primary_button(
-                        "providers-restart",
-                        if self.restarting {
-                            "restarting…"
-                        } else {
-                            "Restart now"
-                        },
-                        !self.restarting,
-                        restart,
-                    ),
-                ));
-            }
         }
-
-        // the "add provider" form
-        page = page.child(self.render_add_section(cx));
-
-        // the "only problems" filter
-        let view = cx.entity();
-        let toggle = move |_window: &mut Window, cx: &mut App| {
-            view.update(cx, |view, cx| {
-                view.only_problems = !view.only_problems;
-                cx.notify();
-            });
-        };
-        page = page.child(div().flex().items_center().gap_2().child(checkbox(
-            "providers-only-problems",
-            "only problems",
-            self.only_problems,
-            toggle,
-        )));
-
-        // the table — the Svelte view shows it only once the payload arrived
-        match &self.data {
-            Some(data) => {
-                let mut rows: Vec<AnyElement> =
-                    vec![widgets::defined_header(&connection_columns())];
-                let mut total = 0usize;
-                let mut shown = 0usize;
-                for row in &data.connections {
-                    total += 1;
-                    if self.only_problems && !needs_attention(row) {
-                        continue;
-                    }
-                    shown += 1;
-                    rows.push(self.render_row(row, cx));
-                }
-                page = page.child(widgets::table(rows));
-
-                if shown == 0 {
-                    page = page.child(if total == 0 {
-                        widgets::empty_state("No provider connections yet.").into_any_element()
-                    } else {
-                        widgets::muted("All connections look healthy.").into_any_element()
-                    });
-                }
-            }
-            None => {
-                if self.error.is_none() {
-                    page = page.child(widgets::muted("loading…"));
-                }
-            }
+        if self.restart_pending {
+            page = page.child(widgets::compact_button(
+                "providers-restart",
+                if self.restarting {
+                    "Перезапускаем…"
+                } else {
+                    "Перезапустить шлюз"
+                },
+                !self.restarting,
+                click(cx, |view, _, cx| view.restart_gateway(cx)),
+            ));
         }
-
-        // The matrix: the whole registry and the measured reason of each
-        // provider. It answers a different question than the connections.
-        page = page.child(self.render_matrix(cx));
-
-        // The page scrolls: a long connection list must stay reachable.
+        if self.registry {
+            page = page.child(self.render_matrix(cx));
+        } else {
+            page = page.child(self.render_add_section(cx));
+            let keys = self.keys(cx, false);
+            for id in &keys {
+                self.row_focus
+                    .entry(id.clone())
+                    .or_insert_with(|| cx.focus_handle());
+            }
+            let shown = keys.len();
+            let total = self.data.as_ref().map_or(0, |data| data.connections.len());
+            let rows = keys
+                .iter()
+                .filter_map(|id| {
+                    let row = self.connection(id)?;
+                    let focus = self.row_focus.get(id)?;
+                    let selected = self.opened.as_ref() == Some(id);
+                    let id = id.clone();
+                    let account = self.account_for(row);
+                    Some(
+                        div()
+                            .id(theme::element_id(format!("providers-row:{id}")))
+                            .track_focus(focus)
+                            .tab_stop(true)
+                            .focus(|style| style.shadow(theme::focus_ring()))
+                            .h(self.row_height)
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .border_b_1()
+                            .border_color(theme::rule())
+                            .cursor(CursorStyle::PointingHand)
+                            .text_color(theme::paper())
+                            .hover(|style| style.bg(theme::raised()))
+                            .when(selected, |row| row.bg(theme::selected()))
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                if row.name.is_empty() {
+                                    "Без названия".to_string()
+                                } else {
+                                    row.name.clone()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(widgets::mono(row.provider.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(widgets::muted(connection_state(row))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(widgets::mono(quota_windows(account))),
+                            )
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                if view.opened.as_ref() == Some(&id) {
+                                    view.close_details(window, cx);
+                                } else {
+                                    view.opened = Some(id.clone());
+                                    view.editing_id = None;
+                                    window.focus(&view.details_focus);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .collect::<Vec<_>>();
+            page = page
+                .child(snapshot_status(
+                    "Подключения",
+                    self.connections_at,
+                    self.loading,
+                    self.connections_error.as_deref(),
+                ))
+                .child(snapshot_status(
+                    "Квоты аккаунтов",
+                    self.quota_at,
+                    self.quota_loading,
+                    self.quota_error.as_deref(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(widgets::button(
+                            "providers-reload-connections",
+                            if self.connections_error.is_some() {
+                                "Повторить чтение подключений"
+                            } else {
+                                "Прочитать подключения"
+                            },
+                            click(cx, |view, _, cx| view.load_connections(cx)),
+                        ))
+                        .child(widgets::button(
+                            "providers-reload-quotas",
+                            if self.quota_error.is_some() {
+                                "Повторить чтение квот"
+                            } else {
+                                "Прочитать квоты"
+                            },
+                            click(cx, |view, _, cx| view.load_accounts(cx)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(rems(12.))
+                                .child(self.connection_search.clone()),
+                        )
+                        .child(checkbox(
+                            "providers-only-problems",
+                            "Только проблемы",
+                            self.only_problems,
+                            click(cx, |view, _, cx| {
+                                view.only_problems = !view.only_problems;
+                                view.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                                cx.notify();
+                            }),
+                        ))
+                        .child(widgets::muted(format!("{shown} / {total}"))),
+                );
+            if rows.is_empty() && self.connections_at.is_some() {
+                page = page.child(widgets::empty_state(if total == 0 {
+                    "Нет подключений"
+                } else {
+                    "Нет совпадений · очистите поиск или измените фильтр"
+                }));
+            }
+            if let Some(row) = self
+                .opened
+                .as_deref()
+                .filter(|id| keys.iter().any(|key| key == id))
+                .and_then(|id| self.connection(id))
+            {
+                page = page.child(self.render_details(row, cx));
+            }
+            page = page.child(
+                div()
+                    .id("providers-connections-scroll")
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .flex()
+                    .flex_col()
+                    .max_h(rems(18.))
+                    .children(rows),
+            );
+        }
         div()
-            .id(theme::element_id("providers-page"))
-            .flex()
-            .flex_col()
+            .id("providers-page")
             .size_full()
-            .min_h(px(0.0))
+            .min_h_0()
             .overflow_y_scroll()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .w_full()
-                    .p(px(26.0))
-                    .pb(px(40.0))
+                    .p(px(theme::CONTENT_PADDING_X))
                     .child(page),
             )
     }
+}
+
+fn restore_scroll(scroll: &ScrollHandle, old: &[String], new: &[String], row_height: gpui::Pixels) {
+    if old == new || old.is_empty() || new.is_empty() {
+        return;
+    }
+    let (top, offset) = scroll.logical_scroll_top();
+    let next = (0..old.len())
+        .find_map(|distance| {
+            [top.saturating_add(distance), top.saturating_sub(distance)]
+                .into_iter()
+                .find_map(|i| {
+                    old.get(i)
+                        .and_then(|key| new.iter().position(|row| row == key))
+                })
+        })
+        .unwrap_or_else(|| top.min(new.len() - 1));
+    scroll.set_offset(gpui::point(px(0.), offset - row_height * next as f32));
+}
+
+fn snapshot_status(
+    label: &str,
+    at: Option<u64>,
+    loading: bool,
+    error: Option<&str>,
+) -> impl IntoElement {
+    let state = if loading {
+        "Получаем снимок…".into()
+    } else if let Some(error) = error {
+        format!("Недоступно · {error}")
+    } else {
+        String::new()
+    };
+    widgets::muted(format!(
+        "{label}: {state}{}",
+        if at.is_some() {
+            format!(" Получено {}", unix_utc(at))
+        } else {
+            " Нет снимка".into()
+        }
+    ))
+}
+
+fn account_for<'a>(
+    accounts: &'a [AccountQuota],
+    provider: &str,
+    connection_id: &str,
+) -> Option<&'a AccountQuota> {
+    if connection_id.is_empty() {
+        return None;
+    }
+    accounts
+        .iter()
+        .find(|quota| quota.connection_id == connection_id && quota.provider == provider)
+}
+
+fn quota_state(quota: Option<&AccountQuota>) -> &'static str {
+    match quota.map(|q| q.status.as_str()) {
+        Some("fresh") => "Свежий замер",
+        Some("stale") => "Устарело",
+        Some("disabled") => "Отключено",
+        Some("unsupported") => "Не поддерживается",
+        Some("needs_key") => "Нужен ключ",
+        _ => "Нет замера",
+    }
+}
+
+fn quota_windows(quota: Option<&AccountQuota>) -> String {
+    let Some(reading) = quota.and_then(|q| q.reading.as_ref()) else {
+        return quota_state(quota).into();
+    };
+    let short = if quota.is_some_and(|q| q.provider == "codex") {
+        "5 ч"
+    } else {
+        "Короткое"
+    };
+    let stale = if quota.is_some_and(|q| q.status == "stale") {
+        " · Устарело"
+    } else {
+        ""
+    };
+    format!(
+        "{short}: {} · Неделя: {}{stale}",
+        percentage(reading.short_remaining_pct),
+        percentage(reading.weekly_remaining_pct)
+    )
+}
+
+fn connection_state(row: &Connection) -> &'static str {
+    if !row.is_active {
+        "Отключено"
+    } else if authorization_expired(row) {
+        "Авторизация истекла"
+    } else if needs_attention(row) {
+        "Нужно внимание"
+    } else {
+        "Включено"
+    }
+}
+
+fn authorization_expired(row: &Connection) -> bool {
+    matches!(
+        row.test_status.as_deref(),
+        Some("expired" | "needs_relogin")
+    ) || row.auth_type == "oauth"
+        && row
+            .expires_at
+            .as_deref()
+            .and_then(parse_utc)
+            .is_some_and(|expires| expires <= unix_now().max(0) as u64)
 }
 
 /// A checkbox — gpui has none, so the view draws one.
@@ -1544,6 +2035,9 @@ fn checkbox(
 ) -> impl IntoElement {
     div()
         .id(theme::element_id(key))
+        .focusable()
+        .tab_stop(true)
+        .focus(|style| style.bg(theme::panel_2()))
         .flex()
         .items_center()
         .gap_2()
@@ -1640,24 +2134,6 @@ fn dash(value: &str) -> String {
     }
 }
 
-/// A timestamp in the column's own format: `2026-09-17 00:30`.
-///
-/// The gateway sends the full ISO stamp; the seconds and the fraction are
-/// noise in a column this narrow, and the date plus the hour is what the
-/// operator reads.
-fn short_time(value: String) -> String {
-    if value == "—" {
-        return value;
-    }
-    let Some((date, time)) = value.split_once('T') else {
-        return value;
-    };
-    if date.len() < 10 || time.len() < 5 {
-        return value;
-    }
-    format!("{} {}", date, &time[..5])
-}
-
 /// The group a measured reason belongs to.
 ///
 /// The reasons are the ones the gateway classifies (`provider_status.rs`);
@@ -1679,17 +2155,25 @@ fn matrix_group_of(reason: &str) -> &'static str {
 /// for the operator.
 fn reason_label(reason: &str) -> &'static str {
     match reason {
-        "served" => "served",
-        "needs_key" => "needs key",
-        "credits_required" => "needs credits",
-        "not_served" => "not served",
-        "no_connection_row" => "no connection row",
-        "no_web_adapter" => "needs adapter",
-        "unsupported_format" => "needs format",
-        "not_a_chat_api" => "not a chat api",
-        "dead_endpoint" => "dead endpoint",
-        _ => "unknown",
+        "served" => "Обслуживается",
+        "needs_key" => "Нужен ключ",
+        "credits_required" => "Нужен баланс",
+        "not_served" => "Не обслуживается",
+        "no_connection_row" => "Нет подключения",
+        "no_web_adapter" => "Нужен адаптер",
+        "unsupported_format" => "Не поддержан формат",
+        "not_a_chat_api" => "Не API чата",
+        "dead_endpoint" => "Адрес недоступен",
+        _ => "Причина неизвестна",
     }
+}
+
+/// Match stored rows directly, even for providers absent from the model registry.
+fn matches_connection(row: &Connection, query: &str, only_problems: bool) -> bool {
+    (!only_problems || needs_attention(row))
+        && (query.is_empty()
+            || row.provider.to_lowercase().contains(query)
+            || row.name.to_lowercase().contains(query))
 }
 
 /// Whether a connection needs the operator's attention.
@@ -1700,6 +2184,7 @@ fn needs_attention(row: &Connection) -> bool {
     !row.is_active
         || !row.has_credential
         || !row.servable
+        || authorization_expired(row)
         || row
             .last_error
             .as_deref()
@@ -1710,28 +2195,40 @@ fn needs_attention(row: &Connection) -> bool {
 fn credential_label(row: &Connection) -> (&'static str, Tone) {
     if row.has_credential {
         if row.auth_type == "oauth" {
-            ("token", Tone::Ok)
+            ("Токен есть", Tone::Ok)
         } else {
-            ("key", Tone::Ok)
+            ("Ключ есть", Tone::Ok)
         }
     } else {
-        ("missing", Tone::Bad)
-    }
-}
-
-/// The tone of a credential test status.
-fn test_tone(status: &str) -> Tone {
-    match status.to_ascii_lowercase().as_str() {
-        "ok" | "success" | "passed" | "valid" | "active" => Tone::Ok,
-        "error" | "failed" | "failure" | "invalid" => Tone::Bad,
-        "expired" | "stale" | "warning" => Tone::Warn,
-        _ => Tone::Neutral,
+        ("Нет учётных данных", Tone::Bad)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connections_keep_siblings_and_providers_outside_the_catalog() {
+        let rows: Vec<Connection> = serde_json::from_value(serde_json::json!([
+            {"id":"a", "provider":"example", "name":"Primary", "is_active":true,
+             "servable":true, "has_credential":true},
+            {"id":"b", "provider":"example", "name":"Backup", "is_active":false},
+            {"id":"c", "provider":"unlisted", "name":null, "is_active":true}
+        ]))
+        .unwrap();
+        let count = |q: &str, problems| {
+            rows.iter()
+                .filter(|row| matches_connection(row, q, problems))
+                .count()
+        };
+        assert_eq!(count("", false), 3);
+        assert_eq!(count("example", false), 2);
+        assert_eq!(count("backup", false), 1);
+        assert_eq!(count("example", true), 1);
+        assert_eq!(count("unlisted", true), 1);
+        assert_eq!(count("primary", true), 0);
+    }
 
     fn provider(id: &str, name: &str) -> ProviderInfo {
         ProviderInfo {
@@ -1758,5 +2255,24 @@ mod tests {
         assert!(matches_query(&gemini, "GEMINI"));
         assert!(matches_query(&gemini, "google"));
         assert!(!matches_query(&gemini, "openai"));
+    }
+
+    #[test]
+    fn quota_windows_require_an_exact_account_and_keep_small_positive_values() {
+        let row = |provider: &str, id: &str| {
+            serde_json::from_value(serde_json::json!({
+                "provider": provider, "connection_id": id, "status": "fresh", "reading": {
+                    "short_remaining_pct": 0.4, "weekly_remaining_pct": 0.0,
+                }
+            }))
+            .unwrap()
+        };
+        let accounts = [row("codex", ""), row("sample", "1"), row("codex", "2")];
+        assert!(super::account_for(&accounts, "codex", "").is_none());
+        assert!(super::account_for(&accounts, "codex", "1").is_none());
+        assert_eq!(
+            super::quota_windows(super::account_for(&accounts, "codex", "2")),
+            "5 ч: <1 % · Неделя: 0 %"
+        );
     }
 }

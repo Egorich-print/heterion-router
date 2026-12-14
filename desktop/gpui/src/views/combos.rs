@@ -8,19 +8,19 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Entity, FontWeight, Hsla, IntoElement, Render,
-    SharedString, Window, div, px, rgba,
+    AnyElement, App, Context, CursorStyle, Entity, FontWeight, IntoElement, KeyDownEvent, Render,
+    SharedString, Window, div, px, rems,
 };
 
 use crate::api::{self, Combo, ComboModelSpec, CombosResponse, UpdateComboBody};
 use crate::theme;
 use crate::widgets::{
-    TextInput, Tone, cells_row, compact_badge, compact_button, error_banner, mono, muted,
-    notice_banner, page_header, primary_button, table, table_row,
+    TextInput, Tone, cells_row, compact_button, error_banner, mono, muted, notice_banner,
+    page_header, primary_button, table,
 };
 
 /// The subtitle of the page — the `.sub` paragraph of the Svelte view.
-const SUBTITLE: &str = "Each entry is checked against the router's own dispatch rule, so what you see is what the gateway would actually try. An entry that is not servable either has no active credential or its provider has no executor yet. All edits — including the model list — apply immediately, no restart needed.";
+const SUBTITLE: &str = "Каждая запись проверяется по правилу маршрутизации самого шлюза — видно, что он действительно попробует. Необслуживаемая запись не имеет активного подключения или исполнителя у провайдера. Все изменения, включая список моделей, применяются сразу, без перезапуска.";
 
 /// The Combos section.
 pub struct CombosView {
@@ -40,6 +40,8 @@ pub struct CombosView {
     editing_id: Option<String>,
     /// The draft of the combo being edited.
     draft: Option<ComboDraft>,
+    /// Monotonic suffix for the stable keys of newly added draft rows.
+    draft_seq: usize,
     /// The provider field of the "add model" row.
     add_provider: String,
     /// The model field of the "add model" row.
@@ -76,6 +78,8 @@ struct ComboDraft {
 /// One entry of a combo draft.
 #[derive(Debug, Clone, Default)]
 struct DraftModel {
+    /// Stable row key for element ids — survives a reorder.
+    row_key: String,
     /// The entry id — round-tripped so the gateway keeps the row.
     id: String,
     /// The provider id.
@@ -106,14 +110,15 @@ impl CombosView {
             hide_healthy: false,
             editing_id: None,
             draft: None,
+            draft_seq: 0,
             add_provider: String::new(),
             add_model: String::new(),
             add_weight: 50,
-            name_input: draft_input(cx, "name", set_draft_name),
-            order_input: draft_input(cx, "order", set_draft_order),
-            add_provider_input: draft_input(cx, "provider", set_add_provider),
-            add_model_input: draft_input(cx, "bare model id", set_add_model),
-            add_weight_input: draft_input(cx, "weight", set_add_weight),
+            name_input: draft_input(cx, "название", set_draft_name),
+            order_input: draft_input(cx, "порядок комбо", set_draft_order),
+            add_provider_input: draft_input(cx, "провайдер", set_add_provider),
+            add_model_input: draft_input(cx, "ID модели", set_add_model),
+            add_weight_input: draft_input(cx, "вес", set_add_weight),
         };
         view.refresh(cx);
         view
@@ -165,7 +170,13 @@ impl CombosView {
         let models = combo
             .entries
             .iter()
-            .map(|entry| DraftModel {
+            .enumerate()
+            .map(|(index, entry)| DraftModel {
+                row_key: if entry.id.trim().is_empty() {
+                    format!("entry-{index}")
+                } else {
+                    format!("entry-{}", entry.id)
+                },
                 id: entry.id.clone(),
                 provider: entry.provider.clone(),
                 model: entry.model.clone(),
@@ -181,6 +192,7 @@ impl CombosView {
             strategy,
             models,
         });
+        self.draft_seq = 0;
         self.add_provider.clear();
         self.add_model.clear();
         self.add_weight = 50;
@@ -241,6 +253,14 @@ impl CombosView {
         cx.notify();
     }
 
+    /// Move one entry of the draft up or down the transition order.
+    fn move_model(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) {
+        if let Some(draft) = self.draft.as_mut() {
+            swap_in_order(&mut draft.models, index, delta);
+        }
+        cx.notify();
+    }
+
     /// Append the row of the "add model" form to the draft.
     fn add_model_row(&mut self, cx: &mut Context<Self>) {
         let provider = self.add_provider.trim().to_string();
@@ -259,8 +279,11 @@ impl CombosView {
         }
 
         let weight = clamp_weight(self.add_weight);
+        self.draft_seq += 1;
+        let row_key = format!("add-{}", self.draft_seq);
         if let Some(draft) = self.draft.as_mut() {
             draft.models.push(DraftModel {
+                row_key,
                 id: String::new(),
                 provider,
                 model,
@@ -329,22 +352,26 @@ impl CombosView {
             cx,
             move || client.patch_json::<ComboPatch, _>(&path, &body),
             |result, view: &mut CombosView, cx| {
+                view.saving = false;
                 match result {
                     Ok(updated) => {
                         view.notice = Some(format!(
-                            "Saved “{}”. Routing uses the new definition immediately.",
+                            "Сохранено «{}». Маршрутизация использует новое определение сразу.",
                             updated.name
                         ));
                         view.editing_id = None;
                         view.draft = None;
+                        // Re-read the saved combo so the displayed order is the
+                        // server's order, not the local draft's guess.
+                        view.refresh(cx);
                     }
                     Err(error) => {
+                        // Keep the draft untouched and do not refresh: a
+                        // successful reload must not erase the save error.
                         view.error = Some(error.to_string());
                         crate::app::report_error(cx, &error);
                     }
                 }
-                view.saving = false;
-                view.refresh(cx);
                 cx.notify();
             },
         );
@@ -362,7 +389,7 @@ impl CombosView {
             .mb(px(14.0))
             .child(checkbox(
                 "combos-hide-healthy",
-                "hide fully healthy combos",
+                "Скрыть полностью здоровые комбинации",
                 self.hide_healthy,
                 move |_, cx| {
                     view.update(cx, |view, cx| {
@@ -381,17 +408,13 @@ impl CombosView {
         let view = cx.entity();
 
         let servable = format!(
-            "{}/{} servable",
+            "{}/{} обслуживается",
             combo.servable_entries, combo.total_entries
         );
-        // The CSS bundle paints the tag red when nothing is servable, even
-        // when the combo is empty — the red rule comes last.
-        let tone = if combo.servable_entries == 0 {
-            Tone::Bad
-        } else if combo.servable_entries == combo.total_entries {
-            Tone::Ok
+        let strategy = if combo.strategy.trim().is_empty() {
+            "priority".to_string()
         } else {
-            Tone::Neutral
+            combo.strategy.clone()
         };
 
         let mut header = div()
@@ -404,18 +427,19 @@ impl CombosView {
             .mb(px(8.0))
             .child(
                 div()
-                    .text_size(px(14.0))
-                    .text_color(theme::muted())
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::paper())
                     .child(combo.name.clone()),
             )
-            .child(header_chip(servable, tone))
-            .child(header_chip(combo.strategy.clone(), Tone::Neutral));
+            .child(header_chip(servable, Tone::Neutral))
+            .child(header_chip(strategy, Tone::Neutral));
 
         if combo.is_hidden {
-            header = header.child(header_chip("hidden", Tone::Neutral));
+            header = header.child(header_chip("скрыта", Tone::Neutral));
         }
         header = header.child(header_chip(
-            format!("order {}", combo.sort_order),
+            format!("порядок комбо {}", combo.sort_order),
             Tone::Neutral,
         ));
 
@@ -423,7 +447,7 @@ impl CombosView {
             let view = view.clone();
             header = header.child(compact_button(
                 format!("combo-cancel:{}", combo.id),
-                "cancel",
+                "отмена",
                 !saving,
                 move |_, cx| {
                     view.update(cx, |view, cx| {
@@ -439,7 +463,7 @@ impl CombosView {
             let combo_id = combo.id.clone();
             header = header.child(compact_button(
                 format!("combo-edit:{}", combo.id),
-                "edit",
+                "редактировать",
                 !saving,
                 move |_, cx| {
                     edit_view.update(cx, |view, cx| {
@@ -459,7 +483,11 @@ impl CombosView {
             let hidden = !combo.is_hidden;
             header = header.child(compact_button(
                 format!("combo-hide:{}", combo.id),
-                if combo.is_hidden { "unhide" } else { "hide" },
+                if combo.is_hidden {
+                    "показать"
+                } else {
+                    "скрыть"
+                },
                 !saving,
                 move |_, cx| {
                     hide_view.update(cx, |view, cx| {
@@ -505,28 +533,32 @@ impl CombosView {
             options.push(
                 div()
                     .id(theme::element_id(format!("combo-strategy:{value}")))
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(|style| style.shadow(theme::focus_ring()))
                     .flex()
                     .items_center()
-                    .px(px(9.0))
-                    .py(px(6.0))
+                    .min_h(rems(2.0))
+                    .px(px(10.0))
                     .rounded(px(theme::RADIUS_SM))
-                    .border_1()
+                    .border_b_2()
                     .border_color(if active {
-                        theme::accent()
+                        theme::paper()
                     } else {
-                        theme::border()
+                        gpui::transparent_black()
                     })
                     .bg(if active {
-                        theme::panel_2()
+                        theme::selected()
                     } else {
-                        theme::panel()
+                        theme::bg()
                     })
                     .text_size(px(13.0))
                     .text_color(if active {
-                        theme::text()
+                        theme::paper()
                     } else {
                         theme::muted()
                     })
+                    .hover(|style| style.bg(theme::raised()).text_color(theme::paper()))
                     .cursor(CursorStyle::PointingHand)
                     .on_click(move |_, _window, cx| {
                         view.update(cx, |view, cx| {
@@ -548,8 +580,8 @@ impl CombosView {
             .items_end()
             .gap_3()
             .mb(px(14.0))
-            .child(field("name", self.name_input.clone(), 220.0))
-            .child(field("order", self.order_input.clone(), 90.0))
+            .child(field("название", self.name_input.clone(), 220.0))
+            .child(field("порядок комбо", self.order_input.clone(), 110.0))
             .child(
                 div()
                     .flex()
@@ -559,7 +591,7 @@ impl CombosView {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme::muted())
-                            .child("strategy"),
+                            .child("стратегия"),
                     )
                     .child(
                         div()
@@ -572,7 +604,7 @@ impl CombosView {
             )
             .child(div().flex().items_center().pb(px(8.0)).child(checkbox(
                 "combos-draft-hidden",
-                "hidden",
+                "скрыта",
                 draft.hidden,
                 move |_, cx| {
                     view.update(cx, |view, cx| {
@@ -595,7 +627,11 @@ impl CombosView {
             .mb(px(14.0))
             .child(primary_button(
                 "combos-save",
-                if saving { "saving…" } else { "Save combo" },
+                if saving {
+                    "сохранение…"
+                } else {
+                    "Сохранить комбо"
+                },
                 can_save,
                 move |_, cx| {
                     view.update(cx, |view, cx| {
@@ -607,15 +643,22 @@ impl CombosView {
                 },
             ));
         if draft.models.is_empty() {
-            save_row = save_row.child(muted("A combo needs at least one model."));
+            save_row = save_row.child(muted("В комбо должна быть хотя бы одна модель."));
         }
+
+        let hint = muted(
+            "Порядок перехода меняется кнопками ↑/↓: Tab до кнопки и Enter/Space, либо ↑/↓ на сфокусированной кнопке. После сохранения и повторного чтения порядок совпадает; ошибка не стирает правки.",
+        );
 
         let mut rows: Vec<AnyElement> = Vec::new();
         rows.push(
             cells_row(vec![
-                header_cell("provider / model"),
-                header_cell("weight"),
-                header_cell(""),
+                header_cell("№"),
+                header_cell("Провайдер"),
+                header_cell("Модель"),
+                header_cell("Вес"),
+                header_cell("Порядок перехода"),
+                header_cell("Удалить"),
             ])
             .into_any_element(),
         );
@@ -632,12 +675,15 @@ impl CombosView {
             .flex_col()
             .gap_2()
             .child(form)
+            .child(hint)
             .child(table(rows))
             .child(save_row)
             .into_any_element()
     }
 
-    /// One row of the draft model list: provider, weight and the remove button.
+    /// One row of the draft model list: order, provider, model, weight,
+    /// move buttons and remove. Move buttons are keyed by the row's stable
+    /// key, so focus follows the row after a keyboard reorder.
     fn render_draft_row(
         &self,
         index: usize,
@@ -646,6 +692,11 @@ impl CombosView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let view = cx.entity();
+        let total = self
+            .draft
+            .as_ref()
+            .map(|draft| draft.models.len())
+            .unwrap_or(0);
 
         let less = view.clone();
         let more = view.clone();
@@ -656,8 +707,25 @@ impl CombosView {
                 .flex_1()
                 .flex()
                 .items_center()
+                .justify_end()
                 .min_w_0()
-                .child(mono(format!("{}/{}", model.provider, model.model)))
+                .text_size(px(12.0))
+                .text_color(theme::muted())
+                .child((index + 1).to_string())
+                .into_any_element(),
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .child(mono(model.provider.clone()))
+                .into_any_element(),
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .min_w_0()
+                .child(mono(model.model.clone()))
                 .into_any_element(),
             div()
                 .flex_1()
@@ -666,7 +734,7 @@ impl CombosView {
                 .gap_2()
                 .min_w_0()
                 .child(compact_button(
-                    format!("draft-weight-down:{index}"),
+                    format!("draft-weight-down:{}", model.row_key),
                     "−",
                     !saving,
                     move |_, cx| {
@@ -685,7 +753,7 @@ impl CombosView {
                         .child(model.weight.to_string()),
                 )
                 .child(compact_button(
-                    format!("draft-weight-up:{index}"),
+                    format!("draft-weight-up:{}", model.row_key),
                     "+",
                     !saving,
                     move |_, cx| {
@@ -702,9 +770,32 @@ impl CombosView {
                 .flex_1()
                 .flex()
                 .items_center()
+                .gap_1()
+                .min_w_0()
+                .child(move_button(
+                    view.clone(),
+                    index,
+                    model.row_key.clone(),
+                    -1,
+                    "↑",
+                    !saving && index > 0,
+                ))
+                .child(move_button(
+                    view.clone(),
+                    index,
+                    model.row_key.clone(),
+                    1,
+                    "↓",
+                    !saving && index + 1 < total,
+                ))
+                .into_any_element(),
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
                 .min_w_0()
                 .child(compact_button(
-                    format!("draft-remove:{index}"),
+                    format!("draft-remove:{}", model.row_key),
                     "✕",
                     !saving,
                     move |_, cx| {
@@ -719,7 +810,7 @@ impl CombosView {
                 .into_any_element(),
         ];
 
-        table_row(cells).into_any_element()
+        cells_row(cells).into_any_element()
     }
 
     /// The row that adds one more model to the draft.
@@ -728,28 +819,23 @@ impl CombosView {
         let can_add = !self.add_provider.trim().is_empty() && !self.add_model.trim().is_empty();
 
         let cells = vec![
+            div().flex_1().min_w_0().into_any_element(),
             div()
                 .flex_1()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
                 .min_w_0()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.add_provider_input.clone()),
-                )
-                .child(div().flex_1().min_w_0().child(self.add_model_input.clone()))
+                .child(self.add_provider_input.clone())
                 .into_any_element(),
             div()
                 .flex_1()
-                .flex()
-                .items_center()
                 .min_w_0()
-                .child(div().w(px(90.0)).child(self.add_weight_input.clone()))
+                .child(self.add_model_input.clone())
                 .into_any_element(),
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(self.add_weight_input.clone())
+                .into_any_element(),
+            div().flex_1().min_w_0().into_any_element(),
             div()
                 .flex_1()
                 .flex()
@@ -757,7 +843,7 @@ impl CombosView {
                 .min_w_0()
                 .child(compact_button(
                     "draft-add",
-                    "add",
+                    "добавить",
                     !saving && can_add,
                     move |_, cx| {
                         view.update(cx, |view, cx| {
@@ -771,26 +857,54 @@ impl CombosView {
                 .into_any_element(),
         ];
 
-        table_row(cells).into_any_element()
+        cells_row(cells).into_any_element()
     }
 
-    /// The entries of one combo: provider, model, backend and the verdict.
+    /// The transitions of one combo in stored order, with the skip condition.
     fn render_entries(&self, combo: &Combo) -> AnyElement {
+        if combo.entries.is_empty() {
+            return muted("У комбо нет переходов.").into_any_element();
+        }
+
         let mut rows: Vec<AnyElement> = Vec::new();
         rows.push(
             cells_row(vec![
-                header_cell("provider"),
-                header_cell("model"),
-                header_cell("backend"),
-                header_cell("status"),
+                header_cell("Порядок"),
+                header_cell("Провайдер"),
+                header_cell("Модель"),
+                header_cell("Вес"),
+                header_cell("Бэкенд"),
+                header_cell("Переход / пропуск"),
             ])
             .into_any_element(),
         );
 
-        for entry in &combo.entries {
+        for (index, entry) in combo.entries.iter().enumerate() {
             let backend = entry.backend.clone().unwrap_or_else(|| "—".to_string());
+            let condition = if !entry.servable {
+                "Пропуск: нет доступного бэкенда"
+            } else if entry.weight <= 0 {
+                "Резерв: вес 0, после взвешенных"
+            } else {
+                "Переход: участвует в распределении по весу"
+            };
+            let condition_color = if entry.servable {
+                theme::paper()
+            } else {
+                theme::muted()
+            };
             rows.push(
                 cells_row(vec![
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .text_color(theme::muted())
+                        .child((index + 1).to_string())
+                        .into_any_element(),
                     div()
                         .flex_1()
                         .flex()
@@ -810,6 +924,13 @@ impl CombosView {
                         .flex()
                         .items_center()
                         .min_w_0()
+                        .child(mono(entry.weight.to_string()))
+                        .into_any_element(),
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
                         .child(mono_muted(backend))
                         .into_any_element(),
                     div()
@@ -817,18 +938,22 @@ impl CombosView {
                         .flex()
                         .items_center()
                         .min_w_0()
-                        .child(if entry.servable {
-                            compact_badge("servable", Tone::Ok).into_any_element()
-                        } else {
-                            compact_badge("no backend", Tone::Bad).into_any_element()
-                        })
+                        .text_size(px(12.0))
+                        .text_color(condition_color)
+                        .child(condition)
                         .into_any_element(),
                 ])
                 .into_any_element(),
             );
         }
 
-        table(rows).into_any_element()
+        let mut section = div().flex().flex_col().gap_1().child(table(rows));
+        if combo.total_entries > 0 && combo.servable_entries == 0 {
+            section = section.child(muted(
+                "Все переходы пропущены — шлюз использует обычный маршрут по prefix.",
+            ));
+        }
+        section.into_any_element()
     }
 }
 
@@ -836,7 +961,7 @@ impl Render for CombosView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut blocks: Vec<AnyElement> = Vec::new();
 
-        blocks.push(page_header("Combos", SUBTITLE).into_any_element());
+        blocks.push(page_header("Комбинации", SUBTITLE).into_any_element());
 
         if let Some(error) = self.error.clone() {
             blocks.push(banner(error_banner(error)).into_any_element());
@@ -858,14 +983,14 @@ impl Render for CombosView {
 
         if self.data.is_some() {
             if shown.is_empty() {
-                blocks.push(muted("Nothing to show.").into_any_element());
+                blocks.push(muted("Нечего показать.").into_any_element());
             } else {
                 for combo in &shown {
                     blocks.push(self.render_combo(combo, cx).into_any_element());
                 }
             }
         } else if self.error.is_none() {
-            blocks.push(muted("loading…").into_any_element());
+            blocks.push(muted("Загрузка…").into_any_element());
         }
 
         div()
@@ -880,7 +1005,7 @@ impl Render for CombosView {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .p(px(26.0))
+                    .p(px(theme::CONTENT_PADDING_X))
                     .pb(px(40.0))
                     .gap(px(12.0))
                     .children(blocks),
@@ -942,6 +1067,21 @@ fn set_add_weight(view: &mut CombosView, value: &str) {
     }
 }
 
+/// Swap one item with its neighbour, refusing moves past either end.
+///
+/// This is the single ordering rule of the draft; the model list is sent to
+/// the gateway in exactly this order and read back in the same order.
+fn swap_in_order<T>(items: &mut [T], index: usize, delta: isize) -> bool {
+    let Some(target) = index.checked_add_signed(delta) else {
+        return false;
+    };
+    if index >= items.len() || target >= items.len() {
+        return false;
+    }
+    items.swap(index, target);
+    true
+}
+
 /// The weight range the gateway accepts.
 fn clamp_weight(weight: i64) -> i64 {
     weight.clamp(0, 100)
@@ -988,6 +1128,80 @@ fn mono_muted(text: impl Into<SharedString>) -> AnyElement {
         .into_any_element()
 }
 
+/// A focusable up/down button for the draft transition order.
+///
+/// Enter/Space activate it through gpui's native click; ↑/↓ (and Alt+↑/↓)
+/// are handled directly so the order can be changed without a pointer.
+fn move_button(
+    view: Entity<CombosView>,
+    index: usize,
+    row_key: String,
+    delta: isize,
+    label: &'static str,
+    enabled: bool,
+) -> AnyElement {
+    let key = format!(
+        "draft-move-{}:{row_key}",
+        if delta < 0 { "up" } else { "down" }
+    );
+    let base = div()
+        .id(theme::element_id(key))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .min_h(rems(1.5))
+        .px(px(10.0))
+        .rounded(px(theme::RADIUS_SM))
+        .border_1()
+        .border_color(if enabled {
+            theme::control()
+        } else {
+            theme::rule()
+        })
+        .bg(theme::raised())
+        .text_size(rems(12.0 / 16.0))
+        .line_height(rems(1.0))
+        .text_color(if enabled {
+            theme::text()
+        } else {
+            theme::muted()
+        });
+
+    if enabled {
+        let click_view = view.clone();
+        base.focusable()
+            .tab_stop(true)
+            .focus(|style| style.shadow(theme::focus_ring()))
+            .hover(|style| style.bg(theme::panel_2()))
+            .cursor(CursorStyle::PointingHand)
+            .on_click(move |_event, _window, cx| {
+                click_view.update(cx, |view, cx| {
+                    if !view.saving {
+                        view.move_model(index, delta, cx);
+                    }
+                });
+            })
+            .on_key_down(move |event: &KeyDownEvent, _window, cx| {
+                let step = match event.keystroke.key.as_str() {
+                    "up" => -1isize,
+                    "down" => 1isize,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                view.update(cx, |view, cx| {
+                    if !view.saving {
+                        view.move_model(index, step, cx);
+                    }
+                });
+            })
+            .child(label)
+            .into_any_element()
+    } else {
+        base.child(label).into_any_element()
+    }
+}
+
 /// A checkbox — gpui has no `<input type="checkbox">`.
 fn checkbox(
     key: impl Into<SharedString>,
@@ -998,7 +1212,7 @@ fn checkbox(
     let mark = if checked {
         div()
             .text_size(px(10.0))
-            .text_color(Hsla::from(rgba(0x06101fff)))
+            .text_color(theme::bg())
             .child("✓")
             .into_any_element()
     } else {
@@ -1007,6 +1221,9 @@ fn checkbox(
 
     div()
         .id(theme::element_id(key))
+        .focusable()
+        .tab_stop(true)
+        .focus(|style| style.shadow(theme::focus_ring()))
         .flex()
         .items_center()
         .gap_2()
@@ -1021,12 +1238,12 @@ fn checkbox(
                 .rounded(px(3.0))
                 .border_1()
                 .border_color(if checked {
-                    theme::accent()
+                    theme::paper()
                 } else {
-                    theme::border()
+                    theme::control()
                 })
                 .bg(if checked {
-                    theme::accent()
+                    theme::paper()
                 } else {
                     theme::panel()
                 })
@@ -1066,8 +1283,39 @@ fn header_chip(label: impl Into<SharedString>, tone: Tone) -> AnyElement {
 /// brings its own, so the margins are cancelled here.
 fn banner(element: impl IntoElement) -> AnyElement {
     div()
-        .mx(px(-26.0))
-        .mt(px(-22.0))
+        .mx(px(-theme::CONTENT_PADDING_X))
+        .mt(px(-theme::CONTENT_PADDING_Y))
         .child(element)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(keys: &[&str]) -> Vec<DraftModel> {
+        keys.iter()
+            .map(|key| DraftModel {
+                row_key: (*key).to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn keys(items: &[DraftModel]) -> Vec<&str> {
+        items.iter().map(|item| item.row_key.as_str()).collect()
+    }
+
+    #[test]
+    fn moving_a_draft_row_swaps_neighbours_and_stops_at_edges() {
+        let mut items = rows(&["a", "b", "c"]);
+        assert!(swap_in_order(&mut items, 0, 1));
+        assert_eq!(keys(&items), vec!["b", "a", "c"]);
+        assert!(swap_in_order(&mut items, 2, -1));
+        assert_eq!(keys(&items), vec!["b", "c", "a"]);
+        assert!(!swap_in_order(&mut items, 0, -1));
+        assert!(!swap_in_order(&mut items, 2, 1));
+        assert!(!swap_in_order(&mut items, 9, 1));
+        assert_eq!(keys(&items), vec!["b", "c", "a"]);
+    }
 }

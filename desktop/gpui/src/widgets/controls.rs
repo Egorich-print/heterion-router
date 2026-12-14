@@ -5,8 +5,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, CursorStyle, FontWeight, Hsla, IntoElement, SharedString, Window, div, px,
-    rgba,
+    AnyElement, App, CursorStyle, FocusHandle, FontWeight, Hsla, IntoElement, SharedString, Window,
+    div, px, rems,
 };
 
 use crate::theme;
@@ -36,47 +36,169 @@ impl Tone {
     }
 }
 
-/// A sidebar navigation entry.
-///
-/// The element id is the label: the sidebar shows every section exactly
-/// once, so the label is a stable name for the entry.
-pub fn nav_item(
+/// One 16px line grid for the router's sections. No icon-font dependency.
+fn nav_icon(key: &str, active: bool) -> impl IntoElement + use<> {
+    let strokes: &'static [&[(u8, u8)]] = match key {
+        "Auto" => &[
+            &[(1, 12), (5, 12), (11, 4), (15, 4)],
+            &[(11, 1), (15, 4), (11, 7)],
+            &[(1, 4), (5, 4), (7, 7)],
+            &[(10, 10), (11, 12), (15, 12)],
+        ],
+        "Overview" => &[
+            &[(2, 2), (7, 2), (7, 9), (2, 9), (2, 2)],
+            &[(10, 2), (14, 2), (14, 6), (10, 6), (10, 2)],
+            &[(2, 12), (7, 12), (7, 14), (2, 14), (2, 12)],
+            &[(10, 9), (14, 9), (14, 14), (10, 14), (10, 9)],
+        ],
+        "Combos" => &[
+            &[(1, 8), (5, 8), (9, 4), (14, 4)],
+            &[(5, 8), (9, 12), (14, 12)],
+            &[(11, 1), (14, 4), (11, 7)],
+            &[(11, 9), (14, 12), (11, 15)],
+        ],
+        "Providers" => &[
+            &[(2, 2), (14, 2), (14, 7), (2, 7), (2, 2)],
+            &[(2, 9), (14, 9), (14, 14), (2, 14), (2, 9)],
+            &[(4, 4), (6, 4)],
+            &[(4, 11), (6, 11)],
+        ],
+        "Models & Limits" => &[
+            &[(1, 5), (8, 1), (15, 5), (8, 9), (1, 5)],
+            &[(1, 8), (8, 12), (15, 8)],
+            &[(1, 11), (8, 15), (15, 11)],
+        ],
+        "Keys" => &[
+            &[
+                (9, 9),
+                (6, 9),
+                (6, 12),
+                (4, 12),
+                (4, 14),
+                (1, 14),
+                (1, 11),
+                (7, 5),
+                (7, 3),
+                (9, 1),
+                (12, 1),
+                (15, 4),
+                (15, 6),
+                (12, 9),
+                (9, 9),
+            ],
+            &[(10, 4), (12, 6)],
+        ],
+        "Usage" => &[
+            &[(2, 2), (2, 14), (15, 14)],
+            &[(5, 11), (5, 7)],
+            &[(9, 11), (9, 2)],
+            &[(13, 11), (13, 5)],
+        ],
+        "Logs" => &[
+            &[(2, 4), (4, 4)],
+            &[(6, 4), (14, 4)],
+            &[(2, 8), (4, 8)],
+            &[(6, 8), (14, 8)],
+            &[(2, 12), (4, 12)],
+            &[(6, 12), (14, 12)],
+        ],
+        "Playground" => &[&[(2, 3), (7, 8), (2, 13)], &[(8, 13), (15, 13)]],
+        "Sign out" => &[
+            &[(8, 2), (2, 2), (2, 14), (8, 14)],
+            &[(6, 8), (15, 8)],
+            &[(11, 4), (15, 8), (11, 12)],
+        ],
+        _ => &[&[(3, 13), (13, 3), (5, 3)], &[(13, 3), (13, 11)]],
+    };
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut path = gpui::PathBuilder::stroke(px(1.4));
+            for stroke in strokes {
+                for (index, &(x, y)) in stroke.iter().enumerate() {
+                    let point = bounds.origin + gpui::point(px(x as f32), px(y as f32));
+                    if index == 0 {
+                        path.move_to(point);
+                    } else {
+                        path.line_to(point);
+                    }
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(
+                    path,
+                    if active {
+                        theme::paper()
+                    } else {
+                        theme::muted()
+                    },
+                );
+            }
+        },
+    )
+    .size(px(16.))
+    .flex_none()
+}
+
+/// The key names the icon, interaction state and debug selector, not the copy.
+pub fn nav_entry(
+    key: impl Into<SharedString>,
     label: impl Into<SharedString>,
     active: bool,
+    focus: Option<FocusHandle>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let label = label.into();
-    let selector = nav_selector(&label);
+    let key = key.into();
+    let selector = nav_selector(&key);
     let base_bg = if active {
-        theme::panel_2()
+        theme::selected()
     } else {
-        gpui::transparent_black()
+        theme::bg()
     };
-    let hover_bg = theme::panel_2();
     div()
-        .id(theme::element_id(format!("nav:{}", label)))
+        .id(theme::element_id(format!("nav:{key}")))
+        .focusable()
+        .tab_stop(true)
+        .when_some(focus, |row, focus| row.track_focus(&focus))
+        .focus(|style| style.shadow(theme::focus_ring()))
+        .relative()
         .flex()
         .items_center()
-        .px(px(10.0))
-        .py(px(8.0))
+        .px_2()
+        .py_1()
+        .gap_2()
+        .min_h(rems(2.25))
+        .flex_none()
         .rounded(px(theme::RADIUS_SM))
-        .text_size(px(14.0))
+        .text_size(rems(14.0 / 16.0))
+        .line_height(rems(20.0 / 16.0))
         .text_color(if active {
-            theme::text()
+            theme::paper()
         } else {
             theme::muted()
         })
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
+        .when(active, |row| {
+            row.font_weight(FontWeight::SEMIBOLD).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_2()
+                    .bottom_2()
+                    .w(px(2.0))
+                    .bg(theme::paper()),
+            )
         })
         .bg(base_bg)
-        .hover(move |style| style.bg(hover_bg).text_color(theme::text()))
+        .hover(move |style| {
+            style
+                .bg(if active { base_bg } else { theme::raised() })
+                .text_color(theme::paper())
+        })
         .cursor(CursorStyle::PointingHand)
         .debug_selector(move || selector.clone())
         .on_click(move |_event, window, cx| on_click(window, cx))
-        .child(label)
+        .child(nav_icon(&key, active))
+        .child(div().min_w_0().child(label.into()))
 }
 
 /// A secondary button.
@@ -96,15 +218,21 @@ pub fn button(
         .id(theme::element_id(key))
         .flex()
         .items_center()
+        .justify_center()
+        .min_h(rems(2.0))
+        .py_1()
         .px(px(12.0))
-        .py(px(6.0))
+        .focusable()
+        .tab_stop(true)
+        .focus(|style| style.shadow(theme::focus_ring()))
         .rounded(px(theme::RADIUS_SM))
         .border_1()
-        .border_color(theme::border())
-        .bg(theme::panel())
-        .text_size(px(13.0))
+        .border_color(theme::control())
+        .bg(theme::raised())
+        .text_size(rems(14.0 / 16.0))
+        .line_height(rems(20.0 / 16.0))
         .text_color(theme::text())
-        .hover(|style| style.bg(theme::panel_2()).border_color(theme::muted()))
+        .hover(|style| style.bg(theme::selected()))
         .cursor(CursorStyle::PointingHand)
         .debug_selector(move || selector.clone())
         .on_click(move |_event, window, cx| on_click(window, cx))
@@ -141,17 +269,27 @@ pub fn primary_button(
         .id(theme::element_id(key))
         .flex()
         .items_center()
-        .px(px(14.0))
-        .py(px(8.0))
+        .justify_center()
+        .px(px(16.))
+        .min_h(rems(2.25))
+        .py_1()
+        .border_1()
+        .border_color(gpui::transparent_black())
         .rounded(px(theme::RADIUS_SM))
-        .bg(theme::accent())
-        .opacity(if enabled { 1.0 } else { 0.55 })
-        .text_size(px(13.0))
+        .bg(if enabled {
+            theme::paper()
+        } else {
+            theme::selected()
+        })
+        .text_size(rems(14.0 / 16.0))
+        .line_height(rems(20.0 / 16.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(Hsla::from(rgba(0x06101fff)))
+        .text_color(if enabled { theme::bg() } else { theme::muted() })
         .when(enabled, |this| {
-            this.cursor(CursorStyle::PointingHand)
-                .hover(|style| style.opacity(0.9))
+            this.focusable()
+                .tab_stop(true)
+                .focus(|style| style.shadow(theme::focus_ring()))
+                .cursor(CursorStyle::PointingHand)
                 .on_click(move |_event, window, cx| on_click(window, cx))
         })
         .child(label.into())
@@ -164,10 +302,9 @@ pub fn badge(label: impl Into<SharedString>, tone: Tone) -> impl IntoElement {
         .items_center()
         .px(px(7.0))
         .py(px(1.0))
-        .rounded_full()
-        .border_1()
-        .border_color(tone.color())
-        .text_size(px(11.0))
+        .rounded(px(theme::RADIUS_SM))
+        .text_size(rems(12.0 / 16.0))
+        .line_height(rems(1.0))
         .text_color(tone.color())
         .child(label.into())
 }
@@ -186,9 +323,8 @@ pub fn compact_badge(label: impl Into<SharedString>, tone: Tone) -> AnyElement {
         .px(px(8.0))
         .py(px(2.0))
         .rounded(px(theme::RADIUS_SM))
-        .border_1()
-        .border_color(tone.color())
-        .text_size(px(11.0))
+        .text_size(rems(12.0 / 16.0))
+        .line_height(rems(1.0))
         .text_color(tone.color())
         .child(label.into())
         .into_any_element()
@@ -213,13 +349,18 @@ pub fn compact_button(
         .items_center()
         .justify_center()
         .flex_none()
-        .h(px(24.0))
+        .min_h(rems(1.5))
         .px(px(10.0))
         .rounded(px(theme::RADIUS_SM))
         .border_1()
-        .border_color(theme::border())
-        .bg(theme::panel())
-        .text_size(px(11.0))
+        .border_color(if enabled {
+            theme::control()
+        } else {
+            theme::rule()
+        })
+        .bg(theme::raised())
+        .text_size(rems(12.0 / 16.0))
+        .line_height(rems(1.0))
         .text_color(if enabled {
             theme::text()
         } else {
@@ -227,12 +368,16 @@ pub fn compact_button(
         });
 
     if enabled {
-        base.cursor(CursorStyle::PointingHand)
+        base.focusable()
+            .tab_stop(true)
+            .focus(|style| style.shadow(theme::focus_ring()))
+            .hover(|style| style.bg(theme::panel_2()))
+            .cursor(CursorStyle::PointingHand)
             .on_click(move |_event, window, cx| on_click(window, cx))
             .child(label)
             .into_any_element()
     } else {
-        base.opacity(0.55).child(label).into_any_element()
+        base.child(label).into_any_element()
     }
 }
 
@@ -249,43 +394,14 @@ pub fn card(child: impl IntoElement) -> impl IntoElement {
         .child(child)
 }
 
-/// A metric card: a big value with a muted label underneath.
-pub fn stat_card(
-    label: impl Into<SharedString>,
-    value: impl Into<SharedString>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .bg(theme::panel())
-        .border_1()
-        .border_color(theme::border())
-        .rounded(px(theme::RADIUS))
-        .p(px(12.0))
-        .px(px(14.0))
-        .child(
-            div()
-                .text_size(px(22.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::text())
-                .child(value.into()),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme::muted())
-                .child(label.into()),
-        )
-}
-
-/// A section heading — the uppercase `h2` of the CSS bundle.
+/// A section heading inside the current page.
 pub fn section_title(title: impl Into<SharedString>) -> impl IntoElement {
     div()
-        .mt(px(22.0))
-        .mb(px(8.0))
-        .text_size(px(14.0))
-        .text_color(theme::muted())
+        .mt(px(8.0))
+        .mb(px(4.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(15.0))
+        .text_color(theme::text())
         .child(title.into())
 }
 
@@ -297,23 +413,26 @@ pub fn page_header(
     div()
         .flex()
         .flex_col()
-        .mb(px(16.0))
+        .gap_1()
+        .mb(px(4.0))
         .child(
             div()
-                .text_size(px(18.0))
+                .text_size(rems(1.5))
+                .line_height(rems(30.0 / 16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text())
                 .child(title.into()),
         )
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(rems(12.0 / 16.0))
+                .line_height(rems(1.0))
                 .text_color(theme::muted())
                 .child(subtitle.into()),
         )
 }
 
-/// A failure banner.
+/// A failure banner. Keep the surface neutral; the rule carries the tone.
 pub fn error_banner(message: impl Into<SharedString>) -> impl IntoElement {
     div()
         .mx(px(theme::CONTENT_PADDING_X))
@@ -322,11 +441,12 @@ pub fn error_banner(message: impl Into<SharedString>) -> impl IntoElement {
         .p(px(9.0))
         .px(px(12.0))
         .rounded(px(theme::RADIUS))
-        .border_1()
-        .border_color(theme::bad())
-        .bg(theme::bad_faint())
-        .text_size(px(13.0))
-        .text_color(Hsla::from(rgba(0xffd7d5ff)))
+        .border_l_2()
+        .border_color(theme::failure())
+        .bg(theme::raised())
+        .text_size(rems(14.0 / 16.0))
+        .line_height(rems(20.0 / 16.0))
+        .text_color(theme::paper())
         .child(message.into())
 }
 
@@ -339,11 +459,12 @@ pub fn notice_banner(message: impl Into<SharedString>) -> impl IntoElement {
         .p(px(9.0))
         .px(px(12.0))
         .rounded(px(theme::RADIUS))
-        .border_1()
-        .border_color(theme::ok())
-        .bg(theme::ok_faint())
-        .text_size(px(13.0))
-        .text_color(Hsla::from(rgba(0xc9f0d4ff)))
+        .border_l_2()
+        .border_color(theme::control())
+        .bg(theme::raised())
+        .text_size(rems(14.0 / 16.0))
+        .line_height(rems(20.0 / 16.0))
+        .text_color(theme::paper())
         .child(message.into())
 }
 
@@ -381,6 +502,7 @@ pub fn number(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(px(13.0))
         .text_color(theme::text())
+        .font(gpui::font(theme::MONO_FAMILY))
         .text_align(gpui::TextAlign::Right)
         .child(text.into())
 }

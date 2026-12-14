@@ -16,14 +16,14 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Hsla, IntoElement,
-    KeyDownEvent, Render, SharedString, Window, div, px, rgba,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, IntoElement,
+    KeyDownEvent, Render, SharedString, Window, div, px, rems,
 };
 use serde_json::{Value, json};
 
 use crate::api::{self, ApiError, CombosResponse};
 use crate::theme;
-use crate::widgets::{TextInput, muted, page_header, primary_button};
+use crate::widgets::{self, TextInput, muted, page_header, primary_button};
 
 /// The prompt the Svelte view starts with.
 const DEFAULT_PROMPT: &str = "Reply with exactly: PONG";
@@ -49,6 +49,10 @@ pub struct PlaygroundView {
     pub meta: String,
     /// Whether a completion request is in flight.
     pub sending: bool,
+    /// Whether the last completed request succeeded (confirmed 2xx reply).
+    last_ok: bool,
+    /// The last models chosen or sent in this view, newest first.
+    recent: Vec<String>,
     /// The model field.
     model_input: Entity<TextInput>,
     /// The prompt field.
@@ -70,6 +74,8 @@ impl PlaygroundView {
             answer: String::new(),
             meta: String::new(),
             sending: false,
+            last_ok: false,
+            recent: Vec::new(),
             model_input,
             prompt_input,
         };
@@ -82,7 +88,7 @@ impl PlaygroundView {
     fn wire(&mut self, cx: &mut Context<Self>) {
         let view = cx.entity();
         self.model_input.update(cx, |input, _| {
-            input.set_placeholder("combo or provider/model");
+            input.set_placeholder("комбо или provider/model");
             let changed = view.clone();
             input.set_on_change(move |value, cx| {
                 changed.update(cx, |view, cx| {
@@ -170,9 +176,11 @@ impl PlaygroundView {
 
         let body = request_body(&model, &self.prompt);
         self.sending = true;
+        self.last_ok = false;
         self.answer.clear();
         self.meta.clear();
         self.error = None;
+        self.remember_model(&model);
         let started = Instant::now();
 
         api::spawn_request(
@@ -183,6 +191,7 @@ impl PlaygroundView {
                     Ok(payload) => {
                         view.answer = reply_of(&payload);
                         view.meta = meta_of(&payload, &model, started.elapsed().as_millis());
+                        view.last_ok = true;
                     }
                     Err(error) => {
                         view.error = Some(tidy_error(&error));
@@ -195,11 +204,42 @@ impl PlaygroundView {
         );
     }
 
+    /// Remember a model choice, newest first and without duplicates.
+    fn remember_model(&mut self, model: &str) {
+        let model = model.trim();
+        if model.is_empty() {
+            return;
+        }
+        self.recent.retain(|item| item != model);
+        self.recent.insert(0, model.to_string());
+        self.recent.truncate(5);
+    }
+
+    /// All combo names the gateway returned, newest API order preserved.
+    fn model_names(&self) -> Vec<String> {
+        self.data
+            .as_ref()
+            .map(|data| data.combos.iter().map(|combo| combo.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The combo names matching the current search text.
+    fn matching_models(&self, query: &str) -> Vec<String> {
+        let query = query.trim().to_lowercase();
+        self.model_names()
+            .into_iter()
+            .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+            .take(8)
+            .collect()
+    }
+
     /// Use a combo as the model of the next request.
     fn select_model(&mut self, name: &str, cx: &mut Context<Self>) {
         self.model = name.to_string();
         self.model_input
             .update(cx, |input, _| input.set_value(name.to_string()));
+        self.remember_model(name);
+        cx.notify();
     }
 
     /// The failure banner, if the last request failed.
@@ -210,94 +250,167 @@ impl PlaygroundView {
         }
     }
 
-    /// The model row, the known models and the prompt.
-    fn render_form(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The always-visible warning about a real, quota-consuming request.
+    fn render_warning(&self) -> AnyElement {
+        div()
+            .flex()
+            .w_full()
+            .p(px(9.0))
+            .px(px(12.0))
+            .rounded(px(theme::RADIUS))
+            .border_l_2()
+            .border_color(theme::limit())
+            .bg(theme::raised())
+            .text_size(rems(0.875))
+            .line_height(rems(1.25))
+            .text_color(theme::paper())
+            .child("Запрос через шлюз может расходовать квоту подключения.")
+            .into_any_element()
+    }
+
+    /// The top row: the model field and the primary send action.
+    fn render_top_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.sending;
         let enabled = !busy && !self.model.trim().is_empty();
-        let label = if busy { "sending…" } else { "Send" };
-
+        let label = if busy {
+            "Отправляем…"
+        } else {
+            "Отправить"
+        };
         let view = cx.entity();
         let send = move |_: &mut Window, cx: &mut App| {
             view.update(cx, |view, cx| view.send(cx));
         };
-
         div()
             .flex()
-            .flex_col()
+            .flex_wrap()
+            .items_center()
             .gap(px(8.0))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(theme::text())
-                            .child("model"),
-                    )
-                    .child(div().w(px(260.0)).child(self.model_input.clone()))
-                    .child(primary_button("playground-send", label, enabled, send)),
+                    .text_size(rems(0.75))
+                    .line_height(rems(1.0))
+                    .text_color(theme::muted())
+                    .child("Модель"),
             )
-            .child(self.render_models(cx))
-            .child(self.prompt_input.clone())
+            .child(div().w(px(260.0)).child(self.model_input.clone()))
+            .child(widgets::compact_button(
+                "playground-auto",
+                "Heterion-Auto",
+                !busy,
+                {
+                    let view = cx.entity();
+                    move |_, cx| {
+                        view.update(cx, |view, cx| view.select_model("heterion-router/auto", cx))
+                    }
+                },
+            ))
+            .child(primary_button("playground-send", label, enabled, send))
             .into_any_element()
     }
 
-    /// The known model names, as clickable chips.
-    fn render_models(&self, cx: &mut Context<Self>) -> AnyElement {
-        let names: Vec<String> = self
-            .data
-            .as_ref()
-            .map(|data| data.combos.iter().map(|combo| combo.name.clone()).collect())
-            .unwrap_or_default();
+    /// One neutral model choice — a text action, not a blue framed chip.
+    fn model_choice(&self, name: String, cx: &mut Context<Self>) -> AnyElement {
+        let active = name == self.model;
+        let view = cx.entity();
+        let target = name.clone();
+        div()
+            .id(theme::element_id(format!("model-choice:{name}")))
+            .focusable()
+            .tab_stop(true)
+            .focus(|style| style.shadow(theme::focus_ring()))
+            .flex()
+            .items_center()
+            .min_h(rems(1.75))
+            .px_2()
+            .rounded(px(theme::RADIUS_SM))
+            .border_b_2()
+            .border_color(if active {
+                theme::paper()
+            } else {
+                gpui::transparent_black()
+            })
+            .text_size(rems(0.75))
+            .line_height(rems(1.0))
+            .text_color(if active {
+                theme::paper()
+            } else {
+                theme::muted()
+            })
+            .hover(|style| style.bg(theme::raised()).text_color(theme::paper()))
+            .cursor(CursorStyle::PointingHand)
+            .on_click(move |_event, _window, cx| {
+                view.update(cx, |view, cx| view.select_model(&target, cx));
+            })
+            .child(name)
+            .into_any_element()
+    }
+
+    /// The search results and the last model choices.
+    fn render_models(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let names = self.model_names();
         if names.is_empty() {
             return if self.loading {
-                muted("loading models…").into_any_element()
+                muted("Загружаем список комбо…").into_any_element()
+            } else if self.error.is_none() {
+                muted("Комбо не найдены — можно ввести provider/model вручную.").into_any_element()
             } else {
                 div().into_any_element()
             };
         }
 
-        let mut chips: Vec<AnyElement> = Vec::with_capacity(names.len());
-        for name in names {
-            let active = name == self.model;
-            let view = cx.entity();
-            let target = name.clone();
-            chips.push(
+        let query = self.model.trim().to_lowercase();
+        let exact = matches!(query.as_str(), "auto" | "heterion-router/auto")
+            || names.iter().any(|name| name.to_lowercase() == query);
+        let mut section = div().flex().flex_col().gap(px(6.0));
+
+        if !self.recent.is_empty() {
+            let mut row = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
                 div()
-                    .id(theme::element_id(format!("model-chip:{name}")))
-                    .flex()
-                    .items_center()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(theme::RADIUS_SM))
-                    .border_1()
-                    .border_color(if active {
-                        theme::accent()
-                    } else {
-                        theme::border()
-                    })
-                    .text_size(px(12.0))
-                    .text_color(if active {
-                        theme::accent()
-                    } else {
-                        theme::muted()
-                    })
-                    .cursor(CursorStyle::PointingHand)
-                    .on_click(move |_event, _window, cx| {
-                        view.update(cx, |view, cx| view.select_model(&target, cx));
-                    })
-                    .child(name)
-                    .into_any_element(),
+                    .text_size(rems(0.75))
+                    .line_height(rems(1.0))
+                    .text_color(theme::muted())
+                    .child("Недавние:"),
             );
+            for name in self.recent.clone() {
+                row = row.child(self.model_choice(name, cx));
+            }
+            section = section.child(row);
         }
 
+        if !exact {
+            let matches = self.matching_models(&self.model);
+            if matches.is_empty() {
+                section = section.child(widgets::muted(
+                    "Нет совпадений среди комбо — можно ввести provider/model вручную.",
+                ));
+            } else {
+                let mut row = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+                    div()
+                        .text_size(rems(0.75))
+                        .line_height(rems(1.0))
+                        .text_color(theme::muted())
+                        .child("Комбо:"),
+                );
+                for name in matches {
+                    row = row.child(self.model_choice(name, cx));
+                }
+                section = section.child(row);
+            }
+        }
+
+        section.into_any_element()
+    }
+
+    /// The prompt editor.
+    fn render_editor(&self) -> AnyElement {
         div()
             .flex()
-            .flex_wrap()
-            .gap(px(6.0))
-            .children(chips)
+            .flex_col()
+            .gap(px(8.0))
+            .min_w_0()
+            .child(crate::widgets::section_title("Текст запроса"))
+            .child(self.prompt_input.clone())
             .into_any_element()
     }
 
@@ -307,13 +420,14 @@ impl PlaygroundView {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(crate::widgets::section_title("Response").into_any_element());
+            .min_w_0()
+            .child(crate::widgets::section_title("Результат"));
 
         if self.meta.is_empty() {
             let placeholder = if self.sending {
-                "Sending request…"
+                "Отправляем запрос…"
             } else {
-                "Send a request to see the response here."
+                "Отправьте запрос — ответ появится здесь."
             };
             section = section.child(
                 div()
@@ -327,7 +441,19 @@ impl PlaygroundView {
                     .child(muted(placeholder)),
             );
         } else {
-            section = section.child(muted(self.meta.clone())).child(
+            let mut meta_row = div().flex().items_center().gap_2();
+            if self.last_ok {
+                meta_row = meta_row.child(
+                    div()
+                        .text_size(rems(0.75))
+                        .line_height(rems(1.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::signal())
+                        .child("Успешно"),
+                );
+            }
+            meta_row = meta_row.child(muted(self.meta.clone()));
+            section = section.child(meta_row).child(
                 div()
                     .id(theme::element_id("playground-response-body"))
                     .bg(theme::panel())
@@ -349,19 +475,45 @@ impl PlaygroundView {
 }
 
 impl Render for PlaygroundView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = self.render_editor();
+        let answer = self.render_answer();
+        let available = window.viewport_size().width / px(1.0)
+            - theme::SIDEBAR_WIDTH
+            - 2.0 * theme::CONTENT_PADDING_X;
+        let work = if available >= 900.0 {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(16.0))
+                .w_full()
+                .child(div().flex_1().min_w_0().child(editor))
+                .child(div().flex_1().min_w_0().child(answer))
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(12.0))
+                .child(editor)
+                .child(answer)
+        };
+
         let content = div()
             .flex()
             .flex_col()
             .w_full()
             .gap(px(14.0))
             .child(page_header(
-                "Playground",
-                "Send a real request through the gateway, exactly as a client would.",
+                "Проверка запроса",
+                "Реальный запрос через шлюз — так же, как его отправил бы клиент.",
             ))
+            .child(self.render_warning())
             .child(self.render_error())
-            .child(self.render_form(cx))
-            .child(self.render_answer());
+            .child(self.render_top_row(cx))
+            .child(self.render_models(cx))
+            .child(work);
 
         let page = div()
             .flex()
@@ -458,7 +610,7 @@ fn meta_of(payload: &Value, requested_model: &str, elapsed_ms: u128) -> String {
         .and_then(|usage| usage.get("total_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    format!("{model} · {finish} · {elapsed_ms} ms · {tokens} tokens")
+    format!("{model} · {finish} · {elapsed_ms} мс · {tokens} токенов")
 }
 
 /// A readable message for a failed request.
@@ -502,11 +654,12 @@ fn error_box(message: impl Into<SharedString>) -> impl IntoElement {
         .p(px(9.0))
         .px(px(12.0))
         .rounded(px(theme::RADIUS))
-        .border_1()
-        .border_color(theme::bad())
-        .bg(theme::bad_faint())
-        .text_size(px(13.0))
-        .text_color(Hsla::from(rgba(0xffd7d5ff)))
+        .border_l_2()
+        .border_color(theme::failure())
+        .bg(theme::raised())
+        .text_size(rems(0.875))
+        .line_height(rems(1.25))
+        .text_color(theme::paper())
         .child(message.into())
 }
 
@@ -712,28 +865,25 @@ impl PromptArea {
 }
 
 impl Render for PromptArea {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focused = self.focus.is_focused(window);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let value = self.value.clone();
 
         div()
             .id(theme::element_id("playground-prompt-area"))
             .w_full()
-            .min_h(px(90.0))
+            .min_h(px(160.0))
             .p(px(9.0))
             .rounded(px(theme::RADIUS_SM))
             .border_1()
-            .border_color(if focused {
-                theme::accent()
-            } else {
-                theme::border()
-            })
+            .border_color(theme::control())
             .bg(theme::panel())
-            .text_size(px(13.0))
+            .text_size(rems(0.875))
+            .line_height(rems(1.25))
             .text_color(theme::text())
             .whitespace_normal()
             .track_focus(&self.focus)
             .tab_stop(true)
+            .focus(|style| style.shadow(theme::focus_ring()))
             .cursor(CursorStyle::IBeam)
             .on_click(cx.listener(|this, _, window, _| {
                 window.focus(&this.focus);
@@ -782,6 +932,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_auto_and_direct_are_sent_verbatim() {
+        for model in ["auto", "heterion-router/auto", "codex/fixture"] {
+            assert_eq!(request_body(model, "hello")["model"], model);
+        }
+    }
+
+    #[test]
     fn the_request_body_is_the_openai_shape() {
         let body = request_body("combo-a", "hello");
         assert_eq!(body.get("model").and_then(Value::as_str), Some("combo-a"));
@@ -815,7 +972,7 @@ mod tests {
         assert_eq!(reply_of(&payload), "PONG");
         assert_eq!(
             meta_of(&payload, "combo-a", 123),
-            "combo-a · stop · 123 ms · 4 tokens"
+            "combo-a · stop · 123 мс · 4 токенов"
         );
     }
 
@@ -832,7 +989,7 @@ mod tests {
         assert!(reply.contains("tool_calls"), "{reply}");
         assert_eq!(
             meta_of(&payload, "combo-a", 10),
-            "combo-a · tool_calls · 10 ms · 0 tokens"
+            "combo-a · tool_calls · 10 мс · 0 токенов"
         );
     }
 

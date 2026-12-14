@@ -12,4 +12,7 @@ pub mod records;
 
 pub use pricing::{ModelPrice, PriceTable};
 pub use provider_usage::CachedUsage;
-pub use records::{CallLogRecord, UsageRecord, record_call_log, record_usage};
+pub use records::{
+    CallLogRecord, TokenProvenance, UsageProvenance, UsageRecord, record_call_log, record_usage,
+    record_usage_with_provenance,
+};

@@ -185,6 +185,7 @@ pub async fn connections(State(state): State<AppState>, _auth: ManageAuthenticat
                 "id": row.id,
                 "provider": row.provider,
                 "name": row.name,
+                "email": row.email,
                 "auth_type": row.auth_type,
                 "is_active": row.is_active,
                 "priority": row.priority,
@@ -192,6 +193,9 @@ pub async fn connections(State(state): State<AppState>, _auth: ManageAuthenticat
                 "test_status": row.test_status,
                 "last_error": row.last_error,
                 "has_credential": row.has_credential,
+                "has_proxy": row.has_proxy,
+                "proxy_enabled": row.proxy_enabled,
+                "proxy": proxy_summary_from_sidecar(row.provider_specific_data.as_deref()),
                 "servable": servable.contains(&row.provider),
             })
         })
@@ -287,8 +291,13 @@ fn provider_probe_state(state: &AppState) -> (HashMap<String, ProviderProbeRow>,
         return (HashMap::new(), HashSet::new());
     };
     let guard = db.connection();
+    // Probes use SQLite UTC timestamps. Expire the panel's verdict, not the history.
+    let cutoff: String = guard
+        .query_row("SELECT datetime('now', '-24 hours')", [], |row| row.get(0))
+        .unwrap_or_default();
     let probes = repos::list_provider_probes(&guard)
         .into_iter()
+        .filter(|row| row.probed_at > cutoff)
         .map(|row| (row.provider.clone(), row))
         .collect();
     let connected = repos::list_connections(&guard)
@@ -506,6 +515,16 @@ pub async fn probe_provider(
     )
 }
 
+/// The storage sentinel for a keyless provider is not a connection the
+/// clients can open: present it as an unscoped measurement.
+fn connection_scope(connection_id: &str) -> &str {
+    if connection_id == crate::provider_sync::ANONYMOUS_CONNECTION {
+        ""
+    } else {
+        connection_id
+    }
+}
+
 /// `GET /api/providers/catalog` — the model catalogue the platforms themselves
 /// published.
 ///
@@ -542,10 +561,36 @@ pub async fn provider_catalog(
                 .iter()
                 .filter(|row| seen.insert(row.model_id.as_str()))
                 .map(|row| {
+                    let stale = row.stale_at.is_some();
+                    // Any authoritative observation proves the model was supported
+                    // then; misses change freshness, not that historical evidence.
+                    let support = if row.observed_unix > 0 {
+                        "supported"
+                    } else {
+                        "unknown"
+                    };
+                    let freshness = if stale {
+                        "stale"
+                    } else if row.observed_unix > 0 {
+                        "fresh"
+                    } else {
+                        "unknown"
+                    };
                     json!({
                         "id": row.model_id,
                         "context_length": row.context_length,
-                        "connection_id": row.connection_id,
+                        "connection_id": connection_scope(&row.connection_id),
+                        "support": support,
+                        "freshness": freshness,
+                        "stale": stale,
+                        "source": Value::Null,
+                        "as_of": row.fetched_at,
+                        "last_seen": (row.observed_unix > 0).then_some(row.observed_unix),
+                        "stale_at": row.stale_at,
+                        "misses": row.misses,
+                        "admitted": row.admitted,
+                        "admission": if row.observed_unix == 0 { "unknown" } else if row.admitted { "admitted_to_auto" } else { "excluded_from_auto" },
+                        "reason": (row.misses >= 2).then_some("two_consecutive_misses"),
                     })
                 })
                 .collect();
@@ -585,7 +630,7 @@ pub async fn provider_quota(
         .map(|row| {
             json!({
                 "provider": row.provider,
-                "connection_id": row.connection_id,
+                "connection_id": connection_scope(&row.connection_id),
                 "window": row.window_key,
                 "state": quota_state(row.raw_data.as_deref()),
                 "remaining_percentage": row.remaining_percentage,
@@ -598,6 +643,71 @@ pub async fn provider_quota(
         })
         .collect();
     Json(json!({ "providers": providers }))
+}
+
+/// `GET /api/accounts/quota` — one row per connection, never a provider aggregate.
+///
+/// Every stored connection is listed, whatever its provider. Only the shared
+/// per-account cache supplies a reading, keyed by connection id: a row with no
+/// exact reading reports why (`unknown`, `unsupported`, `disabled`,
+/// `needs_key`) instead of borrowing a provider-wide figure. Names, emails and
+/// credentials never enter the answer, and storage failures are not echoed.
+pub async fn account_quota(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> Json<Value> {
+    let Some(db) = state.db.as_ref() else {
+        return Json(json!({ "accounts": [], "connection_error": null }));
+    };
+    let guard = db.connection();
+    let rows = match repos::list_connections(&guard) {
+        Ok(rows) => rows,
+        Err(_) => {
+            return Json(json!({
+                "accounts": [],
+                "connection_error": "connections unavailable",
+            }));
+        }
+    };
+
+    let now = crate::now_unix();
+    let accounts: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let reading = state.account_quota.get(&row.id);
+            let credential_required =
+                !matches!(row.auth_type.as_deref(), Some("none" | "optional"));
+            let needs_key = credential_required && !row.has_credential;
+            let (status, reading) = if !row.is_active {
+                ("disabled", None)
+            } else if needs_key {
+                ("needs_key", None)
+            } else if let Some(reading) = reading.filter(|reading| {
+                reading.weekly_remaining_pct.is_some() || reading.short_remaining_pct.is_some()
+            }) {
+                let status = if reading.fresh(now) { "fresh" } else { "stale" };
+                (status, Some(reading))
+            } else if account_quota_supported(&row.provider) {
+                ("unknown", None)
+            } else {
+                ("unsupported", None)
+            };
+            json!({
+                "connection_id": row.id,
+                "provider": row.provider,
+                "is_active": row.is_active,
+                "status": status,
+                "reading": reading,
+            })
+        })
+        .collect();
+
+    Json(json!({ "accounts": accounts, "connection_error": null }))
+}
+
+/// Providers with an exact per-account quota reader today.
+fn account_quota_supported(provider: &str) -> bool {
+    provider == "codex"
 }
 
 /// The state a reading was taken in, read out of the stored payload.
@@ -640,6 +750,123 @@ fn is_stale(measured_at: &str, cutoff: &str) -> bool {
     }
     let normalized: String = measured_at.replace('T', " ").chars().take(19).collect();
     normalized.as_str() < cutoff
+}
+
+/// Measure a connection after its credential changed (ADR-034).
+///
+/// The trigger checks only what the new credential is allowed to reach: the
+/// listing and the quota. Backends are still built at startup, so
+/// `restart_required` keeps its contract. The work runs in the background —
+/// an admin response is not held by a platform's timeout — and a measurement
+/// already in flight for the old credential is invalidated, so its late
+/// result cannot reopen the route.
+fn trigger_measurement(state: &AppState, provider: String, connection: Option<String>) {
+    let (Some(db), Some(registry), Some(coordinator)) = (
+        state.db.as_ref(),
+        state.registry.as_ref(),
+        state.sync_coordinator.as_ref(),
+    ) else {
+        return;
+    };
+    if let Some(connection) = connection.as_deref() {
+        coordinator.invalidate_credential(&provider, Some(connection));
+    }
+    let db = db.clone();
+    let registry = registry.clone();
+    let coordinator = coordinator.clone();
+    let crypto = state.crypto.clone();
+    let catalog_state = state.catalog_state.clone();
+    tokio::spawn(async move {
+        let Ok(http) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+        else {
+            return;
+        };
+        let snapshot = coordinator.generation_snapshot();
+        let targets: Vec<_> = crate::provider_sync::sync_targets(&db, &registry, crypto.as_deref())
+            .into_iter()
+            .filter(|target| {
+                target.provider == provider
+                    && connection
+                        .as_deref()
+                        .is_none_or(|id| target.connection_id == id)
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let outcomes = coordinator
+            .measure_captured(&db, targets, &http, snapshot)
+            .await;
+        if let Some(catalog) = catalog_state.as_ref() {
+            #[cfg(test)]
+            normal_admin_races::hook(&db, "before_publish");
+            let generation = catalog
+                .publish_from(|| crate::provider_sync::live_catalog(&db, &coordinator.health()));
+            #[cfg(test)]
+            normal_admin_races::hook(&db, "after_publish");
+            tracing::info!(
+                generation,
+                provider = %provider,
+                measured = outcomes.len(),
+                "credential-triggered measurement published"
+            );
+        }
+    });
+}
+
+/// The body of the sticky reset: one tenant, or every tenant when absent.
+#[derive(Debug, serde::Deserialize)]
+pub struct ResetStickyBody {
+    pub tenant: Option<String>,
+}
+
+/// `POST /api/router/sticky/reset` — clear conversation bindings (ADR-033).
+///
+/// The tenant id travels in the body and never reaches a URL or a log: only
+/// the number of cleared bindings is recorded.
+pub async fn reset_sticky(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    JsonBody(body): JsonBody<ResetStickyBody>,
+) -> impl IntoResponse {
+    let Some(router) = state.router.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "router unavailable"})),
+        );
+    };
+    let cleared = router.reset_sticky(body.tenant.as_deref());
+    tracing::info!(cleared, "sticky bindings cleared");
+    (
+        StatusCode::OK,
+        Json(json!({"status": "ok", "cleared": cleared})),
+    )
+}
+
+/// Publish the committed catalogue as a new immutable snapshot (ADR-034).
+///
+/// Called after a manual sync has stored its measurements: the router picks
+/// the new generation up without a restart, and a half-written measurement is
+/// never visible because the snapshot is built from committed rows only.
+fn publish_catalog_snapshot(state: &AppState) -> Option<u64> {
+    let db = state.db.as_ref()?;
+    let catalog = state.catalog_state.as_ref()?;
+    let generation = catalog.publish_from(|| match state.sync_coordinator.as_ref() {
+        Some(coordinator) => crate::provider_sync::live_catalog(db, &coordinator.health()),
+        None => {
+            let guard = db.connection();
+            heterion_router_db::repos::catalog_snapshot(&guard)
+        }
+    });
+    let providers = catalog.snapshot().models.len();
+    tracing::info!(
+        generation,
+        providers,
+        "catalogue snapshot published after a manual sync"
+    );
+    Some(generation)
 }
 
 /// `POST /api/providers/{id}/sync` — measure one provider now.
@@ -685,11 +912,20 @@ pub async fn sync_provider(
         );
     };
 
+    let Some(coordinator) = state.sync_coordinator.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"no sync coordinator"})),
+        );
+    };
+    let snapshot = coordinator.generation_snapshot();
     let credentials = {
         let guard = db.connection();
         crate::credentials::load_credentials(&guard, &provider, state.crypto.as_deref())
             .unwrap_or_default()
     };
+    #[cfg(test)]
+    normal_admin_races::hook(db, "after_targets");
     if credentials.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -698,22 +934,24 @@ pub async fn sync_provider(
     }
     let model = entry.models.first().map(|model| model.id.clone());
     let free_only = entry.free_only.unwrap_or(false);
+    let targets = credentials
+        .into_iter()
+        .map(|credential| crate::provider_sync::SyncTarget {
+            provider: provider.clone(),
+            format: entry.format.clone().unwrap_or_default(),
+            base_url: base_url.clone(),
+            model: model.clone(),
+            connection_id: credential.connection_id.clone(),
+            token: credential.token.clone(),
+            proxy_url: credential.proxy_url.clone(),
+            free_only,
+        })
+        .collect();
     let mut outcomes = Vec::new();
-    for credential in credentials {
-        let outcome = crate::provider_sync::sync_connection(
-            &http,
-            &crate::provider_sync::SyncTarget {
-                provider: provider.clone(),
-                format: entry.format.clone().unwrap_or_default(),
-                base_url: base_url.clone(),
-                model: model.clone(),
-                connection_id: credential.connection_id.clone(),
-                token: credential.token.clone(),
-                free_only,
-            },
-        )
-        .await;
-        crate::provider_sync::store_outcome(db, &outcome);
+    for outcome in coordinator
+        .measure_captured(db, targets, &http, snapshot)
+        .await
+    {
         outcomes.push(json!({
             "connection_id": outcome.connection_id,
             "models": outcome.catalog.len(),
@@ -727,9 +965,14 @@ pub async fn sync_provider(
             "error": outcome.error,
         }));
     }
+    let generation = publish_catalog_snapshot(&state);
     (
         StatusCode::OK,
-        Json(json!({ "provider": provider, "results": outcomes })),
+        Json(json!({
+            "provider": provider,
+            "results": outcomes,
+            "generation": generation,
+        })),
     )
 }
 
@@ -756,20 +999,33 @@ pub async fn sync_providers(
             Json(json!({"error": "http client unavailable"})),
         );
     };
-    let outcomes =
-        crate::provider_sync::sync_all(db, registry, state.crypto.as_deref(), &http).await;
+    let outcomes: Vec<std::sync::Arc<crate::provider_sync::SyncOutcome>> =
+        match state.sync_coordinator.as_ref() {
+            Some(coordinator) => {
+                coordinator
+                    .measure_all(db, registry, state.crypto.as_deref(), &http)
+                    .await
+            }
+            None => crate::provider_sync::sync_all(db, registry, state.crypto.as_deref(), &http)
+                .await
+                .into_iter()
+                .map(std::sync::Arc::new)
+                .collect(),
+        };
     let measured = outcomes.len();
     let models: usize = outcomes.iter().map(|outcome| outcome.catalog.len()).sum();
     let with_quota = outcomes
         .iter()
         .filter(|outcome| outcome.quota.is_some())
         .count();
+    let generation = publish_catalog_snapshot(&state);
     (
         StatusCode::OK,
         Json(json!({
             "measured": measured,
             "models": models,
             "quota_readings": with_quota,
+            "generation": generation,
             "failures": outcomes
                 .iter()
                 .filter_map(|outcome| outcome.error.as_ref().map(|error| json!({
@@ -885,6 +1141,14 @@ pub async fn create_connection(
             Json(json!({ "error": format!("unknown provider: {provider}") })),
         );
     };
+    if entry.executor.as_deref() == Some("codex") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "codex accounts sign in with OAuth: use POST /api/connections/oauth/codex/start"
+            })),
+        );
+    }
     if !is_key_provider(entry) {
         return (
             StatusCode::BAD_REQUEST,
@@ -943,20 +1207,29 @@ pub async fn create_connection(
         refresh_token: None,
         expires_at: None,
         api_key: stored_key,
+        proxy_url: None,
+        proxy_enabled: true,
         provider_specific_data: None,
     };
 
     let guard = db.connection();
     match repos::upsert_connection(&guard, &row) {
-        Ok(()) => (
-            StatusCode::CREATED,
-            Json(json!({
-                "status": "ok",
-                "id": row.id,
-                "provider": row.provider,
-                "restart_required": row.is_active,
-            })),
-        ),
+        Ok(()) => {
+            if row.is_active {
+                trigger_measurement(&state, row.provider.clone(), Some(row.id.clone()));
+            } else if let Some(coordinator) = state.sync_coordinator.as_ref() {
+                coordinator.invalidate_credential(&row.provider, Some(&row.id));
+            }
+            (
+                StatusCode::CREATED,
+                Json(json!({
+                    "status": "ok",
+                    "id": row.id,
+                    "provider": row.provider,
+                    "restart_required": row.is_active,
+                })),
+            )
+        }
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": error.to_string() })),
@@ -983,6 +1256,74 @@ fn encrypt_secret(data_dir: Option<&StdPath>, plaintext: &str) -> Result<String,
         );
     };
     Ok(crypto.encrypt(plaintext))
+}
+
+/// What an operator may see about a proxy URL: no userinfo, no full URL.
+///
+/// The URL never leaves the gateway in a response — a console log or a
+/// screenshot of the dashboard would otherwise leak proxy credentials.
+pub(crate) fn masked_proxy_summary(url: &str) -> Value {
+    let (scheme, authority) = url
+        .split_once("://")
+        .map(|(scheme, rest)| (scheme.to_ascii_lowercase(), rest))
+        .unwrap_or_else(|| (String::new(), url));
+    let (userinfo, host_port) = match authority.rsplit_once('@') {
+        Some((userinfo, host_port)) => (Some(userinfo), host_port),
+        None => (None, authority),
+    };
+    let (host, port) = split_host_port(host_port);
+    json!({
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "has_auth": userinfo.is_some_and(|value| !value.is_empty()),
+    })
+}
+
+/// Split a proxy authority into host and port, keeping IPv6 literals whole.
+fn split_host_port(host_port: &str) -> (String, Option<u16>) {
+    let host_port = host_port.split('/').next().unwrap_or(host_port);
+    if let Some(rest) = host_port.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok());
+        return (format!("[{host}]"), port);
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) if port.chars().all(|digit| digit.is_ascii_digit()) => {
+            (host.to_string(), port.parse::<u16>().ok())
+        }
+        _ => (host_port.to_string(), None),
+    }
+}
+
+/// The masked proxy summary already stored on the row, if any.
+fn proxy_summary_from_sidecar(raw: Option<&str>) -> Value {
+    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|data| data.get("proxy_summary").cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// Store or drop the masked proxy summary inside provider_specific_data.
+///
+/// The sidecar holds no secret, so the admin list can render proxy state
+/// without decrypting anything.
+fn merge_proxy_summary(existing: Option<&str>, summary: Option<Value>) -> String {
+    let mut data = existing
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    match summary {
+        Some(summary) => data["proxy_summary"] = summary,
+        None => {
+            if let Some(object) = data.as_object_mut() {
+                object.remove("proxy_summary");
+            }
+        }
+    }
+    data.to_string()
 }
 
 /// A UUID v4 row id for a new connection.
@@ -1282,6 +1623,115 @@ pub async fn usage(
     }))
 }
 
+/// List published benchmark observations; unknown scores remain JSON null.
+pub async fn intelligence_models(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> Json<Value> {
+    let now = crate::now_unix();
+    let snapshot = state.intelligence.snapshot();
+    let rows: Vec<_> = snapshot
+        .observations()
+        .map(|observation| {
+            json!({
+                "provider": observation.provider,
+                "model_id": observation.model_id,
+                "dimension": observation.dimension,
+                "score": observation.score,
+                "band": null,
+                "freshness": observation.freshness(now),
+                "source": observation.source,
+                "source_url": observation.source_url,
+                "as_of": observation.as_of,
+                "confidence": observation.confidence,
+                "time_per_task_min": observation.time_per_task_min,
+            })
+        })
+        .collect();
+    Json(json!({"models": rows}))
+}
+
+/// Publish a fresh immutable snapshot after an offline import; no DB writes.
+pub async fn reload_intelligence(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> (StatusCode, Json<Value>) {
+    let Some(db) = state.db.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "intelligence storage unavailable"})),
+        );
+    };
+    match tokio::task::spawn_blocking(move || state.intelligence.reload(&db)).await {
+        Ok(Ok(snapshot)) => (
+            StatusCode::OK,
+            Json(json!({"observations": snapshot.observations().count()})),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "intelligence reload failed"})),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSeriesQuery {
+    days: u32,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+fn usage_series_filter(value: Option<&str>, max: usize) -> bool {
+    value.is_none_or(|value| {
+        !value.is_empty()
+            && value.len() <= max
+            && value.trim() == value
+            && !value.chars().any(char::is_control)
+    })
+}
+
+/// One rolling UTC history window for the operator dashboard.
+pub async fn usage_series(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    Query(query): Query<UsageSeriesQuery>,
+) -> Result<Json<heterion_router_db::usage_series::Series>, (StatusCode, Json<Value>)> {
+    if !matches!(query.days, 1 | 7 | 30 | 90)
+        || !usage_series_filter(query.provider.as_deref(), 128)
+        || !usage_series_filter(query.model.as_deref(), 512)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid usage series filter"})),
+        ));
+    }
+    let Some(db) = state.db.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "usage storage unavailable"})),
+        ));
+    };
+    let to = crate::provider_sync::unix_now().min(i64::MAX as u64) as i64;
+    let result = tokio::task::spawn_blocking(move || {
+        heterion_router_db::usage_series::read(
+            &db.connection(),
+            query.days,
+            to,
+            query.provider.as_deref(),
+            query.model.as_deref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(series)) => Ok(Json(series)),
+        _ => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "usage series unavailable"})),
+        )),
+    }
+}
+
 /// `GET /api/logs?limit=50` — recent calls, newest first.
 pub async fn logs(
     State(state): State<AppState>,
@@ -1467,6 +1917,12 @@ pub struct UpdateConnectionBody {
     pub name: Option<String>,
     pub is_active: Option<bool>,
     pub priority: Option<i64>,
+    /// Full proxy URL to pin this account to; encrypted before storage.
+    pub proxy_url: Option<String>,
+    /// Remove the stored proxy so the row goes direct again.
+    pub clear_proxy: Option<bool>,
+    /// Toggle the stored proxy without deleting it.
+    pub proxy_enabled: Option<bool>,
 }
 
 /// A SQLite unique-constraint failure (duplicate combo name on rename).
@@ -1598,7 +2054,26 @@ pub async fn update_connection(
     Path(id): Path<String>,
     JsonBody(body): crate::JsonBody<UpdateConnectionBody>,
 ) -> impl IntoResponse {
-    if body.name.is_none() && body.is_active.is_none() && body.priority.is_none() {
+    let clear_proxy = body.clear_proxy.unwrap_or(false);
+    let proxy_url = body
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    if clear_proxy && proxy_url.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "send either proxy_url or clear_proxy, not both" })),
+        );
+    }
+    if body.name.is_none()
+        && body.is_active.is_none()
+        && body.priority.is_none()
+        && proxy_url.is_none()
+        && !clear_proxy
+        && body.proxy_enabled.is_none()
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "no fields to update" })),
@@ -1610,19 +2085,54 @@ pub async fn update_connection(
             Json(json!({ "error": "database not configured" })),
         );
     };
+    // The proxy URL is a secret like a token: encrypt before it reaches the
+    // row, and refuse the write (never downgrade to plaintext) when no storage
+    // key is configured.
+    let stored_proxy = match &proxy_url {
+        Some(url) => match encrypt_secret(state.data_dir.as_deref(), url) {
+            Ok(encrypted) => Some(encrypted),
+            Err(error) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": error })),
+                );
+            }
+        },
+        None => None,
+    };
+    let summary = proxy_url.as_deref().map(masked_proxy_summary);
     let guard = db.connection();
-    let previously_active = repos::get_connection(&guard, &id)
-        .ok()
-        .flatten()
-        .map(|row| row.is_active);
+    let current = repos::get_connection(&guard, &id).ok().flatten();
+    let previously_active = current.as_ref().map(|row| row.is_active);
+    let sidecar = if clear_proxy || summary.is_some() {
+        Some(merge_proxy_summary(
+            current
+                .as_ref()
+                .and_then(|row| row.provider_specific_data.as_deref()),
+            summary,
+        ))
+    } else {
+        None
+    };
+    let proxy_changed = clear_proxy || proxy_url.is_some() || body.proxy_enabled.is_some();
     let patch = repos::ConnectionMetaPatch {
         name: body.name,
         is_active: body.is_active,
         priority: body.priority,
+        proxy_url: stored_proxy,
+        clear_proxy,
+        proxy_enabled: body.proxy_enabled,
+        provider_specific_data: sidecar,
     };
     match repos::update_connection_meta(&guard, &id, &patch) {
         Ok(Some(row)) => {
-            let restart_required = previously_active.is_some_and(|active| active != row.is_active);
+            let restart_required =
+                previously_active.is_some_and(|active| active != row.is_active) || proxy_changed;
+            if row.is_active {
+                trigger_measurement(&state, row.provider.clone(), Some(row.id.clone()));
+            } else if let Some(coordinator) = state.sync_coordinator.as_ref() {
+                coordinator.invalidate_credential(&row.provider, Some(&row.id));
+            }
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1645,6 +2155,160 @@ pub async fn update_connection(
     }
 }
 
+/// Body of POST /api/connections/oauth/codex/start.
+#[derive(Debug, Deserialize)]
+pub struct StartCodexLoginBody {
+    /// browser (default) or device_code.
+    pub method: Option<String>,
+    /// Operator label; the email is used when omitted.
+    pub name: Option<String>,
+    /// Pinned egress for this account, used for the token exchange too.
+    pub proxy_url: Option<String>,
+}
+
+fn login_error_response(error: crate::codex_login::LoginError) -> (StatusCode, Json<Value>) {
+    use crate::codex_login::LoginError;
+    match error {
+        LoginError::Busy => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "another Codex login is already pending" })),
+        ),
+        LoginError::PortsBusy(reason) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("Codex OAuth callback port is already in use: {reason}")
+            })),
+        ),
+        LoginError::Config(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": reason })),
+        ),
+        LoginError::Upstream(reason) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": reason }))),
+    }
+}
+
+/// `POST /api/connections/oauth/codex/start` — begin a browser or device login.
+pub async fn start_codex_login(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    JsonBody(body): crate::JsonBody<StartCodexLoginBody>,
+) -> impl IntoResponse {
+    let Some(manager) = state.codex_logins.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Codex login is not configured" })),
+        );
+    };
+    let proxy_url = body
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string);
+    let method = body
+        .method
+        .as_deref()
+        .map(str::trim)
+        .filter(|method| !method.is_empty())
+        .unwrap_or("browser")
+        .to_string();
+    let name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let start = match method.as_str() {
+        "browser" => manager.start_browser(name, proxy_url).await,
+        "device_code" | "device" => manager.start_device(name, proxy_url).await,
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("unknown login method: {other}") })),
+            );
+        }
+    };
+    match start {
+        Ok(start) => (
+            StatusCode::OK,
+            Json(json!({
+                "login_id": start.login_id,
+                "method": start.method,
+                "auth_url": start.auth_url,
+                "user_code": start.user_code,
+                "verification_uri": start.verification_uri,
+                "expires_at": start.expires_at,
+            })),
+        ),
+        Err(error) => login_error_response(error),
+    }
+}
+
+/// `GET /api/connections/oauth/codex/{login_id}` — pending/connected/failed.
+pub async fn codex_login_status(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    Path(login_id): Path<String>,
+) -> impl IntoResponse {
+    let Some(manager) = state.codex_logins.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Codex login is not configured" })),
+        );
+    };
+    match manager.status(&login_id).await {
+        Some(snapshot) => (
+            StatusCode::OK,
+            Json(json!({
+                "login_id": snapshot.login_id,
+                "method": snapshot.method,
+                "state": snapshot.state,
+                "connection_id": snapshot.connection_id,
+                "email": snapshot.email,
+                "plan_type": snapshot.plan_type,
+                "error": snapshot.error,
+                "expires_at": snapshot.expires_at,
+                // Backends are built once at startup, so a freshly connected
+                // account starts serving only after a restart.
+                "restart_required": snapshot.state == "connected",
+            })),
+        ),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "login not found" })),
+        ),
+    }
+}
+
+/// `POST /api/connections/oauth/codex/{login_id}/cancel` — stop a pending login.
+pub async fn cancel_codex_login(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    Path(login_id): Path<String>,
+) -> impl IntoResponse {
+    let Some(manager) = state.codex_logins.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "Codex login is not configured" })),
+        );
+    };
+    if manager.cancel(&login_id).await {
+        (
+            StatusCode::OK,
+            Json(json!({ "status": "cancelled", "login_id": login_id })),
+        )
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "login not found" })),
+        )
+    }
+}
+
+#[cfg(test)]
+#[path = "normal_admin_races.rs"]
+pub(crate) mod normal_admin_races;
+
 #[cfg(test)]
 mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -1659,6 +2323,25 @@ mod tests {
     use crate::auth::ManageAuthenticated;
     use crate::backend::EchoBackend;
     use heterion_router_providers::ProviderRegistry;
+
+    #[test]
+    fn provider_probe_expires_without_changing_history() {
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        let state = AppState::with_db(Arc::new(EchoBackend), db.clone());
+        db.connection()
+            .execute_batch(
+                "INSERT INTO provider_probes(provider,url,status,reason,body_excerpt,probed_at)
+             VALUES ('codex','',401,'needs_key','',datetime('now'))",
+            )
+            .unwrap();
+        assert!(provider_probe_state(&state).0.contains_key("codex"));
+        db.connection()
+            .execute_batch("UPDATE provider_probes SET probed_at = datetime('now','-25 hours')")
+            .unwrap();
+        assert!(!provider_probe_state(&state).0.contains_key("codex"));
+        assert!(repos::get_provider_probe(&db.connection(), "codex").is_some());
+    }
 
     /// Counts live bytes allocated by the *current thread* while armed, so a
     /// test can prove a handler did not pull a whole file into memory. Only
@@ -2142,6 +2825,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_catalog_projects_authoritative_support_and_freshness() {
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        db.connection().execute(
+            "INSERT INTO provider_catalog (provider, connection_id, model_id, context_length, fetched_at, misses, stale_at, admitted, observed_unix, first_seen_unix) VALUES ('p', 'c', 'm', 32768, '2026-12-10 12:00:00', 0, NULL, 0, 1796904000, 1796817600), ('p', 'c', 'old', NULL, '2026-12-01 12:00:00', 2, '2026-12-10 12:00:00', 1, 1796126400, 1795000000)", [],
+        ).unwrap();
+        let state = AppState::with_db(Arc::new(EchoBackend), db);
+        let body = body_of(
+            provider_catalog(State(state), ManageAuthenticated)
+                .await
+                .into_response(),
+        )
+        .await;
+        let models = body["providers"][0]["models"].as_array().unwrap();
+        let fresh = models.iter().find(|row| row["id"] == "m").unwrap();
+        assert_eq!(fresh["context_length"], 32768);
+        assert_eq!(fresh["connection_id"], "c");
+        assert_eq!(fresh["support"], "supported");
+        assert_eq!(fresh["freshness"], "fresh");
+        assert_eq!(fresh["stale"], false);
+        assert_eq!(fresh["source"], Value::Null);
+        assert_eq!(fresh["as_of"], "2026-12-10 12:00:00");
+        assert_eq!(fresh["last_seen"], 1796904000);
+        assert_eq!(fresh["stale_at"], Value::Null);
+        assert_eq!(fresh["admitted"], false);
+        assert_eq!(fresh["admission"], "excluded_from_auto");
+        let stale = models.iter().find(|row| row["id"] == "old").unwrap();
+        assert_eq!(stale["freshness"], "stale");
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["support"], "supported");
+        assert_eq!(stale["last_seen"], 1796126400);
+        assert_eq!(stale["stale_at"], "2026-12-10 12:00:00");
+        assert_eq!(stale["misses"], 2);
+        assert_eq!(stale["reason"], "two_consecutive_misses");
+    }
+
     /// Exa Search speaks its own protocol (`executor: "exa"`), so it carries
     /// no modelled wire format — but the gateway does build a backend for it
     /// (ADR-019), and a key stored in `provider_connections` is exactly what
@@ -2387,5 +3107,195 @@ mod tests {
         assert_eq!(provider_label("open-router"), "Open Router");
         assert_eq!(provider_label("anthropic"), "Anthropic");
         assert_eq!(provider_label(""), "");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_quota_lists_every_connection_without_leaking_details() {
+        use crate::account_quota::{QuotaCache, Reading};
+
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        let now = crate::now_unix();
+        let stale_checked_at = now.saturating_sub(700);
+        let connection = |id: &str,
+                          provider: &str,
+                          auth_type: &str,
+                          is_active: bool,
+                          credential: Option<&str>| {
+            let (access_token, api_key) = if auth_type == "oauth" {
+                (credential.map(str::to_string), None)
+            } else {
+                (None, credential.map(str::to_string))
+            };
+            repos::ConnectionRow {
+                id: id.to_string(),
+                provider: provider.to_string(),
+                auth_type: Some(auth_type.to_string()),
+                name: Some(format!("Private {id}")),
+                email: Some(format!("{id}@private.invalid")),
+                priority: 10,
+                is_active,
+                access_token,
+                refresh_token: None,
+                expires_at: None,
+                api_key,
+                proxy_url: None,
+                proxy_enabled: true,
+                provider_specific_data: None,
+            }
+        };
+        let rows = [
+            connection(
+                "codex-fresh",
+                "codex",
+                "oauth",
+                true,
+                Some("enc:v1:oauth-secret-token-fresh"),
+            ),
+            connection(
+                "codex-stale",
+                "codex",
+                "oauth",
+                true,
+                Some("enc:v1:oauth-secret-token-stale"),
+            ),
+            connection(
+                "codex-unknown",
+                "codex",
+                "oauth",
+                true,
+                Some("enc:v1:oauth-secret-token-unknown"),
+            ),
+            connection(
+                "codex-disabled",
+                "codex",
+                "oauth",
+                false,
+                Some("enc:v1:oauth-secret-token-disabled"),
+            ),
+            connection("codex-needs-key", "codex", "oauth", true, None),
+            connection(
+                "openai-unsupported",
+                "openai",
+                "apikey",
+                true,
+                Some("sk-live-very-secret-key"),
+            ),
+        ];
+        {
+            let guard = db.connection();
+            for row in &rows {
+                repos::upsert_connection(&guard, row).unwrap();
+            }
+        }
+
+        let cache = QuotaCache::default();
+        cache.put(
+            "codex-fresh",
+            Reading {
+                weekly_remaining_pct: Some(23.5),
+                short_remaining_pct: Some(75.0),
+                weekly_reset_at: Some(now + 500_000),
+                short_reset_at: Some(now + 1_000),
+                checked_at: now,
+            },
+        );
+        cache.put(
+            "codex-stale",
+            Reading {
+                weekly_remaining_pct: Some(90.0),
+                short_remaining_pct: Some(10.0),
+                weekly_reset_at: Some(now + 400_000),
+                short_reset_at: Some(now + 2_000),
+                checked_at: stale_checked_at,
+            },
+        );
+        let state = AppState::with_db(Arc::new(EchoBackend), db).with_account_quota(cache);
+
+        let response = account_quota(State(state), ManageAuthenticated)
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_of(response).await;
+        assert_eq!(body["connection_error"], Value::Null);
+
+        let accounts = body["accounts"].as_array().expect("accounts array");
+        assert_eq!(
+            accounts.len(),
+            rows.len(),
+            "every connection is listed: {body}"
+        );
+        let find = |id: &str| {
+            accounts
+                .iter()
+                .find(|account| account["connection_id"] == id)
+                .unwrap_or_else(|| panic!("missing account {id}: {body}"))
+        };
+
+        let fresh = find("codex-fresh");
+        assert_eq!(fresh["provider"], "codex");
+        assert_eq!(fresh["is_active"], true);
+        assert_eq!(fresh["status"], "fresh");
+        assert_eq!(fresh["reading"]["weekly_remaining_pct"], json!(23.5));
+        assert_eq!(fresh["reading"]["short_remaining_pct"], json!(75.0));
+        assert_eq!(fresh["reading"]["weekly_reset_at"], json!(now + 500_000));
+        assert_eq!(fresh["reading"]["short_reset_at"], json!(now + 1_000));
+        assert_eq!(fresh["reading"]["checked_at"], json!(now));
+
+        let stale = find("codex-stale");
+        assert_eq!(stale["status"], "stale");
+        assert_eq!(stale["reading"]["weekly_remaining_pct"], json!(90.0));
+        assert_eq!(stale["reading"]["short_remaining_pct"], json!(10.0));
+        assert_eq!(stale["reading"]["checked_at"], json!(stale_checked_at));
+
+        let unknown = find("codex-unknown");
+        assert_eq!(unknown["status"], "unknown");
+        assert_eq!(unknown["reading"], Value::Null);
+        assert_eq!(unknown["provider"], "codex");
+        assert_eq!(unknown["is_active"], true);
+
+        let unsupported = find("openai-unsupported");
+        assert_eq!(unsupported["status"], "unsupported");
+        assert_eq!(unsupported["reading"], Value::Null);
+        assert_eq!(unsupported["provider"], "openai");
+
+        let disabled = find("codex-disabled");
+        assert_eq!(disabled["status"], "disabled");
+        assert_eq!(disabled["is_active"], false);
+        assert_eq!(disabled["reading"], Value::Null);
+
+        let needs_key = find("codex-needs-key");
+        assert_eq!(needs_key["status"], "needs_key");
+        assert_eq!(needs_key["reading"], Value::Null);
+
+        for account in accounts {
+            let mut fields: Vec<&str> = account
+                .as_object()
+                .expect("account object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            fields.sort_unstable();
+            assert_eq!(
+                fields,
+                [
+                    "connection_id",
+                    "is_active",
+                    "provider",
+                    "reading",
+                    "status"
+                ],
+                "no names, emails or secrets may be exposed: {account}"
+            );
+        }
+        let text = body.to_string();
+        for secret in [
+            "Private ",
+            "@private.invalid",
+            "oauth-secret-token",
+            "sk-live-very-secret-key",
+        ] {
+            assert!(!text.contains(secret), "leaked {secret}: {body}");
+        }
     }
 }
