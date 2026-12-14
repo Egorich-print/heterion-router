@@ -142,8 +142,37 @@ pub struct AppShell {
     _tab_navigation: Subscription,
 }
 
-/// Paired paths form the H mark at both entry points.
+/// The 12×12 cell matrix of the application mark, copied from the small
+/// master (`desktop/gpui/packaging/icon-src/icon-small.svg`, the macOS icon
+/// for sizes up to 64 px). `#` is a white cell, `.` is the dark plate.
+const BRAND_CELLS: [&str; 12] = [
+    "###......###",
+    "###......###",
+    "###......###",
+    "###..#######",
+    "###..#######",
+    "###..##..###",
+    "###..##..###",
+    "#######..###",
+    "#######..###",
+    "###......###",
+    "###......###",
+    "###......###",
+];
+
+/// The dot-matrix H mark at both entry points.
 fn brand() -> impl IntoElement {
+    let mark = div().flex().flex_col().children(BRAND_CELLS.map(|row| {
+        div().flex().children(row.chars().map(|cell| {
+            let filled = cell == '#';
+            let cell = div().size(px(2.));
+            if filled {
+                cell.bg(theme::paper())
+            } else {
+                cell
+            }
+        }))
+    }));
     div()
         .flex()
         .items_center()
@@ -152,14 +181,14 @@ fn brand() -> impl IntoElement {
             div()
                 .size(px(28.))
                 .flex_none()
-                .rounded(px(theme::RADIUS_SM))
-                .bg(theme::paper())
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme::rule())
+                .bg(theme::bg())
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().w(px(4.)).h(px(16.)).rounded(px(1.)).bg(theme::bg()))
-                .child(div().w(px(6.)).h(px(4.)).bg(theme::bg()))
-                .child(div().w(px(4.)).h(px(16.)).rounded(px(1.)).bg(theme::bg())),
+                .child(mark),
         )
         .child(
             div()
