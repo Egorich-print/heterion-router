@@ -19,23 +19,23 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Font, FontFeatures, FontStyle, FontWeight,
     GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Pixels, Point,
     Render, ShapedLine, SharedString, StyledText, TextRun, UTF16Selection, UnderlineStyle, Window,
-    div, point, px, size,
+    div, point, px, rems, size,
 };
 
 use crate::theme;
 
 /// The font size of the text, in pixels.
-const FONT_SIZE: f32 = 13.0;
+const FONT_SIZE_REM: f32 = 14.0 / 16.0;
 /// The height of one line of text, in pixels.
-const LINE_HEIGHT: f32 = 18.0;
+const LINE_HEIGHT_REM: f32 = 20.0 / 16.0;
 /// The system font. The field pins it, so measuring and painting agree.
 const FONT_FAMILY: &str = ".SystemUIFont";
 /// The width of the caret, in pixels.
 const CARET_WIDTH: f32 = 2.0;
 /// The horizontal padding of the field, in pixels.
-const PADDING_X: f32 = 9.0;
+const PADDING_X: f32 = 8.0;
 /// The height of the field, in pixels.
-const FIELD_HEIGHT: f32 = 34.0;
+const FIELD_HEIGHT_REM: f32 = 2.0;
 /// The character a masked field shows instead of the value.
 const MASK: char = '\u{2022}';
 
@@ -71,7 +71,7 @@ impl TextInput {
         let value = initial.into();
         let cursor = value.len();
         Self {
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_stop(true),
             value,
             placeholder: String::new(),
             password: false,
@@ -666,8 +666,8 @@ impl Render for TextInput {
             .left(px(caret.into()))
             .top_0()
             .w(px(CARET_WIDTH))
-            .h(px(LINE_HEIGHT))
-            .bg(theme::accent());
+            .h(rems(LINE_HEIGHT_REM))
+            .bg(theme::paper());
 
         // The placeholder sits where the value would be; the caret only shows
         // while the field has the focus.
@@ -700,14 +700,17 @@ impl Render for TextInput {
             )))
             .flex()
             .items_center()
-            .h(px(FIELD_HEIGHT))
+            .h(rems(FIELD_HEIGHT_REM))
             .px(px(PADDING_X))
             .rounded(px(theme::RADIUS_SM))
             .border_1()
-            .border_color(if enabled && focused {
-                theme::accent()
+            .border_color(if enabled {
+                theme::control()
             } else {
-                theme::border()
+                theme::rule()
+            })
+            .when(enabled && focused, |field| {
+                field.shadow(theme::focus_ring())
             })
             .bg(if enabled {
                 theme::panel()
@@ -715,8 +718,8 @@ impl Render for TextInput {
                 theme::panel_2()
             })
             .overflow_hidden()
-            .text_size(px(FONT_SIZE))
-            .line_height(px(LINE_HEIGHT))
+            .text_size(rems(FONT_SIZE_REM))
+            .line_height(rems(LINE_HEIGHT_REM))
             .font(text_font())
             .text_color(if enabled {
                 theme::text()
@@ -724,8 +727,7 @@ impl Render for TextInput {
                 theme::muted()
             })
             .whitespace_nowrap()
-            .track_focus(&self.focus)
-            .tab_stop(true)
+            .when(enabled, |field| field.track_focus(&self.focus))
             .cursor(if enabled {
                 CursorStyle::IBeam
             } else {
@@ -769,10 +771,12 @@ fn measure(display: &str, window: &Window) -> Metrics {
         underline: None,
         strikethrough: None,
     };
-    let line =
-        window
-            .text_system()
-            .shape_line(SharedString::new(display), px(FONT_SIZE), &[run], None);
+    let line = window.text_system().shape_line(
+        SharedString::new(display),
+        rems(FONT_SIZE_REM).to_pixels(window.rem_size()),
+        &[run],
+        None,
+    );
     Metrics { line }
 }
 

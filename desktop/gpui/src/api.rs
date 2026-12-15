@@ -455,6 +455,14 @@ pub struct Connection {
     pub servable: bool,
 }
 
+/// `GET /api/connections/oauth/providers` — provider ids that support OAuth.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct OAuthProviders {
+    /// Registry provider ids with an OAuth login flow.
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub providers: Vec<String>,
+}
+
 /// `GET /api/keys` — every API key, secrets masked to their prefix.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct KeysResponse {
@@ -581,6 +589,98 @@ pub struct UsageBucket {
     /// Output tokens in this bucket.
     #[serde(default)]
     pub tokens_output: i64,
+}
+
+/// UTC Unix seconds; from inclusive, to exclusive. Bucket size is in seconds.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeries {
+    pub from: i64,
+    pub to: i64,
+    pub as_of: i64,
+    pub bucket: u32,
+    pub points: Vec<UsageSeriesPoint>,
+    pub totals: UsageSeriesTotals,
+    pub by_provider: Vec<UsageSeriesBreakdown>,
+    pub by_model: Vec<UsageSeriesBreakdown>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesPoint {
+    pub start: i64,
+    pub end: i64,
+    pub requests: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesTotals {
+    pub requests: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub latency: UsageSeriesLatency,
+    pub coverage: UsageSeriesCoverage,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesLatency {
+    pub p50_ms: Option<u64>,
+    pub p95_ms: Option<u64>,
+    pub samples: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesCoverage {
+    pub input_tokens: UsageFieldCoverage,
+    pub output_tokens: UsageFieldCoverage,
+    pub cache_read_tokens: UsageFieldCoverage,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageFieldCoverage {
+    pub reported: u64,
+    pub estimated: u64,
+    pub historical: u64,
+    pub unknown: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UsageSeriesBreakdown {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub other: bool,
+    pub requests: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+}
+
+pub fn usage_series_path(days: u32, provider: Option<&str>, model: Option<&str>) -> String {
+    let mut path = format!("/api/usage/series?days={days}");
+    for (name, value) in [("provider", provider), ("model", model)] {
+        if let Some(value) = value {
+            use std::fmt::Write as _;
+            path.push('&');
+            path.push_str(name);
+            path.push('=');
+            for b in value.bytes() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                    path.push(char::from(b));
+                } else {
+                    let _ = write!(path, "%{b:02X}");
+                }
+            }
+        }
+    }
+    path
 }
 
 /// `GET /api/logs` — recent calls, newest first.
@@ -735,6 +835,57 @@ pub struct QuotaReading {
     pub stale: bool,
 }
 
+/// `GET /api/accounts/quota` — per-account quota readings and reset windows.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AccountQuotas {
+    /// One row per account connection.
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub accounts: Vec<AccountQuota>,
+    /// Set when the accounts could not be read at all.
+    #[serde(default)]
+    pub connection_error: Option<String>,
+}
+
+/// One account connection and its latest quota reading.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct AccountQuota {
+    /// Stable connection id.
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub connection_id: String,
+    /// Provider id.
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub provider: String,
+    /// Whether the connection is active.
+    #[serde(default)]
+    pub is_active: bool,
+    /// Quota state reported for the account.
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub status: String,
+    /// The latest reading, when one was measured.
+    #[serde(default)]
+    pub reading: Option<QuotaReadingAccount>,
+}
+
+/// The quota snapshot of one account: weekly and short (5-hour) windows.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct QuotaReadingAccount {
+    /// Remaining share of the weekly window, in percent.
+    #[serde(default)]
+    pub weekly_remaining_pct: Option<f64>,
+    /// Remaining share of the short window, in percent.
+    #[serde(default)]
+    pub short_remaining_pct: Option<f64>,
+    /// Unix timestamp when the weekly window resets.
+    #[serde(default)]
+    pub weekly_reset_at: Option<u64>,
+    /// Unix timestamp when the short window resets.
+    #[serde(default)]
+    pub short_reset_at: Option<u64>,
+    /// Unix timestamp when the reading was checked.
+    #[serde(default)]
+    pub checked_at: u64,
+}
+
 /// `GET /api/providers/catalog` — the models the platforms serve today.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct CatalogResponse {
@@ -770,6 +921,18 @@ pub struct CatalogModel {
     /// The connection the catalogue was fetched with.
     #[serde(default)]
     pub connection_id: String,
+    /// When this model was last recorded (per-model time, not the provider's).
+    #[serde(default)]
+    pub as_of: Option<String>,
+    /// Gateway freshness: `fresh`, `stale` or `unknown`.
+    #[serde(default)]
+    pub freshness: String,
+    /// When the gateway marked this model stale.
+    #[serde(default)]
+    pub stale_at: Option<String>,
+    /// Optional explicit stale flag carried by some payloads.
+    #[serde(default)]
+    pub stale: Option<bool>,
 }
 
 /// Body of `POST /api/keys`.
@@ -1030,6 +1193,90 @@ mod tests {
         let usage: Usage = serde_json::from_str(r#"{"requests":0}"#).expect("usage");
         assert_eq!(usage.requests, 0);
         assert!(usage.latency.p50_ms.is_none());
+    }
+
+    #[test]
+    fn account_quotas_tolerate_null_and_empty_payloads() {
+        let empty: AccountQuotas =
+            serde_json::from_str(r#"{"accounts":[],"connection_error":null}"#)
+                .expect("empty quotas");
+        assert!(empty.accounts.is_empty());
+        assert!(empty.connection_error.is_none());
+
+        let nulls: AccountQuotas =
+            serde_json::from_str(r#"{"accounts":null}"#).expect("null accounts");
+        assert!(nulls.accounts.is_empty());
+
+        let missing: AccountQuotas = serde_json::from_str(r#"{}"#).expect("missing fields");
+        assert!(missing.accounts.is_empty());
+        assert!(missing.connection_error.is_none());
+
+        let failed: AccountQuotas =
+            serde_json::from_str(r#"{"accounts":[],"connection_error":"connections unavailable"}"#)
+                .expect("connection error");
+        assert_eq!(
+            failed.connection_error.as_deref(),
+            Some("connections unavailable")
+        );
+
+        let payload = r#"{
+            "accounts": [
+                {
+                    "connection_id": "conn-1",
+                    "provider": "codex",
+                    "is_active": true,
+                    "status": "ok",
+                    "reading": null
+                },
+                {
+                    "connection_id": "conn-2",
+                    "provider": "codex",
+                    "is_active": false,
+                    "status": "ok",
+                    "reading": {
+                        "weekly_remaining_pct": null,
+                        "short_remaining_pct": 37.5,
+                        "weekly_reset_at": null,
+                        "short_reset_at": 1760000000,
+                        "checked_at": 1759996400
+                    }
+                }
+            ],
+            "connection_error": null
+        }"#;
+        let quotas: AccountQuotas = serde_json::from_str(payload).expect("quotas payload");
+        assert_eq!(quotas.accounts.len(), 2);
+        assert!(quotas.connection_error.is_none());
+        assert_eq!(quotas.accounts[0].connection_id, "conn-1");
+        assert_eq!(quotas.accounts[0].provider, "codex");
+        assert!(quotas.accounts[0].is_active);
+        assert_eq!(quotas.accounts[0].status, "ok");
+        assert!(quotas.accounts[0].reading.is_none());
+        let reading = quotas.accounts[1].reading.as_ref().expect("reading");
+        assert!(reading.weekly_remaining_pct.is_none());
+        assert_eq!(reading.short_remaining_pct, Some(37.5));
+        assert!(reading.weekly_reset_at.is_none());
+        assert_eq!(reading.short_reset_at, Some(1_760_000_000));
+        assert_eq!(reading.checked_at, 1_759_996_400);
+        assert!(!quotas.accounts[1].is_active);
+    }
+
+    #[test]
+    fn oauth_providers_tolerate_null_and_empty_payloads() {
+        let empty: OAuthProviders =
+            serde_json::from_str(r#"{"providers":[]}"#).expect("empty providers");
+        assert!(empty.providers.is_empty());
+
+        let nulls: OAuthProviders =
+            serde_json::from_str(r#"{"providers":null}"#).expect("null providers");
+        assert!(nulls.providers.is_empty());
+
+        let providers: OAuthProviders =
+            serde_json::from_str(r#"{"providers":["codex","grok-cli"]}"#)
+                .expect("providers payload");
+        assert_eq!(providers.providers.len(), 2);
+        assert_eq!(providers.providers[0], "codex");
+        assert_eq!(providers.providers[1], "grok-cli");
     }
 
     #[test]

@@ -55,6 +55,23 @@ struct Expectation {
     nested: &'static [(&'static str, &'static str)],
 }
 
+/// Response structs whose shape is covered by the shared JSON fixture test.
+///
+/// `GET /api/usage/series` serializes DB-owned nested `Serialize` DTOs directly;
+/// its handler has no `json!` object for the lightweight source parser below to
+/// inspect. Keep these types explicit here and exercised by the fixture decoder
+/// in `api_client.rs`.
+const FIXTURE_GUARDED: &[&str] = &[
+    "UsageSeries",
+    "UsageSeriesPoint",
+    "UsageSeriesTotals",
+    "UsageSeriesLatency",
+    "UsageSeriesCoverage",
+    "UsageFieldCoverage",
+    "UsageSeriesBreakdown",
+    "QuotaReadingAccount",
+];
+
 /// Every endpoint the shell reads.
 const EXPECTATIONS: &[Expectation] = &[
     Expectation {
@@ -108,6 +125,20 @@ const EXPECTATIONS: &[Expectation] = &[
         handler: "provider_quota",
         response: "QuotaResponse",
         rows: &[("quota reading", "QuotaReading")],
+        nested: &[],
+    },
+    Expectation {
+        file: "admin.rs",
+        handler: "account_quota",
+        response: "AccountQuotas",
+        rows: &[("account quota", "AccountQuota")],
+        nested: &[],
+    },
+    Expectation {
+        file: "provider_oauth.rs",
+        handler: "list_providers",
+        response: "OAuthProviders",
+        rows: &[],
         nested: &[],
     },
     Expectation {
@@ -273,6 +304,7 @@ fn every_response_struct_of_the_client_is_guarded() {
                 .chain(expectation.rows.iter().map(|(_, name)| *name))
                 .chain(expectation.nested.iter().map(|(_, name)| *name))
         })
+        .chain(FIXTURE_GUARDED.iter().copied())
         .collect();
 
     let decoded: BTreeSet<&str> = client

@@ -93,8 +93,44 @@ pub(crate) fn responses_event_handler(
 pub(crate) async fn pump_sse_stream<F>(
     response: reqwest::Response,
     tx: &mpsc::Sender<Result<StreamChunk, GatewayError>>,
+    on_event: F,
+    missing_terminal: MissingTerminal,
+) -> Result<(), GatewayError>
+where
+    F: FnMut(&SseEvent, &Value) -> Result<Vec<Value>, GatewayError>,
+{
+    pump_sse_stream_with(response, tx, on_event, missing_terminal, |error| {
+        GatewayError::Upstream(error.to_string())
+    })
+    .await
+}
+
+/// Same pump for a stream that leaves through a pinned proxy.
+///
+/// A body that dies mid-stream is then an egress failure, not a provider
+/// outage: the router must not open the breaker over it. Everything else
+/// (missing terminal event, malformed frame) still reads as upstream.
+pub(crate) async fn pump_sse_stream_proxied<F>(
+    response: reqwest::Response,
+    tx: &mpsc::Sender<Result<StreamChunk, GatewayError>>,
+    on_event: F,
+    missing_terminal: MissingTerminal,
+) -> Result<(), GatewayError>
+where
+    F: FnMut(&SseEvent, &Value) -> Result<Vec<Value>, GatewayError>,
+{
+    pump_sse_stream_with(response, tx, on_event, missing_terminal, |error| {
+        GatewayError::Egress(error.to_string())
+    })
+    .await
+}
+
+async fn pump_sse_stream_with<F>(
+    response: reqwest::Response,
+    tx: &mpsc::Sender<Result<StreamChunk, GatewayError>>,
     mut on_event: F,
     missing_terminal: MissingTerminal,
+    transport_error: fn(reqwest::Error) -> GatewayError,
 ) -> Result<(), GatewayError>
 where
     F: FnMut(&SseEvent, &Value) -> Result<Vec<Value>, GatewayError>,
@@ -114,7 +150,7 @@ where
         let Some(chunk) = chunk else {
             break;
         };
-        let chunk = chunk.map_err(|error| GatewayError::Upstream(error.to_string()))?;
+        let chunk = chunk.map_err(transport_error)?;
         for event in decoder.push_bytes(&chunk) {
             if event.data.trim() == "[DONE]" {
                 return end_on_done(finish_seen, missing_terminal, tx).await;

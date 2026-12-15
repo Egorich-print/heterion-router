@@ -16,6 +16,7 @@ pub mod db;
 pub mod error;
 pub mod migrate;
 pub mod repos;
+pub mod usage_series;
 
 pub use db::Db;
 pub use error::{DbError, Result};

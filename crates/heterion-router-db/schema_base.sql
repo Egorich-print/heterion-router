@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS provider_connections (
   "group" TEXT,
   max_concurrent INTEGER,
   proxy_enabled INTEGER NOT NULL DEFAULT 1,
+  proxy_url TEXT,
   per_key_proxy_enabled INTEGER NOT NULL DEFAULT 0,
   quota_visible INTEGER NOT NULL DEFAULT 1,
   quota_window_thresholds_json TEXT,

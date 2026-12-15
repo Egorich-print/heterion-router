@@ -5,10 +5,12 @@
 //! Completions shape, so an `openai-responses` upstream just needs a
 //! translation layer in front of [`backend::ChatBackend`] later.
 
+pub mod account_quota;
 pub mod admin;
 pub mod antigravity;
 pub mod apikeys;
 pub mod auth;
+pub mod auto_intelligence;
 pub mod backend;
 pub mod budgets;
 pub mod cache;
@@ -17,6 +19,8 @@ pub mod catalog;
 pub mod claude;
 pub mod claude_endpoint;
 pub mod client_profile;
+pub mod codex;
+pub mod codex_login;
 pub mod combos;
 pub mod context_pruner;
 pub mod continuation;
@@ -25,15 +29,19 @@ pub mod credentials;
 pub mod developer_role;
 pub mod embeddings;
 pub mod exa;
+pub mod free_routes;
 pub mod gemini;
 pub mod grok_cli;
 pub mod guardrails;
 pub mod ids;
 pub mod inspector;
+pub mod intelligence;
+pub mod loop_guard;
 pub mod model_spec;
 pub mod openai;
 pub mod placeholders;
 pub mod provider_caps;
+pub mod provider_oauth;
 pub mod provider_status;
 pub mod provider_sync;
 pub mod quota;
@@ -44,6 +52,8 @@ pub mod responses;
 pub mod restart;
 pub mod routing;
 pub mod spread;
+pub mod sticky;
+pub mod task_class;
 pub mod trust;
 pub mod ui;
 pub mod usage_estimate;
@@ -236,10 +246,19 @@ const HEADER_MODEL_USED: &str = "x-router-model-used";
 pub struct AppState {
     pub(crate) backend: Arc<dyn ChatBackend>,
     pub(crate) db: Option<Arc<Db>>,
+    pub(crate) intelligence: Arc<intelligence::IntelligenceStore>,
     pub(crate) require_auth: bool,
     pub(crate) prices: PriceTable,
     pub(crate) registry: Option<Arc<ProviderRegistry>>,
     pub(crate) backend_names: Vec<String>,
+    /// The live, immutable catalogue snapshot the router plans against.
+    ///
+    /// Shared with the sync pass, so a manual or background measurement
+    /// publishes a new generation without a restart (ADR-034).
+    pub(crate) catalog_state: Option<Arc<catalog::CatalogState>>,
+    /// The shared measurement coordinator: startup, manual sync and the
+    /// background probe loop coalesce through it (ADR-034).
+    pub(crate) sync_coordinator: Option<Arc<provider_sync::SyncCoordinator>>,
     /// The web providers the Camoufox driver has an adapter for.
     pub(crate) web_adapters: Vec<String>,
     pub(crate) data_dir: Option<std::path::PathBuf>,
@@ -264,7 +283,16 @@ pub struct AppState {
     /// with its own credential (the catalogue and the quota are only
     /// visible to a caller that carries the key).
     pub(crate) crypto: Option<Arc<heterion_router_crypto::FieldCrypto>>,
+    /// Pending Codex OAuth logins (one at a time).
+    pub(crate) codex_logins: Option<Arc<codex_login::CodexLoginManager>>,
+    /// Shared per-instance account quota cache: the Codex quota watch
+    /// refreshes it and the admin API reads it.
+    pub account_quota: account_quota::QuotaCache,
 }
+
+/// Alias for the shared gateway state used by route modules such as
+/// `provider_oauth` that build sub-routers over it.
+pub type GatewayState = AppState;
 
 /// Seconds since the unix epoch, or 0 when the clock is unavailable.
 fn now_unix() -> u64 {
@@ -280,10 +308,13 @@ impl AppState {
         Self {
             backend,
             db: None,
+            intelligence: Arc::default(),
             require_auth: false,
             prices: PriceTable::with_defaults(),
             registry: None,
             backend_names: Vec::new(),
+            catalog_state: None,
+            sync_coordinator: None,
             web_adapters: Vec::new(),
             data_dir: None,
             ui_dir: None,
@@ -291,6 +322,8 @@ impl AppState {
             max_body_bytes: heterion_router_config::DEFAULT_MAX_BODY_BYTES,
             router: None,
             crypto: None,
+            codex_logins: None,
+            account_quota: account_quota::QuotaCache::default(),
         }
     }
 
@@ -298,11 +331,16 @@ impl AppState {
     pub fn with_db(backend: Arc<dyn ChatBackend>, db: Arc<Db>) -> Self {
         Self {
             backend,
+            intelligence: Arc::new(intelligence::IntelligenceStore::load(&db)),
             db: Some(db),
             require_auth: false,
             prices: PriceTable::with_defaults(),
             registry: None,
             backend_names: Vec::new(),
+            catalog_state: None,
+            sync_coordinator: Some(Arc::new(
+                provider_sync::SyncCoordinator::new(8).with_dedup_window(0),
+            )),
             web_adapters: Vec::new(),
             data_dir: None,
             ui_dir: None,
@@ -310,7 +348,21 @@ impl AppState {
             max_body_bytes: heterion_router_config::DEFAULT_MAX_BODY_BYTES,
             router: None,
             crypto: None,
+            codex_logins: None,
+            account_quota: account_quota::QuotaCache::default(),
         }
+    }
+
+    /// Attach the shared per-instance account quota cache.
+    pub fn with_account_quota(mut self, cache: account_quota::QuotaCache) -> Self {
+        self.account_quota = cache;
+        self
+    }
+
+    /// Attach the Codex OAuth login manager.
+    pub fn with_codex_logins(mut self, manager: Arc<codex_login::CodexLoginManager>) -> Self {
+        self.codex_logins = Some(manager);
+        self
     }
 
     /// Attach the provider registry and the backend names left after
@@ -325,8 +377,24 @@ impl AppState {
         self
     }
 
+    /// Share the live catalogue snapshot with the sync pass (ADR-034).
+    pub fn with_catalog_state(mut self, state: Arc<catalog::CatalogState>) -> Self {
+        self.catalog_state = Some(state);
+        self
+    }
+
+    /// Share the measurement coordinator with the admin sync (ADR-034).
+    pub fn with_sync_coordinator(
+        mut self,
+        coordinator: Arc<provider_sync::SyncCoordinator>,
+    ) -> Self {
+        self.sync_coordinator = Some(coordinator);
+        self
+    }
+
     /// Attach the router, so the admin API can explain the `auto` plan.
     pub fn with_router(mut self, router: Arc<routing::RoutingBackend>) -> Self {
+        router.attach_intelligence(Arc::clone(&self.intelligence));
         self.router = Some(router);
         self
     }
@@ -336,6 +404,9 @@ impl AppState {
     /// A gateway without a router (tests, the echo backend) has no plan to
     /// explain, and the admin API says so instead of pretending.
     pub fn with_router_opt(mut self, router: Option<Arc<routing::RoutingBackend>>) -> Self {
+        if let Some(router) = router.as_ref() {
+            router.attach_intelligence(Arc::clone(&self.intelligence));
+        }
         self.router = router;
         self
     }
@@ -417,14 +488,31 @@ pub fn build_router_with(state: AppState, cache_layer: cache::CacheLayer) -> Rou
             get(admin::connections).post(admin::create_connection),
         )
         .route("/api/connections/{id}", patch(admin::update_connection))
+        .route(
+            "/api/connections/oauth/codex/start",
+            post(admin::start_codex_login),
+        )
+        .route(
+            "/api/connections/oauth/codex/{login_id}",
+            get(admin::codex_login_status),
+        )
+        .route(
+            "/api/connections/oauth/codex/{login_id}/cancel",
+            post(admin::cancel_codex_login),
+        )
         .route("/api/providers", get(admin::providers))
         .route("/api/providers/{id}/probe", post(admin::probe_provider))
         .route("/api/providers/catalog", get(admin::provider_catalog))
         .route("/api/providers/quota", get(admin::provider_quota))
+        .route("/api/accounts/quota", get(admin::account_quota))
         .route("/api/providers/sync", post(admin::sync_providers))
         .route("/api/providers/{id}/sync", post(admin::sync_provider))
         .route("/api/routing/plan", get(admin::routing_plan))
+        .route("/api/router/sticky/reset", post(admin::reset_sticky))
         .route("/api/usage", get(admin::usage))
+        .route("/api/usage/series", get(admin::usage_series))
+        .route("/api/intelligence/models", get(admin::intelligence_models))
+        .route("/api/intelligence/reload", post(admin::reload_intelligence))
         .route("/api/logs", get(admin::logs))
         .route("/api/logs/app", get(admin::logs_app))
         .route("/api/keys", get(admin::keys).post(admin::create_key))
@@ -455,6 +543,9 @@ pub fn build_router_with(state: AppState, cache_layer: cache::CacheLayer) -> Rou
             "/v1/messages/count_tokens",
             post(claude_endpoint::count_tokens),
         )
+        // OAuth account flows share the same protected admin surface and
+        // state; `routes()` returns `axum::Router<GatewayState>`.
+        .merge(provider_oauth::routes())
         .layer(axum::middleware::from_fn_with_state(
             cache_layer,
             cache::dispatch,
@@ -633,14 +724,69 @@ async fn list_models(State(state): State<AppState>, _auth: Authenticated) -> imp
 
     Json(json!({ "object": "list", "data": data }))
 }
+/// Stamp the conversation identity the sticky layer may use (ADR-033).
+///
+/// Allow-listed incoming headers first, then the explicit body field. The
+/// tenant is the authenticated key id (or anonymous); both values ride in
+/// private request fields and are stripped before any upstream call.
+fn stamp_sticky_identity(
+    request: &mut ChatCompletionRequest,
+    headers: &axum::http::HeaderMap,
+    auth: &Authenticated,
+) {
+    const SESSION_HEADERS: [&str; 2] = ["x-heterion-session", "x-conversation-id"];
+    let from_header = SESSION_HEADERS
+        .iter()
+        .find_map(|name| headers.get(*name).and_then(|value| value.to_str().ok()));
+    let from_body = request
+        .extra
+        .get("conversation_id")
+        .and_then(serde_json::Value::as_str);
+    if let Some(raw) = from_header.or(from_body) {
+        let raw = raw.trim();
+        if !raw.is_empty()
+            && raw.len() <= sticky::MAX_IDENTITY_LEN
+            && !raw.chars().any(char::is_control)
+        {
+            request.extra.insert(
+                sticky::STICKY_SESSION_FIELD.to_string(),
+                serde_json::json!(raw),
+            );
+        }
+    }
+    let tenant = auth
+        .key
+        .as_ref()
+        .map(|key| key.id.clone())
+        .unwrap_or_else(|| "anonymous".to_string());
+    request.extra.insert(
+        sticky::STICKY_TENANT_FIELD.to_string(),
+        serde_json::json!(tenant),
+    );
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     auth: Authenticated,
+    headers: axum::http::HeaderMap,
     JsonBody(mut request): JsonBody<ChatCompletionRequest>,
 ) -> Response {
     if !auth.allows_model(&request.model) {
         return forbidden_response("model is not allowed for this api key");
     }
+    // A repeated (call, result) pair is a loop, not progress: stop it before
+    // the ladder pays for another full context (request-side guard).
+    if let Some(signal) = loop_guard::detect(&request) {
+        tracing::warn!(
+            tool = %signal.tool,
+            repeats = signal.repeats,
+            fingerprint = %signal.fingerprint,
+            "tool loop guard: the same call repeated with the same result"
+        );
+        return tool_loop_response(&signal);
+    }
+    stamp_sticky_identity(&mut request, &headers, &auth);
+    task_class::stamp_task_class(&mut request, &headers);
     let token = backend::stamp_attribution(&mut request);
     if request.stream {
         tracing::info!("completion model={} stream=true", request.model);
@@ -1474,10 +1620,16 @@ fn unsupported_builtin_tool(tools: Option<&Vec<Value>>) -> Option<String> {
 pub(crate) fn sanitized_error_payload(error: &GatewayError) -> Value {
     let message = match error {
         GatewayError::Upstream(_) => "upstream request failed".to_string(),
+        // Never echo the transport text: a proxy endpoint can appear in it.
+        GatewayError::Egress(_) => "egress unavailable".to_string(),
         other => other.to_string(),
     };
     let mut detail = Map::new();
     detail.insert("message".into(), json!(message));
+    if matches!(error, GatewayError::Egress(_)) {
+        detail.insert("type".into(), json!("egress_unavailable"));
+        detail.insert("code".into(), json!("egress_unavailable"));
+    }
     // The status is the one part of an upstream refusal the client can act
     // on, and it is ours to repeat: it came out of a structured field, not
     // out of the body the message carries.
@@ -1491,6 +1643,24 @@ pub(crate) fn error_event(error: &GatewayError) -> Event {
     // ponytail: SSE goes through the same sanitized shape as error_response
     // because raw upstream bodies must never reach the client on the wire.
     Event::default().data(sanitized_error_payload(error).to_string())
+}
+
+/// Refuse a request that is visibly repeating the same tool call.
+fn tool_loop_response(signal: &loop_guard::LoopSignal) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": {
+                "message": format!(
+                    "the same tool call repeated {} times with the same result (tool: {}); stop repeating it and summarize what you have",
+                    signal.repeats, signal.tool
+                ),
+                "type": "invalid_request_error",
+                "code": "tool_loop_detected",
+            }
+        })),
+    )
+        .into_response()
 }
 
 pub(crate) fn forbidden_response(message: &str) -> Response {
@@ -1685,6 +1855,7 @@ fn error_status(error: &GatewayError) -> StatusCode {
         GatewayError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
         GatewayError::UnknownModel(_) => StatusCode::NOT_FOUND,
         GatewayError::Upstream(_) => client_status(recovered_upstream_status(error)),
+        GatewayError::Egress(_) => StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -2123,6 +2294,7 @@ async fn delete_response(
 async fn responses(
     State(state): State<AppState>,
     auth: Authenticated,
+    headers: axum::http::HeaderMap,
     JsonBody(request): JsonBody<Value>,
 ) -> Response {
     let should_store = request
@@ -2148,6 +2320,7 @@ async fn responses(
     if !auth.allows_model(&request.model) {
         return forbidden_response("model is not allowed for this api key");
     }
+    task_class::stamp_task_class(&mut request, &headers);
     let token = backend::stamp_attribution(&mut request);
     if request.stream {
         tracing::info!("responses model={} stream=true", request.model);
@@ -4488,6 +4661,41 @@ mod tests {
             db.clone(),
         ));
         (router, db)
+    }
+
+    /// The per-instance quota cache is shared through the gateway state, the
+    /// admin API serves `/api/accounts/quota`, and `provider_oauth` routes
+    /// merge into the same `Router<GatewayState>` before state is supplied.
+    #[tokio::test]
+    async fn account_quota_is_shared_state_and_provider_oauth_routes_merge() {
+        let cache = account_quota::QuotaCache::default();
+        let state = AppState::new(Arc::new(backend::EchoBackend)).with_account_quota(cache.clone());
+        assert_eq!(
+            format!("{:?}", state.account_quota),
+            format!("{:?}", cache),
+            "with_account_quota must keep the supplied shared cache"
+        );
+
+        // Compile-time contract: the OAuth route module builds over the same
+        // gateway state type that `AppState` exposes.
+        let oauth_routes: axum::Router<GatewayState> = provider_oauth::routes();
+        drop(oauth_routes);
+
+        let router = build_router_with_state(state);
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/accounts/quota")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "GET /api/accounts/quota must be served by admin::account_quota"
+        );
     }
 
     fn completion_body(model: &str) -> String {

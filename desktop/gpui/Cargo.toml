@@ -22,6 +22,11 @@ path = "src/main.rs"
 
 # The desktop shell is a heavy, standalone binary: it stays out of the fast
 # gateway workspace/CI loop (see the root `Cargo.toml` `exclude` list).
+[features]
+# Opt a non-release binary into the bundled mode: it owns the sidecar next
+# to its executable instead of attaching to an already running gateway.
+bundled = []
+
 [dependencies]
 anyhow = "1"
 async-channel = "2"

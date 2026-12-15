@@ -2089,6 +2089,10 @@
     "base_url": "https://chatgpt.com/backend-api/codex/responses",
     "models": [
       {
+        "id": "gpt-6.3-astra",
+        "target_format": "openai-responses"
+      },
+      {
         "id": "gpt-6-astra",
         "target_format": "openai-responses"
       },

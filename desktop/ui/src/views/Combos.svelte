@@ -16,6 +16,7 @@
   let addProvider = $state("");
   let addModel = $state("");
   let addWeight = $state(50);
+  let rowSequence = 0;
 
   async function load() {
     try {
@@ -38,7 +39,7 @@
     notice = "";
     try {
       const updated = await patchJson(`/api/combos/${id}`, key, patch);
-      notice = `Saved “${updated.name}”. Routing uses the new definition immediately.`;
+      notice = `Сохранено «${updated.name}». Маршрутизация использует новое определение сразу.`;
       editingId = null;
       await load();
     } catch (err) {
@@ -54,7 +55,8 @@
     draftOrder = combo.sort_order;
     draftHidden = combo.is_hidden;
     draftStrategy = combo.strategy || "priority";
-    draftModels = combo.entries.map((entry) => ({
+    draftModels = combo.entries.map((entry, index) => ({
+      localKey: entry.id || `entry-${index}`,
       id: entry.id ?? "",
       provider: entry.provider,
       model: entry.model,
@@ -78,6 +80,31 @@
     draftModels = draftModels.filter((_, j) => j !== index);
   }
 
+  function moveModel(index, delta) {
+    const target = index + delta;
+    if (index < 0 || index >= draftModels.length || target < 0 || target >= draftModels.length) return;
+    const next = draftModels.slice();
+    [next[index], next[target]] = [next[target], next[index]];
+    draftModels = next;
+  }
+
+  function moveKey(event, index) {
+    const delta = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+    if (!delta) return;
+    event.preventDefault();
+    event.stopPropagation();
+    moveModel(index, delta);
+  }
+
+  function reorderKeydown(event, index) {
+    if (!event.altKey) return;
+    moveKey(event, index);
+  }
+
+  function reorderButtonKeydown(event, index) {
+    moveKey(event, index);
+  }
+
   function addModelRow() {
     const provider = addProvider.trim();
     let bare = addModel.trim();
@@ -87,9 +114,10 @@
     // so only the add form strips — saved rows always round-trip untouched.
     if (bare.startsWith(`${provider}/`)) bare = bare.slice(provider.length + 1);
     if (!bare) return;
+    rowSequence += 1;
     draftModels = [
       ...draftModels,
-      { id: "", provider, model: bare, weight: clampWeight(addWeight) },
+      { localKey: `draft-new-${rowSequence}`, id: "", provider, model: bare, weight: clampWeight(addWeight) },
     ];
     addProvider = "";
     addModel = "";
@@ -111,6 +139,12 @@
     });
   }
 
+  function entryCondition(entry) {
+    if (!entry.servable) return "Пропуск: нет доступного бэкенда";
+    if ((entry.weight ?? 0) <= 0) return "Резерв: вес 0, после взвешенных";
+    return "Переход: участвует в распределении по весу";
+  }
+
   const shown = $derived(
     (combos ?? []).filter(
       (combo) => !hideHealthy || combo.servable_entries !== combo.total_entries,
@@ -118,128 +152,205 @@
   );
 </script>
 
-<h1>Combos</h1>
+<svelte:head><title>Комбинации · Heterion Router</title></svelte:head>
+<h1>Комбинации</h1>
 <p class="sub">
-  Each entry is checked against the router's own dispatch rule, so what you see is what the gateway
-  would actually try. An entry that is not servable either has no active credential or its provider
-  has no executor yet. All edits — including the model list — apply immediately, no restart needed.
+  Каждая запись проверяется по правилу маршрутизации самого шлюза — видно, что он действительно попробует. Необслуживаемая запись не имеет активного подключения или исполнителя у провайдера. Все изменения, включая список моделей, применяются сразу, без перезапуска.
+</p>
+<p class="sub legend">
+  <strong>Порядок переходов.</strong> Записи перебираются в порядке списка; взвешенные записи (вес больше 0) распределяются по весу, вес 0 остаётся резервом после них. Запись без доступного бэкенда пропускается; если пропущены все, шлюз использует обычный маршрут по prefix.
 </p>
 
-{#if error}<div class="error">{error}</div>{/if}
-{#if notice}<div class="notice">{notice}</div>{/if}
+{#if error}<div class="error" role="alert">{error}</div>{/if}
+{#if notice}<div class="notice" role="status">{notice}</div>{/if}
 
 <div class="toolbar">
-  <label><input type="checkbox" bind:checked={hideHealthy} /> hide fully healthy combos</label>
+  <label><input type="checkbox" bind:checked={hideHealthy} /> Скрыть полностью здоровые комбинации</label>
 </div>
 
 {#if combos}
-  {#each shown as combo}
-    <h2>
-      {combo.name}
-      <span class="tag" class:ok={combo.servable_entries === combo.total_entries} class:bad={combo.servable_entries === 0}>
-        {combo.servable_entries}/{combo.total_entries} servable
-      </span>
-      <span class="tag">{combo.strategy}</span>
-      {#if combo.is_hidden}<span class="tag">hidden</span>{/if}
-      <span class="tag muted">order {combo.sort_order}</span>
-      {#if editingId === combo.id}
-        <button disabled={saving} onclick={() => (editingId = null)}>cancel</button>
-      {:else}
-        <button disabled={saving} onclick={() => startEdit(combo)}>edit</button>
-        <button
-          disabled={saving}
-          title={combo.is_hidden ? "Show this combo to clients" : "Hide this combo from clients"}
-          onclick={() => save(combo.id, { is_hidden: !combo.is_hidden })}
-        >
-          {combo.is_hidden ? "unhide" : "hide"}
-        </button>
-      {/if}
-    </h2>
-    {#if editingId === combo.id}
-      <div class="toolbar">
-        <label>
-          name
-          <input bind:value={draftName} maxlength="64" />
-        </label>
-        <label>
-          order
-          <input type="number" bind:value={draftOrder} />
-        </label>
-        <label>
-          strategy
-          <select bind:value={draftStrategy}>
-            <option value="priority">priority</option>
-            <option value="auto">auto</option>
-          </select>
-        </label>
-        <label><input type="checkbox" bind:checked={draftHidden} /> hidden</label>
-      </div>
-      <table>
-        <thead>
-          <tr><th>provider / model</th><th>weight</th><th></th></tr>
-        </thead>
-        <tbody>
-          {#each draftModels as row, i}
-            <tr>
-              <td class="mono">{row.provider}/{row.model}</td>
-              <td class="mono">
-                <button disabled={saving} title="−5" onclick={() => bumpWeight(i, -5)}>−</button>
-                {row.weight}
-                <button disabled={saving} title="+5" onclick={() => bumpWeight(i, 5)}>+</button>
-              </td>
-              <td>
-                <button disabled={saving} title="Remove from combo" onclick={() => removeModel(i)}>✕</button>
-              </td>
-            </tr>
-          {/each}
-          <tr>
-            <td>
-              <input placeholder="provider" bind:value={addProvider} maxlength="48" />
-              <input placeholder="bare model id" bind:value={addModel} maxlength="128" />
-            </td>
-            <td><input type="number" min="0" max="100" bind:value={addWeight} /></td>
-            <td><button disabled={saving || !addProvider.trim() || !addModel.trim()} onclick={addModelRow}>add</button></td>
-          </tr>
-        </tbody>
-      </table>
-      <div class="toolbar">
-        <button
-          class="primary"
-          disabled={saving || !draftName.trim() || draftModels.length === 0}
-          onclick={() => saveFull(combo)}
-        >
-          {saving ? "saving…" : "Save combo"}
-        </button>
-        {#if draftModels.length === 0}
-          <span class="muted">A combo needs at least one model.</span>
+  {#each shown as combo (combo.id)}
+    <section class="combo" aria-labelledby={`combo-${combo.id}`}>
+      <h2 id={`combo-${combo.id}`}>
+        <span class="combo-name">{combo.name}</span>
+        <span class="tag">{combo.servable_entries}/{combo.total_entries} обслуживается</span>
+        <span class="tag mono">{combo.strategy}</span>
+        {#if combo.is_hidden}<span class="tag">скрыта</span>{/if}
+        <span class="tag">порядок комбо {combo.sort_order}</span>
+        {#if editingId === combo.id}
+          <button type="button" class="act" disabled={saving} onclick={() => (editingId = null)}>отмена</button>
+        {:else}
+          <button type="button" class="act" disabled={saving} onclick={() => startEdit(combo)}>редактировать</button>
+          <button
+            type="button"
+            class="act"
+            disabled={saving}
+            title={combo.is_hidden ? "Показывать это комбо клиентам" : "Скрыть это комбо от клиентов"}
+            onclick={() => save(combo.id, { is_hidden: !combo.is_hidden })}
+          >
+            {combo.is_hidden ? "показать" : "скрыть"}
+          </button>
         {/if}
-      </div>
-    {/if}
-    <table>
-      <thead>
-        <tr><th>provider</th><th>model</th><th>backend</th><th>status</th></tr>
-      </thead>
-      <tbody>
-        {#each combo.entries as entry}
-          <tr>
-            <td class="mono">{entry.provider}</td>
-            <td class="mono">{entry.model}</td>
-            <td class="mono muted">{entry.backend ?? "—"}</td>
-            <td>
-              {#if entry.servable}
-                <span class="tag ok">servable</span>
-              {:else}
-                <span class="tag bad">no backend</span>
-              {/if}
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
+      </h2>
+
+      {#if editingId === combo.id}
+        <div class="toolbar edit-meta">
+          <label>
+            Название
+            <input bind:value={draftName} maxlength="64" />
+          </label>
+          <label>
+            Порядок комбо
+            <input type="number" bind:value={draftOrder} />
+          </label>
+          <label>
+            Стратегия
+            <select bind:value={draftStrategy}>
+              <option value="priority">priority</option>
+              <option value="auto">auto</option>
+            </select>
+          </label>
+          <label><input type="checkbox" bind:checked={draftHidden} /> скрыта</label>
+        </div>
+        <p class="sub edit-hint">
+          Порядок перехода меняется кнопками ↑/↓ (Tab до кнопки и Enter, либо ↑/↓ на кнопке; Alt+↑/↓ в строке). После сохранения и повторного чтения порядок совпадает; ошибка не стирает правки.
+        </p>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrollable region is keyboard focusable.) -->
+        <div class="table-wrap" role="region" aria-label={`Редактирование переходов ${combo.name}`} tabindex="0">
+          <table class="draft-table">
+            <thead>
+              <tr><th scope="col" class="num">№</th><th scope="col">Провайдер / модель</th><th scope="col">Вес</th><th scope="col">Порядок перехода</th><th scope="col">Удалить</th></tr>
+            </thead>
+            <tbody>
+              {#each draftModels as row, i (row.localKey)}
+                <tr onkeydown={(event) => reorderKeydown(event, i)}>
+                  <td class="num mono">{i + 1}</td>
+                  <td class="mono"><bdi>{row.provider}/{row.model}</bdi></td>
+                  <td class="mono weight-cell">
+                    <button type="button" class="act small" disabled={saving} title="−5" aria-label={`Уменьшить вес ${row.provider}/${row.model} на 5`} onclick={() => bumpWeight(i, -5)}>−</button>
+                    <span class="weight-value">{row.weight}</span>
+                    <button type="button" class="act small" disabled={saving} title="+5" aria-label={`Увеличить вес ${row.provider}/${row.model} на 5`} onclick={() => bumpWeight(i, 5)}>+</button>
+                  </td>
+                  <td class="order-cell">
+                    <button type="button" class="act small move" disabled={saving || i === 0} aria-label={`Переместить ${row.provider}/${row.model} выше`} onclick={() => moveModel(i, -1)} onkeydown={(event) => reorderButtonKeydown(event, i)}>↑</button>
+                    <button type="button" class="act small move" disabled={saving || i === draftModels.length - 1} aria-label={`Переместить ${row.provider}/${row.model} ниже`} onclick={() => moveModel(i, 1)} onkeydown={(event) => reorderButtonKeydown(event, i)}>↓</button>
+                  </td>
+                  <td><button type="button" class="act small" disabled={saving} title="Удалить из комбо" aria-label={`Удалить ${row.provider}/${row.model} из комбо`} onclick={() => removeModel(i)}>✕</button></td>
+                </tr>
+              {/each}
+              <tr class="add-row">
+                <td></td>
+                <td>
+                  <div class="add-fields">
+                    <input placeholder="провайдер" aria-label="Провайдер новой записи" bind:value={addProvider} maxlength="48" />
+                    <input placeholder="ID модели" aria-label="ID модели новой записи" bind:value={addModel} maxlength="128" />
+                  </div>
+                </td>
+                <td><input class="weight-input" type="number" min="0" max="100" aria-label="Вес новой записи" bind:value={addWeight} /></td>
+                <td></td>
+                <td><button type="button" class="act" disabled={saving || !addProvider.trim() || !addModel.trim()} onclick={addModelRow}>добавить</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="toolbar">
+          <button
+            class="primary"
+            disabled={saving || !draftName.trim() || draftModels.length === 0}
+            onclick={() => saveFull(combo)}
+          >
+            {saving ? "сохранение…" : "Сохранить комбо"}
+          </button>
+          {#if draftModels.length === 0}
+            <span class="muted">В комбо должна быть хотя бы одна модель.</span>
+          {/if}
+        </div>
+      {/if}
+
+      {#if combo.entries.length === 0}
+        <p class="muted">У комбо нет переходов.</p>
+      {:else}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex (scrollable region is keyboard focusable.) -->
+        <div class="table-wrap" role="region" aria-label={`Порядок переходов ${combo.name}`} tabindex="0">
+          <table class="entries-table">
+            <thead>
+              <tr>
+                <th scope="col" class="num">Порядок</th>
+                <th scope="col">Провайдер</th>
+                <th scope="col">Модель</th>
+                <th scope="col" class="num">Вес</th>
+                <th scope="col">Бэкенд</th>
+                <th scope="col">Переход / пропуск</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each combo.entries as entry, index (entry.id || `${entry.provider}/${entry.model}/${index}`)}
+                <tr class:skipped={!entry.servable}>
+                  <td class="num mono">{index + 1}</td>
+                  <td class="mono"><bdi>{entry.provider}</bdi></td>
+                  <td class="mono"><bdi>{entry.model}</bdi></td>
+                  <td class="num mono">{entry.weight}</td>
+                  <td class="mono muted">{entry.backend ?? "—"}</td>
+                  <td class="condition">{entryCondition(entry)}</td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+        {#if combo.total_entries > 0 && combo.servable_entries === 0}
+          <p class="sub combo-note">Все переходы пропущены — шлюз использует обычный маршрут по prefix.</p>
+        {/if}
+      {/if}
+    </section>
   {/each}
   {#if shown.length === 0}
-    <p class="muted">Nothing to show.</p>
+    <p class="muted">Нечего показать.</p>
   {/if}
 {:else if !error}
-  <p class="muted">loading…</p>
+  <p class="muted">Загрузка…</p>
 {/if}
+
+<style>
+  .legend { margin-top: -.5rem; }
+  .combo { margin-top: 1rem; }
+  .combo h2 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem;
+    margin: 0 0 .5rem;
+    font-size: 1rem;
+    line-height: 1.375rem;
+  }
+  .combo-name { font-weight: 600; }
+  .tag.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .act {
+    min-height: 2rem;
+    padding: .25rem .6rem;
+    border: 1px solid var(--control);
+    border-radius: var(--radius);
+    background: var(--raised);
+    color: var(--paper);
+    font: inherit;
+    font-size: .75rem;
+    line-height: 1rem;
+    cursor: pointer;
+  }
+  .act:hover { background: var(--selected); }
+  .act:disabled { border-color: var(--rule); color: var(--muted); cursor: default; }
+  .act.small { min-height: 1.5rem; padding: .125rem .5rem; }
+  .act.move { min-width: 1.75rem; }
+  .edit-meta { margin-bottom: .5rem; }
+  .edit-hint { margin: -.25rem 0 .5rem; }
+  .table-wrap { overflow-x: auto; }
+  .draft-table, .entries-table { min-width: 44rem; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .weight-cell, .order-cell { white-space: nowrap; }
+  .weight-value { display: inline-block; min-width: 2.5rem; text-align: center; }
+  .add-fields { display: flex; flex-wrap: wrap; gap: .375rem; }
+  .add-fields input { min-width: 7rem; flex: 1 1 7rem; }
+  .weight-input { width: 5rem; }
+  .condition { color: var(--paper); }
+  .skipped .condition { color: var(--muted); }
+  .combo-note { margin: .25rem 0 0; }
+</style>

@@ -41,6 +41,15 @@ pub enum HttpError {
     /// The upstream never started responding inside its budget.
     NoResponse(Duration),
 
+    /// The pinned egress (proxy) could not be used.
+    ///
+    /// Deliberately distinct from [`Self::Transport`]: a proxy that is down,
+    /// refused the CONNECT or answered garbage says nothing about the
+    /// provider. The router must not read it as a provider outage (no
+    /// breaker, no quality penalty) and must not fall back to a direct
+    /// connection — that fallback would expose the operator's own IP.
+    Egress(String),
+
     /// Upstream answered with a non-success status.
     Status {
         /// HTTP status code.
@@ -59,6 +68,7 @@ impl fmt::Display for HttpError {
             Self::NoResponse(budget) => {
                 write!(f, "upstream did not start responding within {budget:?}")
             }
+            Self::Egress(reason) => write!(f, "egress error: {reason}"),
             Self::Status {
                 status,
                 body,
@@ -121,6 +131,24 @@ impl HttpTimeouts {
 pub struct HttpClient {
     inner: reqwest::Client,
     timeouts: HttpTimeouts,
+    /// Every request leaves through the pinned proxy in with_proxy.
+    ///
+    /// Kept as a flag rather than inferred from the client: the gateway needs
+    /// to classify a refused connection as an *egress* failure (no breaker,
+    /// no direct fallback) without parsing a URL back out of reqwest.
+    proxied: bool,
+}
+
+/// Upgrade a SOCKS5 proxy URL so the *proxy* resolves names.
+///
+/// With plain `socks5://` reqwest resolves locally and sends the address, so
+/// the operator's resolver still learns every hostname the account reaches.
+fn normalize_proxy_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("socks5://") {
+        return format!("socks5h://{rest}");
+    }
+    trimmed.to_string()
 }
 
 impl HttpClient {
@@ -133,11 +161,53 @@ impl HttpClient {
 
     /// Build a client with the three budgets split apart.
     pub fn with_timeouts(timeouts: HttpTimeouts) -> Result<Self> {
-        let inner = reqwest::Client::builder()
+        Self::build(timeouts, None)
+    }
+
+    /// Build a client whose egress is pinned to `proxy`.
+    ///
+    /// `Some(url)` sends **all** traffic through that proxy and disables the
+    /// automatic system-proxy detection, so an inherited `HTTPS_PROXY` cannot
+    /// silently reroute an account. A `socks5://` URL is upgraded to
+    /// `socks5h://` (the proxy resolves DNS, so the operator's resolver never
+    /// sees the hostname). `None` keeps the previous behaviour exactly.
+    pub fn with_proxy(timeouts: HttpTimeouts, proxy: Option<&str>) -> Result<Self> {
+        Self::build(timeouts, proxy)
+    }
+
+    /// Whether every request of this client leaves through a pinned proxy.
+    pub fn is_proxied(&self) -> bool {
+        self.proxied
+    }
+
+    fn build(timeouts: HttpTimeouts, proxy: Option<&str>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(timeouts.connect)
-            .read_timeout(timeouts.idle)
-            .build()?;
-        Ok(Self { inner, timeouts })
+            .read_timeout(timeouts.idle);
+        let pinned = proxy.map(str::trim).filter(|url| !url.is_empty());
+        if let Some(url) = pinned {
+            let proxy = reqwest::Proxy::all(normalize_proxy_url(url))
+                .map_err(|error| HttpError::Egress(format!("invalid proxy url: {error}")))?;
+            // Half-open connections to a proxy are cheap to keep and costly to
+            // mistake for a provider stall: bound the pool tightly.
+            builder = builder
+                .proxy(proxy)
+                .pool_idle_timeout(Duration::from_secs(30))
+                .pool_max_idle_per_host(2);
+        }
+        let proxied = pinned.is_some();
+        let inner = builder.build().map_err(|error| {
+            if proxied {
+                HttpError::Egress(format!("proxy client build failed: {error}"))
+            } else {
+                HttpError::Transport(error)
+            }
+        })?;
+        Ok(Self {
+            inner,
+            timeouts,
+            proxied,
+        })
     }
 
     /// The budgets this client enforces.
@@ -152,7 +222,13 @@ impl HttpClient {
     /// streamed under the idle timeout.
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         match tokio::time::timeout(self.timeouts.response, request.send()).await {
-            Ok(result) => result.map_err(HttpError::from),
+            Ok(Ok(response)) => Ok(response),
+            // Through a pinned proxy a refused connection is the proxy's
+            // fault until proven otherwise; the provider may be perfectly
+            // healthy. The gateway maps this to a 502 egress error instead of
+            // tripping the provider breaker.
+            Ok(Err(error)) if self.proxied => Err(HttpError::Egress(error.to_string())),
+            Ok(Err(error)) => Err(HttpError::Transport(error)),
             Err(_elapsed) => Err(HttpError::NoResponse(self.timeouts.response)),
         }
     }
@@ -166,6 +242,41 @@ impl HttpClient {
         body: &Value,
     ) -> Result<reqwest::Response> {
         self.post_json_with_headers(url, bearer, &[], body).await
+    }
+
+    /// GET with extra headers (catalogues, discovery), returning the response
+    /// for the caller to parse.
+    ///
+    /// Same failure contract as the POST methods: a non-success status is an
+    /// [`HttpError::Status`] with `Retry-After` preserved, and through a
+    /// pinned proxy a transport failure is an [`HttpError::Egress`].
+    pub async fn get_with_headers(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<reqwest::Response> {
+        let mut request = self.inner.get(url);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = self.send(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let retry_after = Self::extract_retry_after(response.headers());
+            let body = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(2000)
+                .collect();
+            return Err(HttpError::Status {
+                status: status.as_u16(),
+                body,
+                retry_after,
+            });
+        }
+        Ok(response)
     }
 
     /// POST form-encoded data, returning the response for the caller.
@@ -420,6 +531,96 @@ mod tests {
             HttpError::NoResponse(budget) => assert_eq!(budget, Duration::from_millis(100)),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    /// A SOCKS5 proxy URL must be upgraded so DNS happens at the proxy.
+    #[test]
+    fn socks5_is_upgraded_to_socks5h() {
+        assert_eq!(
+            normalize_proxy_url("socks5://user:pass@127.0.0.1:1080"),
+            "socks5h://user:pass@127.0.0.1:1080"
+        );
+        assert_eq!(
+            normalize_proxy_url("http://127.0.0.1:8080"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5h://127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080"
+        );
+    }
+
+    /// A proxy that cannot be reached is an egress failure, not a provider
+    /// transport error: the router must not trip the breaker over it.
+    #[tokio::test]
+    async fn an_unreachable_proxy_is_an_egress_error() {
+        let client = HttpClient::with_proxy(
+            HttpTimeouts::uniform(Duration::from_secs(3)),
+            Some("http://127.0.0.1:1"),
+        )
+        .unwrap();
+        assert!(client.is_proxied());
+        let error = client
+            .post_json("http://example.invalid/v1", None, &serde_json::json!({}))
+            .await
+            .expect_err("a dead proxy must fail the request");
+        match error {
+            HttpError::Egress(reason) => assert!(!reason.is_empty()),
+            other => panic!("expected an egress error, got {other:?}"),
+        }
+    }
+
+    /// With a proxy pinned, the request goes to the *proxy* in absolute form;
+    /// it is not sent to the target directly.
+    #[tokio::test]
+    async fn a_pinned_proxy_carries_the_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 4096];
+            let read = socket.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let line = request.lines().next().unwrap_or_default().to_string();
+            let _ = seen_tx.send(line);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                      content-length: 11\r\n\r\n{\"ok\":true}",
+                )
+                .await
+                .unwrap();
+        });
+
+        let client = HttpClient::with_proxy(
+            HttpTimeouts::uniform(Duration::from_secs(3)),
+            Some(&format!("http://{address}")),
+        )
+        .unwrap();
+        let response = client
+            .post_json("http://example.invalid/v1/x", None, &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let line = seen_rx.await.unwrap();
+        assert!(
+            line.starts_with("POST http://example.invalid/v1/x"),
+            "the proxy must receive the absolute target, got: {line}"
+        );
+    }
+
+    /// A malformed proxy URL fails at build time instead of silently going
+    /// direct.
+    #[test]
+    fn an_invalid_proxy_url_is_rejected() {
+        let error = HttpClient::with_proxy(
+            HttpTimeouts::uniform(Duration::from_secs(1)),
+            Some("http://"),
+        )
+        .expect_err("an invalid proxy URL must not build a client");
+        assert!(matches!(error, HttpError::Egress(_)), "{error:?}");
     }
 
     #[tokio::test]

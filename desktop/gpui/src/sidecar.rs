@@ -101,8 +101,14 @@ pub fn sidecar_port() -> u16 {
 ///   the very variable the gateway binds. Without it the gateway listens on
 ///   its own default (20129); the installed launchd service is on 20128 and
 ///   is selected with `HETERION_ROUTER_PORT=20128`.
+/// Whether this binary owns its gateway (release, or an explicitly bundled
+/// development build) instead of attaching to an operator-run service.
+pub fn owns_gateway() -> bool {
+    !cfg!(debug_assertions) || cfg!(feature = "bundled")
+}
+
 pub fn gateway_port() -> u16 {
-    if cfg!(debug_assertions) {
+    if !owns_gateway() {
         env_port(&["HETERION_ROUTER_PORT", "OMNIROUTE_RUST_PORT"]).unwrap_or(GATEWAY_DEFAULT_PORT)
     } else {
         sidecar_port()
@@ -157,7 +163,7 @@ fn answers_healthz(port: u16) -> bool {
 /// debug shell talks to the gateway the operator runs, and asks which port
 /// that is when the environment does not say.
 pub fn target_base_url() -> String {
-    if !cfg!(debug_assertions) {
+    if owns_gateway() {
         return base_url();
     }
 
@@ -317,6 +323,34 @@ pub fn app_executable_dir() -> Option<PathBuf> {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
 }
 
+// The two copies are signed separately, so a byte comparison can falsely
+// report drift. Compare the linker UUIDs, never execute the service binary.
+#[cfg(target_os = "macos")]
+fn gateway_build_ids(path: &Path) -> Option<Vec<String>> {
+    let output = Command::new("/usr/bin/dwarfdump")
+        .arg("--uuid")
+        .arg(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut ids: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("UUID: ")?.split_whitespace().next())
+        .map(str::to_owned)
+        .collect();
+    ids.sort_unstable();
+    (!ids.is_empty()).then_some(ids)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn gateway_build_ids_distinguish_binaries_without_running_them() {
+    let a = gateway_build_ids(Path::new("/usr/bin/true")).unwrap();
+    assert_ne!(a, gateway_build_ids(Path::new("/usr/bin/false")).unwrap());
+}
+
 /// Start the bundled gateway. Only release builds carry one.
 ///
 /// The gateway is started on the sidecar port with an explicit
@@ -327,13 +361,30 @@ pub fn app_executable_dir() -> Option<PathBuf> {
 /// The call returns only once the gateway answers `GET /healthz`, so the UI
 /// never talks to a port that is not serving yet.
 pub fn spawn_if_owned() -> anyhow::Result<Option<Sidecar>> {
-    if cfg!(debug_assertions) {
+    if !owns_gateway() {
         return Ok(None);
     }
 
     let Some(executable) = gateway_executable_path() else {
         anyhow::bail!("{}", missing_gateway_message());
     };
+
+    #[cfg(target_os = "macos")]
+    if let Some(service) = std::env::var_os("HETERION_SERVICE_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::home_dir().map(|home| home.join(".local/bin").join(GATEWAY_EXECUTABLE))
+        })
+        && service.is_absolute()
+        && service.is_file()
+        && let (Some(bundled), Some(installed)) =
+            (gateway_build_ids(&executable), gateway_build_ids(&service))
+        && bundled != installed
+    {
+        tracing::warn!(
+            "bundled and installed gateways differ; rebuild both from the same revision"
+        );
+    }
 
     let port = sidecar_port();
     let mut command = Command::new(&executable);

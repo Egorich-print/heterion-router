@@ -339,6 +339,228 @@ pub async fn probe(
     })
 }
 
+/// One measured refusal, classified by what it proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureClass {
+    /// The credential itself is refused (`401`).
+    Credential,
+    /// The account has no credits (`402`, or a `403` that names the balance).
+    Credits,
+    /// The endpoint itself is gone (`404`/`410` on the listing).
+    Endpoint,
+    /// `429`, `5xx`, a timeout, or a generic `403`: no evidence about the route.
+    Transient,
+}
+
+impl FailureClass {
+    /// Whether this refusal is unambiguous evidence about the route.
+    pub fn counts(self) -> bool {
+        !matches!(self, Self::Transient)
+    }
+
+    /// Classify one status the gateway measured on an API call.
+    ///
+    /// A generic `403` is *not* evidence: platforms answer it for a model that
+    /// is not in the plan, for a missing scope, and for a region. Only a body
+    /// that names money moves it into [`Self::Credits`].
+    pub fn classify_status(status: u16) -> Self {
+        match status {
+            401 => Self::Credential,
+            402 => Self::Credits,
+            404 | 410 => Self::Endpoint,
+            _ => Self::Transient,
+        }
+    }
+
+    /// Classify a refusal together with its body.
+    pub fn classify_refusal(status: u16, body: &str) -> Self {
+        if status != 403 {
+            return Self::classify_status(status);
+        }
+        let lowered = body.to_ascii_lowercase();
+        let money = ["credit", "balance", "billing", "payment", "insufficient"]
+            .iter()
+            .any(|needle| lowered.contains(needle));
+        if money {
+            Self::Credits
+        } else {
+            Self::Transient
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HealthEntry {
+    provider: String,
+    consecutive: u32,
+    dead: bool,
+}
+
+/// Consecutive measured failures per `(provider, connection)`.
+///
+/// Three unambiguous refusals in a row mark that credential dead; one
+/// measured success revives it. The rules keep one bad key or model from
+/// taking a healthy sibling down: the bucket is the connection, not the
+/// provider, and a transient answer (`429`, `5xx`, generic `403`) is not
+/// evidence at all. A quota reset only schedules the next probe; it never
+/// revives a dead route by itself (ADR-034).
+#[derive(Debug, Default)]
+pub struct ProviderHealth {
+    entries: std::sync::Mutex<std::collections::HashMap<String, HealthEntry>>,
+}
+
+impl ProviderHealth {
+    /// The number of consecutive unambiguous failures that marks a route dead.
+    pub const DEAD_AFTER: u32 = 3;
+
+    fn key(provider: &str, connection: Option<&str>) -> String {
+        match connection {
+            Some(connection) => format!("{provider}|{connection}"),
+            None => format!("{provider}|anonymous"),
+        }
+    }
+
+    fn with_entries<T>(
+        &self,
+        body: impl FnOnce(&mut std::collections::HashMap<String, HealthEntry>) -> T,
+    ) -> T {
+        let mut entries = match self.entries.lock() {
+            Ok(entries) => entries,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        body(&mut entries)
+    }
+
+    /// Record one measured refusal; returns whether the route is dead now.
+    pub fn record_failure(
+        &self,
+        provider: &str,
+        connection: Option<&str>,
+        class: FailureClass,
+    ) -> bool {
+        if !class.counts() {
+            return self.is_dead(provider, connection);
+        }
+        let key = Self::key(provider, connection);
+        self.with_entries(|entries| {
+            let entry = entries.entry(key).or_insert_with(|| HealthEntry {
+                provider: provider.to_string(),
+                consecutive: 0,
+                dead: false,
+            });
+            entry.consecutive = entry.consecutive.saturating_add(1);
+            entry.dead = entry.consecutive >= Self::DEAD_AFTER;
+            entry.dead
+        })
+    }
+
+    /// Record a measured success: the route is open again.
+    ///
+    /// The entry stays as an explicit healthy marker: a dead sibling must not
+    /// make the provider look dead just because the healthy key was never
+    /// counted as an entry.
+    pub fn record_success(&self, provider: &str, connection: Option<&str>) {
+        let key = Self::key(provider, connection);
+        self.with_entries(|entries| {
+            let entry = entries.entry(key).or_insert_with(|| HealthEntry {
+                provider: provider.to_string(),
+                consecutive: 0,
+                dead: false,
+            });
+            entry.consecutive = 0;
+            entry.dead = false;
+        });
+    }
+
+    /// Whether this exact credential is dead.
+    pub fn is_dead(&self, provider: &str, connection: Option<&str>) -> bool {
+        let key = Self::key(provider, connection);
+        self.with_entries(|entries| entries.get(&key).is_some_and(|entry| entry.dead))
+    }
+
+    /// Whether every measured credential of a provider is dead.
+    ///
+    /// A provider leaves the catalogue only when *all* of its measured keys
+    /// are dead; one healthy sibling keeps it in.
+    pub fn provider_is_dead(&self, provider: &str) -> bool {
+        self.with_entries(|entries| {
+            let mut any = false;
+            for entry in entries.values() {
+                if entry.provider == provider {
+                    any = true;
+                    if !entry.dead {
+                        return false;
+                    }
+                }
+            }
+            any
+        })
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn three_unambiguous_failures_mark_a_route_dead() {
+        let health = ProviderHealth::default();
+        assert!(!health.record_failure("p", Some("c1"), FailureClass::Credits));
+        assert!(!health.record_failure("p", Some("c1"), FailureClass::Credits));
+        assert!(health.record_failure("p", Some("c1"), FailureClass::Credits));
+        assert!(health.is_dead("p", Some("c1")));
+        health.record_success("p", Some("c1"));
+        assert!(!health.is_dead("p", Some("c1")));
+    }
+
+    #[test]
+    fn a_generic_403_is_not_evidence_but_a_balance_403_is() {
+        assert!(!FailureClass::classify_refusal(403, "forbidden").counts());
+        assert_eq!(
+            FailureClass::classify_refusal(403, "insufficient balance"),
+            FailureClass::Credits
+        );
+        assert_eq!(
+            FailureClass::classify_refusal(429, "rate limited"),
+            FailureClass::Transient
+        );
+        assert_eq!(
+            FailureClass::classify_refusal(401, ""),
+            FailureClass::Credential
+        );
+        assert_eq!(
+            FailureClass::classify_refusal(402, ""),
+            FailureClass::Credits
+        );
+    }
+
+    #[test]
+    fn one_dead_key_does_not_take_the_sibling_down() {
+        let health = ProviderHealth::default();
+        health.record_success("p", Some("c2"));
+        for _ in 0..3 {
+            health.record_failure("p", Some("c1"), FailureClass::Credential);
+        }
+        assert!(health.is_dead("p", Some("c1")));
+        assert!(!health.is_dead("p", Some("c2")));
+        assert!(
+            !health.provider_is_dead("p"),
+            "a healthy sibling keeps the provider in"
+        );
+    }
+
+    #[test]
+    fn a_quota_window_is_not_death() {
+        let health = ProviderHealth::default();
+        health.record_success("p", Some("sibling"));
+        for _ in 0..5 {
+            health.record_failure("p", Some("c1"), FailureClass::Transient);
+        }
+        assert!(!health.is_dead("p", Some("c1")));
+        assert!(!health.provider_is_dead("p"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

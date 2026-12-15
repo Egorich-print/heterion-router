@@ -16,4 +16,12 @@ pub enum GatewayError {
     /// The request was malformed.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The pinned egress (proxy) could not carry the request.
+    ///
+    /// Not a provider fault: the router must not open the breaker, penalise
+    /// the model or fall back to a direct connection. A separate variant
+    /// rather than a prefixed [`Self::Upstream`] so the compiler forces every
+    /// classification site to decide what an egress failure means.
+    #[error("egress unavailable: {0}")]
+    Egress(String),
 }

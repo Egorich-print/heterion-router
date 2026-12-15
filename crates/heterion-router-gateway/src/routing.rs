@@ -22,6 +22,7 @@ use heterion_router_routing::{BreakerSet, Router};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::auto_intelligence::{self, CostClass};
 use crate::backend::{
     ATTRIBUTION_TOKEN, Attribution, ChatBackend, ChunkStream, FailedAttempt, request_token,
 };
@@ -30,6 +31,7 @@ use crate::combos::{ComboConfig, WeightedStep, load_combos, plan_weighted_steps}
 use crate::model_spec::{ModelSpec, ModelTier, ToolSupport};
 use crate::resilience::{ModelQualityTracker, ProviderCooldownSet};
 use crate::spread;
+use crate::task_class::{self, TaskClass, TaskDemand};
 use crate::trust::TrustStore;
 use crate::upstream_status_or_recovered;
 
@@ -47,6 +49,41 @@ pub fn is_auto_model(model: &str) -> bool {
     model == "heterion-router/auto" || model == "auto"
 }
 
+/// Whether a base URL points at this machine.
+///
+/// The local reserve is keyless *and* loopback: a keyless web executor is
+/// still a third-party area and must never be treated as the machine's own.
+fn is_loopback_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// The tenant a request is scoped to (its api key id, or anonymous).
+fn tenant_of(request: &ChatCompletionRequest) -> &str {
+    request
+        .extra
+        .get(crate::sticky::STICKY_TENANT_FIELD)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("anonymous")
+}
+
+/// Sort scored candidates by what they are worth right now.
+fn sort_by_effective<T>(rows: &mut [Scored<T>]) {
+    rows.sort_by(|a, b| {
+        b.effective
+            .partial_cmp(&a.effective)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
 /// Everything one request needs before the first attempt.
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -56,6 +93,11 @@ pub struct Plan {
     pub steps: Vec<(String, String)>,
     /// Combo the request is served through, when it is served through one.
     pub combo_name: Option<String>,
+    /// The conversation binding this plan was built for (ADR-033).
+    ///
+    /// Present only for an `auto` plan with the sticky layer attached; a
+    /// direct call or an explicit combo never carries one.
+    pub sticky: Option<crate::sticky::StickyTicket>,
 }
 
 /// Candidate specification for Switchyard dynamic auto-routing.
@@ -99,6 +141,30 @@ pub struct PlanCandidate {
     /// `no_backend`, `no_vision`, `no_tools`, `pseudo_tools`, `context`,
     /// `cooldown`, `breaker`, `zero_score`.
     pub excluded: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intelligence: Option<PlanIntelligence>,
+}
+
+/// Decision inputs, from the same snapshot used to build the plan.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlanIntelligence {
+    pub task_class: TaskClass,
+    pub primary_dimension: Option<String>,
+    pub dimensions: Vec<PlanDimension>,
+    pub band: Option<usize>,
+    pub cost_class: CostClass,
+    pub cost_estimate: Option<f64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlanDimension {
+    pub dimension: String,
+    pub minimum: f64,
+    pub score: Option<f64>,
+    pub freshness: crate::intelligence::Freshness,
+    pub source: Option<String>,
+    pub source_url: Option<String>,
+    pub as_of: Option<String>,
 }
 
 /// Canonical dynamic priority ladder table according to NVIDIA Switchyard specifications.
@@ -307,7 +373,19 @@ pub struct RoutingBackend {
     /// and the registry has never heard of is reachable through `auto` — but
     /// only as an unverified tail candidate, so a model that answers `404`
     /// cannot push a model we know works out of the head of the ladder.
-    catalog: Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>,
+    catalog: Arc<crate::catalog::CatalogState>,
+    /// The no-charge admission for `auto` (ADR-035).
+    ///
+    /// `None` until the running gateway attaches it: synthetic test backends
+    /// cannot bill anyone, while live traffic must never leave without the
+    /// evidence check. `main` attaches it before serving.
+    free_gate: Option<crate::free_routes::FreeGate>,
+    /// Intelligence records; each Auto plan reads one current immutable snapshot.
+    intelligence: Arc<Mutex<Arc<crate::intelligence::IntelligenceStore>>>,
+    /// Captured per-router so tests can inject the opt-in without mutating process env.
+    intelligence_routing: auto_intelligence::Config,
+    /// Conversation bindings (ADR-033); absent when the layer is off.
+    sticky: Option<Arc<crate::sticky::StickyStore>>,
 }
 
 /// The ladder's class as a number: the lower the class, the cheaper the model.
@@ -352,8 +430,11 @@ fn is_backend_outage(error: &GatewayError) -> bool {
             // exhausted credentials): the backend is unreachable.
             None => true,
         },
-        // Nothing-to-serve is a routing outcome, not a backend fault.
-        GatewayError::UnknownModel(_) | GatewayError::InvalidRequest(_) => false,
+        // Nothing-to-serve is a routing outcome, not a backend fault, and a
+        // dead proxy says nothing about the provider behind it.
+        GatewayError::UnknownModel(_)
+        | GatewayError::InvalidRequest(_)
+        | GatewayError::Egress(_) => false,
     }
 }
 
@@ -469,6 +550,16 @@ fn attempt(
     attempt.model = model.to_string();
     attempt.extra.remove(ATTRIBUTION_TOKEN);
     for field in OPENAI_ONLY_FIELDS {
+        attempt.extra.remove(field);
+    }
+    // The conversation identity is the gateway's business: it must never
+    // reach an upstream, and strict validators reject unknown fields.
+    for field in [
+        crate::sticky::STICKY_SESSION_FIELD,
+        crate::task_class::TASK_CLASS_FIELD,
+        crate::sticky::STICKY_TENANT_FIELD,
+        "conversation_id",
+    ] {
         attempt.extra.remove(field);
     }
     // Strict validators (Mistral) reject the whole request over this field.
@@ -627,6 +718,18 @@ mod attempt_tests {
         assert!(!out.extra.contains_key("store"));
         // Anything else the client sent still rides along.
         assert_eq!(out.extra.get("logprobs"), Some(&serde_json::json!(true)));
+    }
+
+    #[test]
+    fn attempt_strips_internal_task_class() {
+        let mut request = ChatCompletionRequest::default();
+        let field = crate::task_class::TASK_CLASS_FIELD;
+        request
+            .extra
+            .insert(field.into(), serde_json::json!("design"));
+        let out = attempt(&request, "mistral", "codestral-latest", None);
+        assert!(!out.extra.contains_key(field));
+        assert_eq!(request.extra.get(field), Some(&serde_json::json!("design")));
     }
 
     #[test]
@@ -958,7 +1061,11 @@ impl RoutingBackend {
             failed_attempts: Arc::new(Mutex::new(Vec::new())),
             cooldowns: Arc::new(ProviderCooldownSet::new()),
             quality_tracker: Arc::new(ModelQualityTracker::new()),
-            catalog: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            catalog: Arc::new(crate::catalog::CatalogState::new()),
+            free_gate: None,
+            intelligence: Arc::new(Mutex::new(Arc::default())),
+            intelligence_routing: auto_intelligence::Config::from_env(),
+            sticky: None,
         }
     }
 
@@ -970,16 +1077,70 @@ impl RoutingBackend {
         mut self,
         cache: Arc<std::sync::RwLock<HashMap<String, Vec<String>>>>,
     ) -> Self {
-        self.catalog = cache;
+        // Compatibility path for embedders and tests: the map is published
+        // once as generation 1. The running gateway shares a `CatalogState`
+        // instead, so a sync can publish a newer generation in place.
+        let models = cache.read().map(|guard| guard.clone()).unwrap_or_default();
+        self.catalog = Arc::new(crate::catalog::CatalogState::new());
+        self.catalog.publish(models);
         self
+    }
+
+    /// Share the live catalogue state with the sync pass (ADR-034).
+    pub fn with_catalog_state(mut self, state: Arc<crate::catalog::CatalogState>) -> Self {
+        self.catalog = state;
+        self
+    }
+
+    /// Share the reloadable intelligence store used by Auto plan construction.
+    pub(crate) fn attach_intelligence(&self, store: Arc<crate::intelligence::IntelligenceStore>) {
+        *self
+            .intelligence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+    }
+
+    #[cfg(test)]
+    fn with_intelligence_routing(mut self, enabled: bool) -> Self {
+        self.intelligence_routing = auto_intelligence::Config {
+            enabled,
+            ..Default::default()
+        };
+        self
+    }
+
+    /// Enforce the no-charge admission for `auto` (ADR-035).
+    ///
+    /// The evidence check covers the curated ladder, the registry tail, the
+    /// measured catalogue and the vision relay alike; direct calls and
+    /// explicit combos keep their own contract.
+    pub fn with_free_gate(mut self, gate: crate::free_routes::FreeGate) -> Self {
+        self.free_gate = Some(gate);
+        self
+    }
+
+    /// Attach the conversation stickiness layer (ADR-033).
+    pub fn with_sticky(mut self, store: Arc<crate::sticky::StickyStore>) -> Self {
+        self.sticky = Some(store);
+        self
+    }
+
+    /// Clear conversation bindings (all tenants, or one). Returns the count.
+    pub fn reset_sticky(&self, tenant: Option<&str>) -> usize {
+        self.sticky
+            .as_ref()
+            .map(|store| store.reset(tenant))
+            .unwrap_or(0)
+    }
+
+    /// Whether the sticky layer is attached (diagnostics and tests).
+    pub fn sticky_enabled(&self) -> bool {
+        self.sticky.is_some()
     }
 
     /// The measured catalogue: provider → the model ids it published.
     pub fn catalog(&self) -> HashMap<String, Vec<String>> {
-        self.catalog
-            .read()
-            .map(|cache| cache.clone())
-            .unwrap_or_default()
+        self.catalog.snapshot().models.clone()
     }
 
     /// Attach a database + registry for combo-name expansion.
@@ -1222,6 +1383,7 @@ impl RoutingBackend {
             config: ComboConfig::default(),
             steps: self.prefix_plan(model),
             combo_name: None,
+            sticky: None,
         };
 
         // `provider/model` ids map straight to a provider backend, which is
@@ -1240,6 +1402,7 @@ impl RoutingBackend {
                     config: ComboConfig::default(),
                     steps: vec![(provider.to_string(), rest.to_string())],
                     combo_name: None,
+                    sticky: None,
                 });
             }
         }
@@ -1265,12 +1428,14 @@ impl RoutingBackend {
                 config,
                 steps: self.prefix_plan(model),
                 combo_name: None,
+                sticky: None,
             });
         }
         Ok(Plan {
             config,
             steps: self.spread_combo(weighted, request),
             combo_name: Some(model.to_string()),
+            sticky: None,
         })
     }
 
@@ -1302,6 +1467,165 @@ impl RoutingBackend {
             .route(model)
             .into_iter()
             .map(|backend| (backend, model.to_string()))
+            .collect()
+    }
+
+    fn auto_task_class(
+        request: &ChatCompletionRequest,
+        inspection: &crate::inspector::RequestInspection,
+    ) -> TaskClass {
+        task_class::request_task_class(request).unwrap_or_else(|| {
+            let tool_names: Vec<_> = request
+                .tools
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| tool.pointer("/function/name")?.as_str())
+                .collect();
+            let system_prompt = request
+                .messages
+                .iter()
+                .filter(|message| matches!(message.role.as_str(), "system" | "developer"))
+                .map(heterion_router_core::ChatMessage::text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            task_class::classify_task(None, None, &system_prompt, &tool_names, inspection).class
+        })
+    }
+
+    fn auto_task_demand(class: TaskClass) -> Option<&'static TaskDemand> {
+        static DEMANDS: std::sync::OnceLock<Option<task_class::TaskDemandsFile>> =
+            std::sync::OnceLock::new();
+        DEMANDS
+            .get_or_init(|| {
+                let result =
+                    if let Some(path) = std::env::var_os("HETERION_ROUTER_TASK_DEMAND_PATH") {
+                        task_class::load_task_demands(std::path::Path::new(&path))
+                    } else {
+                        task_class::parse_task_demands(include_str!(
+                            "../../../docs/research/intelligence/tasks.json"
+                        ))
+                    };
+                result
+                    .map_err(|error| tracing::warn!(?error, "Auto task demands unavailable"))
+                    .ok()
+            })
+            .as_ref()?
+            .tasks
+            .get(class.as_str())
+    }
+
+    fn rank_auto_rows(
+        &self,
+        rows: &mut [Scored<PlanCandidate>],
+        class: TaskClass,
+        sticky: Option<&crate::sticky::StickyTicket>,
+        now_unix: u64,
+    ) -> Vec<usize> {
+        let Some(demand) = Self::auto_task_demand(class) else {
+            for row in rows.iter_mut().filter(|row| row.item.excluded.is_empty()) {
+                row.item.excluded = "task_demand_unavailable".into();
+            }
+            return Vec::new();
+        };
+        let snapshot = self
+            .intelligence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|r| (r.item.provider.as_str(), r.item.model.as_str()))
+            .map(|(provider, model)| format!("{provider}/{model}"))
+            .collect();
+        let sticky_id = sticky
+            .and_then(|ticket| ticket.bound.as_ref())
+            .map(|(provider, model)| format!("{provider}/{model}"));
+        let ranking = auto_intelligence::Request {
+            enabled: true,
+            class,
+            required_scores: demand
+                .scores
+                .iter()
+                .map(|(name, &minimum)| (name.clone(), minimum))
+                .collect(),
+            primary_dimension: demand.primary_dimension.as_deref(),
+            band_thresholds: &[0.0, 20.0, 25.0, 30.0, 45.0, 55.0, 65.0],
+            sticky_id: sticky_id.as_deref(),
+        };
+        let mut candidates = Vec::new();
+        let mut indices = Vec::new();
+        for (i, row) in rows.iter_mut().enumerate() {
+            let item = &mut row.item;
+            let debug = item
+                .intelligence
+                .as_mut()
+                .expect("enabled Auto attaches diagnostics");
+            let mut seconds = None;
+            for (dimension, &minimum) in &demand.scores {
+                let observation = snapshot.get(&item.provider, &item.model, dimension);
+                let freshness = observation.map_or(crate::intelligence::Freshness::Unknown, |o| {
+                    o.freshness(now_unix)
+                });
+                if demand.primary_dimension.as_ref() == Some(dimension)
+                    && freshness == crate::intelligence::Freshness::Fresh
+                {
+                    seconds = observation
+                        .and_then(|o| o.time_per_task_min)
+                        .map(|minutes| minutes * 60.0)
+                        .filter(|s| s.is_finite() && *s >= 0.0);
+                }
+                debug.dimensions.push(PlanDimension {
+                    dimension: dimension.clone(),
+                    minimum,
+                    score: observation.and_then(|o| o.score),
+                    freshness,
+                    source: observation.map(|o| o.source.clone()),
+                    source_url: observation.map(|o| o.source_url.clone()),
+                    as_of: observation.map(|o| o.as_of.clone()),
+                });
+            }
+            let candidate = auto_intelligence::Candidate {
+                id: &ids[i],
+                scores: debug
+                    .dimensions
+                    .iter()
+                    .map(|d| {
+                        (
+                            d.dimension.clone(),
+                            (d.freshness == crate::intelligence::Freshness::Fresh)
+                                .then_some(d.score)
+                                .flatten(),
+                        )
+                    })
+                    .collect(),
+                stale: debug
+                    .dimensions
+                    .iter()
+                    .any(|d| d.freshness == crate::intelligence::Freshness::Stale),
+                cost_class: debug.cost_class,
+                request_cost: debug.cost_estimate,
+                seconds_per_task: seconds,
+                priority: row.effective,
+                // No route-specific mechanical qualification evidence yet (R4).
+                qualified_unknown_mechanical: false,
+                reserve: self.is_local_reserve_provider(&item.provider),
+            };
+            debug.band = candidate.band(&ranking);
+            if !item.excluded.is_empty() {
+                continue;
+            }
+            if let Some(reason) = candidate.exclusion(&ranking) {
+                item.excluded = reason.into();
+                continue;
+            }
+            candidates.push(candidate);
+            indices.push(i);
+        }
+        auto_intelligence::rank_candidates(&candidates, ranking)
+            .into_iter()
+            .map(|i| indices[i])
             .collect()
     }
 
@@ -1375,11 +1699,14 @@ impl RoutingBackend {
         // the registry has never heard of is still reachable through `auto` —
         // as an unverified tail candidate, so a model that answers `404`
         // cannot push a model we know works out of the head of the ladder.
-        for (provider, models) in self.catalog() {
-            if !self.backends.contains_key(&provider) {
+        // One plan reads one immutable snapshot, so a publish cannot change
+        // the pool halfway through the evaluation (ADR-034).
+        let snapshot = self.catalog.snapshot();
+        for (provider, models) in &snapshot.models {
+            if !self.backends.contains_key(provider) {
                 continue;
             }
-            let web_executor = self.is_web_executor(&provider);
+            let web_executor = self.is_web_executor(provider);
             let mut added = 0usize;
             for model in models {
                 if added >= CATALOG_TAIL_LIMIT {
@@ -1395,8 +1722,8 @@ impl RoutingBackend {
                     provider: provider.clone(),
                     model: model.clone(),
                     base_priority: self.base_priority_for(
-                        &provider,
-                        &model,
+                        provider,
+                        model,
                         AUTO_TAIL_BASE_PRIORITY,
                         false,
                     ),
@@ -1480,13 +1807,13 @@ impl RoutingBackend {
                 context_window: if capabilities.context_window > 0 {
                     capabilities.context_window
                 } else {
-                    crate::model_spec::model_spec(model).context_window
+                    crate::model_spec::model_spec_for(provider, model).context_window
                 },
                 supports_vision: capabilities.supports_vision,
                 tool_support: capabilities.tool_support,
                 tier: capabilities.tier,
             },
-            None => crate::model_spec::model_spec(model),
+            None => crate::model_spec::model_spec_for(provider, model),
         }
     }
 
@@ -1501,7 +1828,11 @@ impl RoutingBackend {
     /// at least. The virtual aliases (`auto`, `auto:free`) are routers that
     /// pick a model per request, and the platform refuses an image for some
     /// of them — they are not describers.
-    fn vision_describers(&self, exclude: Option<(&str, &str)>) -> Vec<(String, String)> {
+    fn vision_describers(
+        &self,
+        exclude: Option<(&str, &str)>,
+        admission: Option<&crate::free_routes::FreeAdmission>,
+    ) -> Vec<(String, String)> {
         let mut proven: Vec<((String, String), (u8, f64))> = Vec::new();
         let mut unproven: Vec<((String, String), (u8, f64))> = Vec::new();
         for candidate in self.auto_pool() {
@@ -1513,6 +1844,24 @@ impl RoutingBackend {
                 && candidate.model == model
             {
                 continue;
+            }
+            // The relay is a child upstream of Auto: a describer without a
+            // no-charge proof must not be borrowed either (ADR-035).
+            if let Some(gate) = self.free_gate.as_ref() {
+                let connections = admission
+                    .map(|admission| admission.connections(&candidate.provider))
+                    .unwrap_or(&[]);
+                if gate
+                    .verdict(
+                        &candidate.provider,
+                        &candidate.model,
+                        self.registry.as_deref(),
+                        connections,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
             }
             let spec = self.spec_for(&candidate.provider, &candidate.model);
             if !spec.supports_vision || spec.context_window < MIN_MODEL_WINDOW {
@@ -1570,8 +1919,11 @@ impl RoutingBackend {
         if !blind && !self.vision_saving {
             return None;
         }
-        let describers =
-            self.vision_describers(Some((target_provider.as_str(), target_model.as_str())));
+        let admission = self.free_admission();
+        let describers = self.vision_describers(
+            Some((target_provider.as_str(), target_model.as_str())),
+            admission.as_ref(),
+        );
         if describers.is_empty() {
             tracing::debug!(
                 target = %target_model,
@@ -1647,7 +1999,7 @@ impl RoutingBackend {
     fn context_limit_for(&self, provider: &str, model: &str) -> u32 {
         match self.capabilities_of(provider, model) {
             Some(capabilities) if capabilities.context_window > 0 => capabilities.context_window,
-            _ => crate::context_pruner::model_context_limit(model),
+            _ => crate::context_pruner::model_context_limit_for(provider, model),
         }
     }
 
@@ -1778,47 +2130,161 @@ impl RoutingBackend {
             .is_some_and(|executor| executor == "web")
     }
 
+    /// Whether this provider is the machine's own model server: keyless and
+    /// bound to a loopback address.
+    ///
+    /// The local reserve cannot bill anyone, so `auto` keeps it out of the
+    /// cloud ladder: it is the last group of the plan, and one of the 24
+    /// attempts is held for it when it can answer (plan 2026-12, R0).
+    fn is_local_reserve_provider(&self, provider: &str) -> bool {
+        let Some(registry) = self.registry.as_ref() else {
+            return false;
+        };
+        let Some(entry) = registry.get(provider) else {
+            return false;
+        };
+        entry.auth_type.as_deref() == Some("none")
+            && entry.base_url.as_deref().is_some_and(is_loopback_url)
+    }
+
+    /// The admission snapshot `auto` judges against, taken once per plan or
+    /// relay so one request does not query the connection table per candidate.
+    fn free_admission(&self) -> Option<crate::free_routes::FreeAdmission> {
+        self.free_gate
+            .as_ref()
+            .map(|_| crate::free_routes::FreeAdmission::snapshot(self.db.as_deref()))
+    }
+
+    /// Split the scored pool into the cloud ladder and the local reserve.
+    fn split_off_reserve<'a, T>(
+        &self,
+        scored: Vec<Scored<T>>,
+        provider_of: impl Fn(&T) -> &'a str,
+    ) -> (Vec<Scored<T>>, Vec<Scored<T>>) {
+        scored
+            .into_iter()
+            .partition(|row| !self.is_local_reserve_provider(provider_of(&row.item)))
+    }
+
     /// Build a dynamic Switchyard candidate plan with deterministic time injection.
     pub fn auto_plan_at(&self, request: &ChatCompletionRequest, now: Instant) -> Plan {
-        let inspection = crate::inspector::inspect_request(request);
-        let mut scored_candidates: Vec<Scored<(String, String)>> = Vec::new();
-
-        for candidate in self.auto_pool() {
-            let row = self.evaluate_candidate(&candidate, request, &inspection, now);
-            if row.excluded.is_empty() && row.effective > 0.0 {
-                let tier = self.spec_for(&row.provider, &row.model).tier;
-                scored_candidates.push(Scored {
-                    item: (row.provider, row.model),
-                    effective: row.effective,
-                    base_priority: row.base_priority,
-                    tier,
-                    cooling: row.soft_cooldown < 1.0,
-                });
-            }
-        }
-
-        // Sort by effective priority descending
-        scored_candidates.sort_by(|a, b| {
-            b.effective
-                .partial_cmp(&a.effective)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // The head of the ladder is shared by the models of its own class, so
-        // one model does not burn the quota of the account while its
-        // siblings stand idle.
-        let scored_candidates = self.spread_head(scored_candidates, request);
-
-        let steps: Vec<(String, String)> = scored_candidates
-            .into_iter()
-            .map(|candidate| candidate.item)
-            .collect();
-
+        let (rows, sticky) = self.auto_selection(request, now);
         Plan {
             config: ComboConfig::default(),
-            steps,
+            steps: rows
+                .into_iter()
+                .take_while(|row| row.excluded.is_empty())
+                .map(|row| (row.provider, row.model))
+                .collect(),
             combo_name: Some(AUTO_COMBO_NAME.to_string()),
+            sticky,
         }
+    }
+
+    fn auto_selection(
+        &self,
+        request: &ChatCompletionRequest,
+        now: Instant,
+    ) -> (Vec<PlanCandidate>, Option<crate::sticky::StickyTicket>) {
+        let inspection = crate::inspector::inspect_request(request);
+        let now_unix = crate::sticky::unix_now();
+        let class = self
+            .intelligence_routing
+            .enabled
+            .then(|| Self::auto_task_class(request, &inspection));
+        let specific_class = class.filter(|class| *class != TaskClass::General);
+        let demand = specific_class.and_then(Self::auto_task_demand);
+        let admission = self.free_admission();
+        let sticky = self
+            .sticky
+            .as_ref()
+            .filter(|_| self.rotation)
+            .and_then(|store| store.ticket(request, tenant_of(request), now_unix));
+        let mut rows: Vec<_> = self
+            .auto_pool()
+            .iter()
+            .map(|candidate| {
+                let row = self.evaluate_candidate(
+                    candidate,
+                    request,
+                    &inspection,
+                    now,
+                    admission.as_ref(),
+                    class,
+                    demand,
+                );
+                Scored {
+                    tier: self.spec_for(&row.provider, &row.model).tier,
+                    cooling: row.soft_cooldown < 1.0,
+                    effective: row.effective,
+                    base_priority: row.base_priority,
+                    item: row,
+                }
+            })
+            .collect();
+        let order = if let Some(class) = specific_class {
+            self.rank_auto_rows(&mut rows, class, sticky.as_ref(), now_unix)
+        } else {
+            let valid = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.item.excluded.is_empty() && row.effective > 0.0)
+                .map(|(i, row)| Scored {
+                    item: i,
+                    effective: row.effective,
+                    base_priority: row.base_priority,
+                    tier: row.tier,
+                    cooling: row.cooling,
+                })
+                .collect();
+            let (mut main, mut reserve) =
+                self.split_off_reserve(valid, |i| rows[*i].item.provider.as_str());
+            sort_by_effective(&mut main);
+            sort_by_effective(&mut reserve);
+            let cost = |i: usize| {
+                rows[i]
+                    .item
+                    .intelligence
+                    .as_ref()
+                    .map_or(CostClass::Unknown, |d| d.cost_class)
+            };
+            // General has no intelligence band. Preserve effective order within cost.
+            main.sort_by_key(|row| cost(row.item));
+            let mut order: Vec<_> = self
+                .spread_head(main, request, &rows, cost)
+                .into_iter()
+                .chain(reserve)
+                .map(|row| row.item)
+                .collect();
+            if let (Some(store), Some(ticket)) = (&self.sticky, &sticky) {
+                let mut steps = order
+                    .iter()
+                    .map(|&i| (rows[i].item.provider.clone(), rows[i].item.model.clone()))
+                    .collect();
+                if store.reorder(ticket, &mut steps, |provider| {
+                    self.is_local_reserve_provider(provider)
+                }) && let Some(i) = order.iter().position(|&i| {
+                    rows[i].item.provider == steps[0].0 && rows[i].item.model == steps[0].1
+                }) && cost(order[i]) == cost(order[0])
+                {
+                    order[..=i].rotate_right(1);
+                }
+            }
+            order
+        };
+        let mut pending: Vec<_> = rows.into_iter().map(|row| Some(row.item)).collect();
+        let selected = order
+            .into_iter()
+            .map(|i| pending[i].take().expect("selected row once"));
+        let mut ordered: Vec<_> = selected.collect();
+        ordered.extend(pending.into_iter().flatten().map(|mut row| {
+            if row.excluded.is_empty() {
+                row.excluded = "zero_score".into();
+            }
+            row.effective = 0.0;
+            row
+        }));
+        (ordered, sticky)
     }
 
     /// Draw the head of the ladder among the models of its own class.
@@ -1841,11 +2307,13 @@ impl RoutingBackend {
     ///
     /// With the rotation layer off the ladder order is pinned, so the spread
     /// is off as well.
-    fn spread_head<T: Clone>(
+    fn spread_head(
         &self,
-        scored: Vec<Scored<T>>,
+        scored: Vec<Scored<usize>>,
         request: &ChatCompletionRequest,
-    ) -> Vec<Scored<T>> {
+        rows: &[Scored<PlanCandidate>],
+        cost: impl Fn(usize) -> CostClass,
+    ) -> Vec<Scored<usize>> {
         if !self.rotation || scored.len() < 2 {
             return scored;
         }
@@ -1855,7 +2323,11 @@ impl RoutingBackend {
         // belong to its class.
         let mut peers: Vec<usize> = Vec::new();
         for (index, candidate) in scored.iter().enumerate() {
-            if candidate.tier != head.tier || candidate.effective < floor || candidate.cooling {
+            if cost(candidate.item) != cost(head.item)
+                || candidate.tier != head.tier
+                || candidate.effective < floor
+                || candidate.cooling
+            {
                 break;
             }
             peers.push(index);
@@ -1863,13 +2335,24 @@ impl RoutingBackend {
         if peers.len() < 2 {
             return scored;
         }
+        // Equal peers share a provider's weight instead of multiplying it by catalogue size.
+        let provider = |i: usize| rows[scored[i].item].item.provider.as_str();
+        let mut peer_counts = std::collections::HashMap::new();
+        for &i in &peers {
+            *peer_counts.entry(provider(i)).or_insert(0_u32) += 1;
+        }
         let weighted: Vec<spread::Weighted<usize>> = peers
             .iter()
-            .map(|&index| spread::Weighted::new(index, scored[index].base_priority.max(0.0)))
+            .map(|&index| {
+                spread::Weighted::new(
+                    index,
+                    scored[index].base_priority.max(0.0) / f64::from(peer_counts[provider(index)]),
+                )
+            })
             .collect();
         let order = spread::weighted_shuffle(&weighted, spread::request_seed(request));
         let chosen = order[0];
-        let mut spread: Vec<Scored<T>> = Vec::with_capacity(scored.len());
+        let mut spread: Vec<Scored<usize>> = Vec::with_capacity(scored.len());
         spread.push(scored[chosen].clone());
         for (index, candidate) in scored.into_iter().enumerate() {
             if index != chosen {
@@ -1889,45 +2372,23 @@ impl RoutingBackend {
     /// candidate was dropped, the reason (`no_backend`, `no_vision`,
     /// `no_tools`, `context`, `cooldown`, `breaker`, `zero_score`).
     pub fn auto_plan_debug(&self, request: &ChatCompletionRequest) -> Vec<PlanCandidate> {
-        let inspection = crate::inspector::inspect_request(request);
-        let now = Instant::now();
-        let mut rows: Vec<Scored<PlanCandidate>> = self
-            .auto_pool()
-            .iter()
-            .map(|candidate| {
-                let row = self.evaluate_candidate(candidate, request, &inspection, now);
-                Scored {
-                    tier: self.spec_for(&row.provider, &row.model).tier,
-                    cooling: row.soft_cooldown < 1.0,
-                    effective: row.effective,
-                    base_priority: row.base_priority,
-                    item: row,
-                }
-            })
-            .collect();
-        rows.sort_by(|a, b| {
-            b.effective
-                .partial_cmp(&a.effective)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        // The same spread the plan uses, so the debug view and the plan do
-        // not disagree about who answers.
-        self.spread_head(rows, request)
-            .into_iter()
-            .map(|row| row.item)
-            .collect()
+        self.auto_selection(request, Instant::now()).0
     }
 
     /// Score one candidate of the pool — or say why it cannot be scored.
     ///
     /// The plan and the debug view must never disagree, so both read the
     /// numbers from here.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_candidate(
         &self,
         candidate: &PoolCandidate,
         request: &ChatCompletionRequest,
         inspection: &crate::inspector::RequestInspection,
         now: Instant,
+        admission: Option<&crate::free_routes::FreeAdmission>,
+        class: Option<TaskClass>,
+        demand: Option<&TaskDemand>,
     ) -> PlanCandidate {
         let mut row = PlanCandidate {
             provider: candidate.provider.clone(),
@@ -1938,6 +2399,14 @@ impl RoutingBackend {
             soft_cooldown: 0.0,
             effective: 0.0,
             excluded: String::new(),
+            intelligence: class.map(|task_class| PlanIntelligence {
+                task_class,
+                primary_dimension: demand.and_then(|d| d.primary_dimension.clone()),
+                dimensions: Vec::new(),
+                band: None,
+                cost_class: CostClass::Unknown,
+                cost_estimate: None,
+            }),
         };
 
         // 1. Check if backend exists
@@ -1946,17 +2415,74 @@ impl RoutingBackend {
             return row;
         }
 
+        // A registered Codex executor is already credential-checked at startup.
+        // Classify only its route, never inspect accounts or live quota.
+        let subscription = class.is_some()
+            && candidate.provider == "codex"
+            && self
+                .backends
+                .get("codex")
+                .is_some_and(|backend| backend.name() == "codex")
+            && self
+                .registry
+                .as_ref()
+                .and_then(|registry| registry.get("codex"))
+                .and_then(|entry| entry.executor.as_deref())
+                == Some("codex");
+        if subscription {
+            if let Some(debug) = row.intelligence.as_mut() {
+                debug.cost_class = CostClass::Subscription;
+            }
+            if !self.intelligence_routing.allows_subscription() {
+                row.excluded = "outside_auto_cost_scope".into();
+                return row;
+            }
+        } else if let Some(gate) = &self.free_gate {
+            let connections = admission
+                .map(|a| a.connections(&candidate.provider))
+                .unwrap_or(&[]);
+            if let Err(refusal) = gate.verdict(
+                &candidate.provider,
+                &candidate.model,
+                self.registry.as_deref(),
+                connections,
+            ) {
+                row.excluded = refusal.reason().into();
+                return row;
+            }
+            if let Some(debug) = row.intelligence.as_mut() {
+                debug.cost_class = CostClass::Free;
+                debug.cost_estimate = Some(0.0);
+            }
+        } else if class.is_some() {
+            // No evidence, or a potentially metered route: fail closed until M3b.
+            row.excluded = "no_free_evidence".into();
+            return row;
+        }
+
         // 2. Load model spec
         let spec = self.spec_for(&candidate.provider, &candidate.model);
 
         // 3. Vision constraint
-        if inspection.has_images && !spec.supports_vision {
+        if (inspection.has_images || demand.is_some_and(|d| d.vision)) && !spec.supports_vision {
             row.excluded = "no_vision".to_string();
             return row;
         }
 
+        if demand.is_some_and(|d| d.reasoning)
+            && !self
+                .capabilities_of(&candidate.provider, &candidate.model)
+                .map_or(spec.tier == ModelTier::FrontierReasoning, |caps| {
+                    caps.reasoning
+                })
+        {
+            row.excluded = "no_reasoning".into();
+            return row;
+        }
+
         // 4. Tool constraint & pseudo-tool check
-        if inspection.has_tools {
+        let needs_native_tools = demand.is_some_and(|d| d.tools);
+        if inspection.has_tools || needs_native_tools {
             if spec.tool_support == ToolSupport::None {
                 row.excluded = "no_tools".to_string();
                 return row;
@@ -1968,7 +2494,9 @@ impl RoutingBackend {
                 row.excluded = "no_tools".to_string();
                 return row;
             }
-            if crate::model_spec::is_pseudo_tool_model(&candidate.provider, &candidate.model) {
+            if (needs_native_tools && spec.tool_support != ToolSupport::Native)
+                || crate::model_spec::is_pseudo_tool_model(&candidate.provider, &candidate.model)
+            {
                 // Exclude pseudo-tool models when tools are requested
                 row.excluded = "pseudo_tools".to_string();
                 return row;
@@ -2083,6 +2611,7 @@ impl ChatBackend for RoutingBackend {
             config,
             steps: plan,
             combo_name,
+            sticky: plan_sticky,
         } = self.resolve(&model, &request)?;
         // A model that cannot see the picture is served through a borrowed
         // description of it. The relay borrows one backend directly, so it
@@ -2105,14 +2634,44 @@ impl ChatBackend for RoutingBackend {
         let mut cooled = false;
         // The unified pool holds the whole live catalogue; the budget keeps a
         // request from walking every dead model in it one by one.
-        let attempt_budget = if combo_name.as_deref() == Some(AUTO_COMBO_NAME) {
-            AUTO_MAX_ATTEMPTS
+        //
+        // The local reserve is not a rung of that pool: when one can answer,
+        // the pool keeps AUTO_MAX_ATTEMPTS - 1 attempts and the reserve keeps
+        // the last one, so a long dead tail cannot crowd the machine's own
+        // model out of the budget (plan 2026-12, R0).
+        let is_auto = combo_name.as_deref() == Some(AUTO_COMBO_NAME);
+        let reserve_in_plan = is_auto
+            && plan
+                .iter()
+                .any(|(name, _)| self.is_local_reserve_provider(name));
+        let main_budget = if is_auto {
+            if reserve_in_plan {
+                AUTO_MAX_ATTEMPTS - 1
+            } else {
+                AUTO_MAX_ATTEMPTS
+            }
         } else {
             usize::MAX
         };
-        let mut attempts = 0usize;
+        let mut main_attempts = 0usize;
+        let mut reserve_attempts = 0usize;
+        let mut skip_opencode = false;
+        let mut skip_codex = false;
 
         'candidates: for (name, target_model) in &plan {
+            if (skip_codex && name == "codex") || (skip_opencode && name == "opencode-free") {
+                continue;
+            }
+            // A spent pool does not keep walking its dead tail: the remaining
+            // attempt belongs to the local reserve, which stands last.
+            let is_reserve = is_auto && self.is_local_reserve_provider(name);
+            if is_reserve {
+                if reserve_attempts >= 1 {
+                    continue;
+                }
+            } else if main_attempts >= main_budget {
+                continue;
+            }
             // The cooldown and the probation steer the *ladder*: they decide
             // which candidate to try next. The direct `provider/model` path is
             // left alone on purpose — a client that asked for one model by id
@@ -2239,7 +2798,11 @@ impl ChatBackend for RoutingBackend {
                 let Some(backend) = self.backends.get(name) else {
                     break;
                 };
-                attempts += 1;
+                if is_reserve {
+                    reserve_attempts += 1;
+                } else {
+                    main_attempts += 1;
+                }
                 let attempt_started = std::time::Instant::now();
                 match backend.complete(attempt_request.clone()).await {
                     Ok(response) => {
@@ -2273,7 +2836,17 @@ impl ChatBackend for RoutingBackend {
                             );
                             // Don't attribute — we're failing over.
                             last_error = Some(validation_error);
-                            if attempts >= attempt_budget {
+                            if is_reserve {
+                                // The reserve had its one attempt; nothing
+                                // stands after it.
+                                break 'candidates;
+                            }
+                            if main_attempts >= main_budget {
+                                if reserve_in_plan && reserve_attempts == 0 {
+                                    // The reserve keeps the last slot: leave
+                                    // the retry loop and walk to it.
+                                    break;
+                                }
                                 break 'candidates;
                             }
                             break;
@@ -2289,6 +2862,13 @@ impl ChatBackend for RoutingBackend {
                             tokens_compressed,
                             Some(target_model),
                         );
+                        // The upstream answered: bind the conversation to the
+                        // candidate that actually served it (ADR-033).
+                        if let Some(ticket) = plan_sticky.as_ref()
+                            && let Some(store) = self.sticky.as_ref()
+                        {
+                            store.rebind(ticket, name, target_model, crate::sticky::unix_now());
+                        }
                         return Ok(response);
                     }
                     Err(error) => {
@@ -2366,9 +2946,29 @@ impl ChatBackend for RoutingBackend {
                                 error: Some(error.to_string()),
                             },
                         );
+                        if is_auto && exhausted_codex_pool(name, &error) {
+                            skip_codex = true;
+                            last_error = Some(error);
+                            continue 'candidates;
+                        }
+                        if is_auto && unavailable_opencode_pool(name, &error) {
+                            skip_opencode = true;
+                            last_error = Some(error);
+                            continue 'candidates;
+                        }
                         let transient = Self::is_transient(&error);
                         last_error = Some(error);
-                        if attempts >= attempt_budget {
+                        if is_reserve {
+                            // The reserve had its one attempt; nothing stands
+                            // after it.
+                            break 'candidates;
+                        }
+                        if main_attempts >= main_budget {
+                            if reserve_in_plan && reserve_attempts == 0 {
+                                // The reserve keeps the last slot: leave the
+                                // retry loop and walk to it.
+                                break;
+                            }
                             break 'candidates;
                         }
                         if retry_count < config.max_retries && transient {
@@ -2414,6 +3014,7 @@ impl ChatBackend for RoutingBackend {
                 config,
                 steps: plan,
                 combo_name,
+                sticky: plan_sticky,
             } = match this.resolve(&model, &request) {
                 Ok(resolved) => resolved,
                 // Say the combo store is unavailable instead of streaming a
@@ -2431,15 +3032,40 @@ impl ChatBackend for RoutingBackend {
             let is_failover_plan = combo_name.is_some() || plan.len() > 1;
             let mut cooled = false;
             // Same budget as in `complete`: the pool is the whole catalogue,
-            // the request may not walk all of it.
-            let attempt_budget = if combo_name.as_deref() == Some(AUTO_COMBO_NAME) {
-                AUTO_MAX_ATTEMPTS
+            // the request may not walk all of it, and the local reserve keeps
+            // the last attempt when one can answer.
+            let is_auto = combo_name.as_deref() == Some(AUTO_COMBO_NAME);
+            let reserve_in_plan = is_auto
+                && plan
+                    .iter()
+                    .any(|(name, _)| this.is_local_reserve_provider(name));
+            let main_budget = if is_auto {
+                if reserve_in_plan {
+                    AUTO_MAX_ATTEMPTS - 1
+                } else {
+                    AUTO_MAX_ATTEMPTS
+                }
             } else {
                 usize::MAX
             };
-            let mut attempts = 0usize;
+            let mut main_attempts = 0usize;
+            let mut reserve_attempts = 0usize;
+            let mut skip_opencode = false;
+            let mut skip_codex = false;
 
             'candidates: for (name, target_model) in &plan {
+                if (skip_codex && name == "codex") || (skip_opencode && name == "opencode-free") {
+                    continue;
+                }
+                // A spent pool does not keep walking its dead tail.
+                let is_reserve = is_auto && this.is_local_reserve_provider(name);
+                if is_reserve {
+                    if reserve_attempts >= 1 {
+                        continue;
+                    }
+                } else if main_attempts >= main_budget {
+                    continue;
+                }
                 // Same rule as in `complete`: the cooldown and the probation
                 // steer the ladder, not the direct `provider/model` path.
                 if is_failover_plan {
@@ -2554,7 +3180,11 @@ impl ChatBackend for RoutingBackend {
                     let Some(backend) = this.backends.get(name).cloned() else {
                         break;
                     };
-                    attempts += 1;
+                    if is_reserve {
+                        reserve_attempts += 1;
+                    } else {
+                        main_attempts += 1;
+                    }
                     let attempt_started = std::time::Instant::now();
                     let mut stream = backend.stream(attempt_request.clone());
 
@@ -2579,6 +3209,13 @@ impl ChatBackend for RoutingBackend {
                                 if tx.send(item).await.is_err() {
                                     return;
                                 }
+                            }
+                            // A terminal SSE frame: the conversation keeps
+                            // the candidate that streamed it (ADR-033).
+                            if let Some(ticket) = plan_sticky.as_ref()
+                                && let Some(store) = this.sticky.as_ref()
+                            {
+                                store.rebind(ticket, name, target_model, crate::sticky::unix_now());
                             }
                             return;
                         }
@@ -2645,9 +3282,29 @@ impl ChatBackend for RoutingBackend {
                                     error: Some(error.to_string()),
                                 },
                             );
+                            if is_auto && exhausted_codex_pool(name, &error) {
+                                skip_codex = true;
+                                last_error = Some(error);
+                                continue 'candidates;
+                            }
+                            if is_auto && unavailable_opencode_pool(name, &error) {
+                                skip_opencode = true;
+                                last_error = Some(error);
+                                continue 'candidates;
+                            }
                             let transient = Self::is_transient(&error);
                             last_error = Some(error);
-                            if attempts >= attempt_budget {
+                            if is_reserve {
+                                // The reserve had its one attempt; nothing
+                                // stands after it.
+                                break 'candidates;
+                            }
+                            if main_attempts >= main_budget {
+                                if reserve_in_plan && reserve_attempts == 0 {
+                                    // The reserve keeps the last slot: leave
+                                    // the retry loop and walk to it.
+                                    break;
+                                }
                                 break 'candidates;
                             }
                             if retry_count < config.max_retries && transient {
@@ -2701,6 +3358,36 @@ impl ChatBackend for RoutingBackend {
         Box::pin(ReceiverStream::new(rx))
     }
 }
+
+// ADR-037: Codex returns 429 only after exhausting its internal account pool.
+// This affects this Auto traversal only, not cooldowns or direct calls.
+fn exhausted_codex_pool(provider: &str, error: &GatewayError) -> bool {
+    provider == "codex"
+        && match error {
+            GatewayError::Upstream(message) => {
+                upstream_status_or_recovered(message) == Some(429)
+                    || message
+                        .starts_with("codex: every account is cooling down or needs a re-login")
+            }
+            GatewayError::Egress(message) => {
+                message.starts_with("codex: all accounts have unavailable egress")
+            }
+            _ => false,
+        }
+}
+
+// This specific refusal affected the entire anonymous pool. Skip its siblings
+// only for the current auto plan, without tripping the provider breaker.
+fn unavailable_opencode_pool(provider: &str, error: &GatewayError) -> bool {
+    provider == "opencode-free"
+        && matches!(error, GatewayError::Upstream(message)
+            if upstream_status_or_recovered(message) == Some(400)
+                && message.contains("Model is unavailable"))
+}
+
+#[cfg(test)]
+#[path = "normal_auto_mix.rs"]
+mod normal_auto_mix;
 
 #[cfg(test)]
 mod tests {
@@ -2788,6 +3475,267 @@ mod tests {
     }
 
     #[test]
+    fn auto_intelligence_reload_keeps_debug_and_plan_in_sync() {
+        let db = memory_db();
+        let store = Arc::new(crate::intelligence::IntelligenceStore::load(&db));
+        let caps: Vec<_> = ["big-pickle", "beam-free", "iceman-free"]
+            .into_iter()
+            .map(|model| heterion_router_db::repos::ModelCapabilityRow {
+                provider: "opencode-free".into(),
+                model_id: model.into(),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                attachment: Some(false),
+                limit_context: Some(128_000),
+                limit_output: None,
+                family: None,
+                real_context: None,
+                tier: None,
+            })
+            .collect();
+        let router = routing_with_db(&db, &["opencode-free"])
+            .with_capabilities(Arc::new(CapabilityStore::from_rows(&caps)))
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
+            .with_intelligence_routing(true);
+        router.attach_intelligence(Arc::clone(&store));
+        let mut req = request("heterion-router/auto");
+        req.messages
+            .insert(0, ChatMessage::plain("system", "design"));
+        assert!(router.auto_plan(&req).steps.is_empty());
+        db.connection()
+            .execute_batch(
+                "INSERT INTO model_intelligence
+            (provider,model_id,dimension,score,as_of,source,source_url) VALUES
+            ('opencode-free','big-pickle','general',80,date('now'),'aa','https://example.test/a'),
+            ('opencode-free','beam-free','general',56,date('now'),'aa','https://example.test/b'),
+            ('opencode-free','iceman-free','general',54,date('now'),'aa','https://example.test/c')",
+            )
+            .unwrap();
+        store.reload(&db).unwrap();
+        let steps = router.auto_plan(&req).steps;
+        assert_eq!(
+            steps.iter().map(|s| s.1.as_str()).collect::<Vec<_>>(),
+            ["beam-free", "big-pickle"]
+        );
+        let debug = router.auto_plan_debug(&req);
+        assert!(
+            debug
+                .iter()
+                .any(|r| r.model == "iceman-free" && r.excluded == "below_intelligence_minimum")
+        );
+        assert_eq!(
+            debug
+                .into_iter()
+                .filter(|r| r.excluded.is_empty())
+                .map(|r| (r.provider, r.model))
+                .collect::<Vec<_>>(),
+            steps
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_skips_unavailable_opencode_for_this_request_only() {
+        for (provider, message) in [
+            ("codex", "upstream status 400: Model is unavailable."),
+            ("opencode-free", "upstream status 400: bad payload"),
+            (
+                "opencode-free",
+                "upstream status 429: Model is unavailable.",
+            ),
+        ] {
+            assert!(!unavailable_opencode_pool(
+                provider,
+                &GatewayError::Upstream(message.into())
+            ));
+        }
+        #[derive(Debug)]
+        struct Pool(&'static str);
+        #[async_trait]
+        impl ChatBackend for Pool {
+            fn name(&self) -> &'static str {
+                self.0
+            }
+            async fn complete(
+                &self,
+                req: ChatCompletionRequest,
+            ) -> Result<ChatCompletionResponse, GatewayError> {
+                if self.0 == "codex" {
+                    return EchoBackend.complete(req).await;
+                }
+                Err(GatewayError::Upstream(
+                    "upstream status 400: Model is unavailable.".into(),
+                ))
+            }
+            fn stream(&self, req: ChatCompletionRequest) -> ChunkStream {
+                if self.0 == "codex" {
+                    return EchoBackend.stream(req);
+                }
+                Box::pin(futures::stream::once(async {
+                    Err(GatewayError::Upstream(
+                        "upstream status 400: Model is unavailable.".into(),
+                    ))
+                }))
+            }
+        }
+        let db = memory_db();
+        let mut router = routing_with_db(&db, &["opencode-free", "codex"])
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
+            .with_intelligence_routing(true)
+            .with_rotation(false);
+        for provider in ["opencode-free", "codex"] {
+            Arc::get_mut(&mut router.backends)
+                .unwrap()
+                .insert(provider.into(), Arc::new(Pool(provider)));
+        }
+        db.connection().execute_batch(
+            "INSERT INTO model_intelligence(provider,model_id,dimension,score,as_of,source,source_url) VALUES
+             ('opencode-free','big-pickle','general',10,date('now'),'fixture','https://example.test/a'),
+             ('opencode-free','beam-free','general',10,date('now'),'fixture','https://example.test/b'),
+             ('codex','gpt-6.3-astra','general',10,date('now'),'fixture','https://example.test/c')",
+        ).unwrap();
+        router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(&db)));
+        let auto = |token| {
+            let mut req = stamped("auto", token);
+            req.extra
+                .insert(task_class::TASK_CLASS_FIELD.into(), json!("mechanical"));
+            req
+        };
+        let steps = router.auto_plan(&auto("plan")).steps;
+        assert_eq!(
+            steps.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["opencode-free", "opencode-free", "codex"]
+        );
+        assert_eq!(
+            router.complete(auto("plain")).await.unwrap().model,
+            "gpt-6.3-astra"
+        );
+        let mut req = auto("sse");
+        req.stream = true;
+        router.stream(req).next().await.unwrap().unwrap();
+        assert_eq!(router.failed_attempts("plain").len(), 1);
+        assert_eq!(router.failed_attempts("sse").len(), 1);
+    }
+
+    #[test]
+    fn auto_intelligence_scope_requires_a_ready_codex_and_never_admits_metered() {
+        use auto_intelligence::CostScope;
+        let db = memory_db();
+        let mut router = routing_with_db(&db, &["opencode-free", "codex", "agentrouter"])
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
+            .with_intelligence_routing(true);
+        let req = request("auto");
+        let has = |router: &RoutingBackend, provider: &str| {
+            router
+                .auto_plan(&req)
+                .steps
+                .iter()
+                .any(|(p, _)| p == provider)
+        };
+        assert!(!has(&router, "codex"), "wrong executor must not qualify");
+        Arc::get_mut(&mut router.backends).unwrap().insert(
+            "codex".into(),
+            Arc::new(StatusBackend {
+                name: "codex",
+                status: 429,
+            }),
+        );
+        assert!(has(&router, "codex"), "default scope with no quota record");
+        let debug = router.auto_plan_debug(&req);
+        let codex = debug
+            .iter()
+            .find(|row| row.provider == "codex" && row.excluded.is_empty())
+            .unwrap();
+        let detail = codex.intelligence.as_ref().unwrap();
+        assert_eq!(detail.cost_class, CostClass::Subscription);
+        assert_eq!(detail.cost_estimate, None);
+        router.intelligence_routing.cost_scope = CostScope::Free;
+        assert!(has(&router, "opencode-free"));
+        assert!(!has(&router, "codex"));
+        router.intelligence_routing.cost_scope = CostScope::All;
+        assert!(has(&router, "codex"));
+        assert!(!has(&router, "agentrouter"));
+        router.intelligence_routing.enabled = false;
+        assert!(!has(&router, "codex"));
+        assert!(has(&router, "opencode-free"));
+        assert_eq!(
+            router
+                .resolve("agentrouter/gpt-5.6-sol", &req)
+                .unwrap()
+                .steps,
+            [("agentrouter".to_owned(), "gpt-5.6-sol".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_intelligence_keeps_sticky_and_the_reserved_attempt() {
+        let db = memory_db();
+        let mut router = routing_with_db(&db, &["codex", "heterion-local"])
+            .with_free_gate(crate::free_routes::FreeGate::configured())
+            .with_intelligence_routing(true);
+        let backends = Arc::get_mut(&mut router.backends).unwrap();
+        backends.insert(
+            "codex".into(),
+            Arc::new(StatusBackend {
+                name: "codex",
+                status: 404,
+            }),
+        );
+        backends.insert("heterion-local".into(), Arc::new(EchoBackend));
+        let registry = router.registry.clone().unwrap();
+        let models = &registry.get("codex").unwrap().models;
+        assert!(models.len() >= AUTO_MAX_ATTEMPTS);
+        let bound = &models.last().unwrap().id;
+        {
+            let conn = db.connection();
+            let mut insert = conn
+                .prepare(
+                    "INSERT INTO model_intelligence
+                (provider,model_id,dimension,score,as_of,source,source_url)
+                VALUES (?1,?2,'general',10,date('now'),'fixture','https://example.test/score')",
+                )
+                .unwrap();
+            for model in models {
+                insert.execute(["codex", model.id.as_str()]).unwrap();
+            }
+            insert.execute(["heterion-local", "default"]).unwrap();
+        }
+        router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(&db)));
+        let sticky = Arc::new(crate::sticky::StickyStore::new(vec![1], 10, 3600));
+        sticky.bind("anonymous", "session", "codex", bound);
+        let mut req = stamped("auto", "test-attempts");
+        req.extra
+            .insert(crate::sticky::STICKY_SESSION_FIELD.into(), json!("session"));
+        req.extra
+            .insert(task_class::TASK_CLASS_FIELD.into(), json!("mechanical"));
+        let router = router.with_sticky(sticky);
+        let plan = router.auto_plan(&req);
+        assert_eq!(plan.steps.first().unwrap().1, *bound);
+        assert_eq!(plan.steps.last().unwrap().0, "heterion-local");
+        let debug = router.auto_plan_debug(&req);
+        assert_eq!(debug[0].model, *bound);
+        assert_eq!(router.complete(req).await.unwrap().model, "default");
+        assert_eq!(
+            router.failed_attempts("test-attempts").len(),
+            AUTO_MAX_ATTEMPTS - 1
+        );
+    }
+
+    #[test]
+    fn auto_intelligence_explicit_general_wins_over_the_heuristic() {
+        let db = memory_db();
+        let router = routing_with_db(&db, &["opencode-free"])
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
+            .with_intelligence_routing(true);
+        let mut req = request("auto");
+        req.messages
+            .insert(0, ChatMessage::plain("system", "design"));
+        assert!(router.auto_plan(&req).steps.is_empty());
+        req.extra
+            .insert(task_class::TASK_CLASS_FIELD.into(), json!("general"));
+        assert!(!router.auto_plan(&req).steps.is_empty());
+    }
+
+    #[test]
     fn the_debug_plan_explains_every_candidate() {
         // A candidate that is not in the plan must say why: an operator who
         // asks "why is this model not answering" gets an answer, not a guess.
@@ -2844,6 +3792,10 @@ mod tests {
         )));
         assert!(!is_backend_outage(&GatewayError::InvalidRequest(
             "messages is empty".to_string()
+        )));
+        // A dead proxy says nothing about the provider behind it.
+        assert!(!is_backend_outage(&GatewayError::Egress(
+            "proxy refused the CONNECT".to_string()
         )));
     }
 
@@ -3138,6 +4090,8 @@ mod tests {
                 refresh_token: None,
                 expires_at: None,
                 api_key: Some(format!("secret-for-{id}")),
+                proxy_url: None,
+                proxy_enabled: true,
                 provider_specific_data: None,
             },
         )

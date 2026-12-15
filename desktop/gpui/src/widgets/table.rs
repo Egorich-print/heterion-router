@@ -70,9 +70,10 @@ pub fn defined_header(columns: &[ColumnDef]) -> AnyElement {
     for column in columns {
         let cell = apply_column_layout(
             div()
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::muted())
+                .truncate()
                 .child(column.label),
             *column,
         );
@@ -91,40 +92,45 @@ pub fn defined_row(columns: &[ColumnDef], cells: Vec<AnyElement>, row_height: f3
     let mut iter = cells.into_iter();
     for column in columns {
         let content = iter.next().unwrap_or_else(|| div().into_any_element());
-        let cell =
-            apply_column_layout(div().flex().items_center().min_w_0(), *column).child(content);
+        let cell = apply_column_layout(div().flex().items_center().min_w_0(), *column)
+            .when(column.align == ColumnAlign::Right, |cell| {
+                cell.justify_end().font_family(theme::MONO_FAMILY)
+            })
+            .child(content);
         row = row.child(cell);
     }
     row.into_any_element()
 }
 
-/// The common shell of a header row.
-fn header_row_shell() -> gpui::Div {
+/// Equal insets and column gaps for both headers and rows.
+fn row_shell() -> gpui::Div {
     div()
         .flex()
+        .flex_shrink_0()
         .items_center()
-        .gap_3()
+        .gap(px(theme::COLUMN_GAP))
         .w_full()
-        .px(px(10.0))
-        .py(px(7.0))
+        .min_w_0()
+        .px_3()
         .border_b_1()
-        .border_color(theme::border())
+        .border_color(theme::rule())
+}
+
+/// The common shell of a header row.
+fn header_row_shell() -> gpui::Div {
+    row_shell()
+        .min_h(px(theme::DENSE_ROW_HEIGHT))
+        .bg(theme::bg())
 }
 
 /// The common shell of a data row.
 fn data_row_shell(row_height: f32) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_3()
-        .w_full()
-        .px(px(10.0))
+    row_shell()
         .h(px(row_height))
-        .border_b_1()
-        .border_color(theme::border())
+        .hover(|style| style.bg(theme::raised()))
 }
 
-/// A bordered panel that fills the width of its parent.
+/// A table surface with a rule above its first row.
 pub fn table_panel<I, T>(children: I) -> gpui::Div
 where
     I: IntoIterator<Item = T>,
@@ -134,10 +140,10 @@ where
         .flex()
         .flex_col()
         .w_full()
-        .bg(theme::panel())
-        .border_1()
-        .border_color(theme::border())
-        .rounded(px(theme::RADIUS))
+        .min_w_0()
+        .bg(theme::bg())
+        .border_t_1()
+        .border_color(theme::rule())
         .overflow_hidden()
         .children(children)
 }
@@ -193,51 +199,21 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// One row of a table. The cells are laid out in equal columns.
-pub fn table_row(cells: Vec<gpui::AnyElement>) -> impl IntoElement {
-    let mut cells = cells;
-    while cells.len() < 3 {
-        cells.push(div().into_any_element());
-    }
-    div()
-        .flex()
-        .gap_3()
-        .px(px(10.0))
-        .py(px(7.0))
-        .border_b_1()
-        .border_color(theme::border())
-        .child(cells.remove(0))
-        .child(cells.remove(0))
-        .child(cells.remove(0))
-}
-
-/// The container of a table: a bordered panel around the rows.
+/// The container of a table: rows on the page background.
 pub fn table<I, T>(children: I) -> impl IntoElement
 where
     I: IntoIterator<Item = T>,
     T: IntoElement,
 {
-    div()
-        .flex()
-        .flex_col()
-        .bg(theme::panel())
-        .border_1()
-        .border_color(theme::border())
-        .rounded(px(theme::RADIUS))
-        .overflow_hidden()
-        .children(children)
+    table_panel(children)
 }
 
-/// A row of a table with an arbitrary number of cells, each in an equal
-/// column — for views that need more or fewer than three columns.
+/// A row with any number of cells; callers set the cell widths.
 pub fn cells_row(cells: Vec<gpui::AnyElement>) -> impl IntoElement {
-    div()
-        .flex()
-        .gap_3()
-        .px(px(10.0))
-        .py(px(7.0))
-        .border_b_1()
-        .border_color(theme::border())
+    row_shell()
+        .min_h(px(theme::DENSE_ROW_HEIGHT))
+        .py_1()
+        .hover(|style| style.bg(theme::raised()))
         .children(cells)
 }
 
