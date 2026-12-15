@@ -3,7 +3,7 @@
 Heterion Router — OpenAI-совместимый шлюз к LLM-провайдерам на Rust: один `baseURL` и один свой API-ключ вместо ключа каждого провайдера, роутинг по комбо с failover, кэш, бюджеты, guardrails, аудит и встроенный админ-интерфейс — веб-дашборд на Svelte и нативное приложение на GPUI. Шлюз держит ключи провайдеров в своей зашифрованной БД, а клиентам (OpenAI SDK, Claude Code, Cursor, агенты) выдаёт уже свои ключи.
 
 ![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)
-![Platform](https://img.shields.io/badge/gateway-Linux%20%7C%20macOS%20%C2%B7%20desktop-macOS-lightgrey.svg)
+![Platform](https://img.shields.io/badge/gateway-Linux%20%7C%20macOS%20%C2%B7%20desktop%3A%20macOS-lightgrey.svg)
 ![Version](https://img.shields.io/badge/version-0.1.0-informational.svg)
 
 <p align="center">
