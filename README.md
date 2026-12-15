@@ -6,7 +6,9 @@ Heterion Router — OpenAI-совместимый шлюз к LLM-провайд
 ![Platform](https://img.shields.io/badge/gateway-Linux%20%7C%20macOS%20%C2%B7%20desktop-macOS-lightgrey.svg)
 ![Version](https://img.shields.io/badge/version-0.1.0-informational.svg)
 
-<img src="desktop/gpui/packaging/icons/icon.png" alt="Heterion Router" width="96" />
+<p align="center">
+  <img src="desktop/gpui/packaging/icons/icon.png" alt="Heterion Router" width="512" />
+</p>
 
 ## Подключение клиента
 
