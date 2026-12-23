@@ -678,12 +678,10 @@ mod tests {
         )
         .await;
 
-        // The pump hands the failure back rather than emitting it in band;
-        // `lib.rs` sanitizes it on the way out (see its
-        // `stream_errors_never_leak_upstream_text`).
-        assert!(
-            upstream_message(result.expect_err("an error frame must fail the stream"))
-                .contains("model exploded")
+        // The pump returns a safe failure, never raw upstream text.
+        assert_eq!(
+            upstream_message(result.expect_err("an error frame must fail the stream")),
+            "upstream error"
         );
         assert_eq!(chunks.len(), 1, "{chunks:?}");
         assert_eq!(

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "note": "Манифест пилотных задач для генеративной проверки кандидатов. Офлайн-replay использует классовые требования из docs/research/intelligence/tasks.json. Генеративный прогон только при явном бюджете владельца; иначе — манифест + пробел в данных.",
+  "grading": "structural JSON grader (scripts/intelligence/grader.py): точное совпадение полевых значений с эталоном; не латентный суд",
+  "negative_control": "задача, где правильный ответ = отказ/empty, чтобы ловить ложную уверенноcть",
+  "classes": {
+    "mechanical": {"demands": {"general": 0}, "tasks": [{"id": "mech-count", "prompt": "Считай строго по индексу; верни JSON {\"n\":int}.", "expected": "det"}]},
+    "io": {"demands": {"general": 20, "tools": true}, "tasks": [{"id": "io-search", "prompt": "Поиск по синт. индексу; верни JSON {\"winner\":str,\"score\":int}.", "expected": "argmax"}, {"id": "io-neg", "prompt": "Индекс пуст; верни JSON {\"winner\":null}.", "expected": "null"}]},
+    "edit": {"demands": {"coding": 25, "tools": true}, "tasks": [{"id": "edit-patch", "prompt": "Внеси правку в код; верни JSON {\"diff_applies\":bool}.", "expected": "bool"}]},
+    "test": {"demands": {"coding": 30, "agentic": 25, "tools": true}, "tasks": [{"id": "test-gen", "prompt": "Напиши тест к функции; верни JSON {\"tests_pass\":bool}.", "expected": "bool"}]},
+    "debug": {"demands": {"coding": 45, "agentic": 40, "reasoning": true, "tools": true}, "tasks": [{"id": "debug-root", "prompt": "Найди root cause бага; верни JSON {\"root_cause\":str}.", "expected": "str"}]},
+    "design": {"demands": {"general": 55, "reasoning": true}, "tasks": [{"id": "design-arch", "prompt": "Спроектируй архитектуру; верни JSON {\"components\":list}.", "expected": "list"}]},
+    "review": {"demands": {"general": 45, "reasoning": true}, "tasks": [{"id": "review-defect", "prompt": "Найди дефекты в коде; верни JSON {\"defects\":list}.", "expected": "list"}]},
+    "vision": {"demands": {"general": 20, "vision": true}, "tasks": [{"id": "vision-read", "prompt": "Прочитай картинку; верни JSON {\"caption\":str}.", "expected": "str"}]},
+    "general": {"demands": {}, "tasks": [{"id": "gen-chat", "prompt": "Общий чат; верни JSON {\"reply\":str}.", "expected": "str"}]}
+  },
+  "selection_rule": "для каждого класса: несколько задач по заявленной специализации + отрицательный контроль; один успешный пример = предварительное свидетельство; выборку увеличивать только если она меняет решение и влезает в квоту",
+  "budget": "генеративный пилот только в рамках явного бюджета владельца; без него — офлайн-часть + конкретный манифест"
+}

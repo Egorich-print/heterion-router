@@ -120,6 +120,14 @@ async fn a_quota_reading_is_read_from_the_answer() {
 #[tokio::test]
 async fn a_refusal_names_the_remaining_budget() {
     let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"data":[{"id":"deepseek-v4.1-flash"}]})),
+        )
+        .mount(&upstream)
+        .await;
     // Both routes answer the same way: the probe of an `openai-responses`
     // provider goes to `/responses`, of an `openai` one to `/chat/completions`.
     for route in ["/v1/chat/completions", "/v1/responses"] {
@@ -367,6 +375,8 @@ async fn a_reading_with_a_multiline_answer_keeps_its_state() {
                 .to_string(),
         }),
         error: None,
+        measured_unix: 0,
+        generation: 0,
     };
     provider_sync::store_outcome(&db, &outcome);
 

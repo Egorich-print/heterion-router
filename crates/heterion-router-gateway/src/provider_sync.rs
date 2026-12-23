@@ -12,7 +12,7 @@
 //! platform that says nothing conclusive yields `unknown`, never a guess.
 
 use crate::catalog::{self, CatalogModel};
-use crate::provider_status::{FailureClass, ProviderHealth};
+use crate::provider_status::{FailureClass, ProbeOutcome, ProviderHealth, ProviderReason};
 use crate::quota::{self, QuotaReading};
 use futures::StreamExt;
 use heterion_router_db::repos;
@@ -28,6 +28,112 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 /// own. The same word is used by `SyncCoordinator::invalidate_credential`
 /// when a keyless credential changes.
 pub const ANONYMOUS_CONNECTION: &str = "anonymous";
+
+/// The anonymous local reserve must keep the same loopback URL in every pass.
+pub fn local_keyless_base_url(registry: &ProviderRegistry) -> Option<String> {
+    let configured = std::env::var_os("HETERION_LOCAL_BASE_URL");
+    let override_url = match configured.as_ref() {
+        Some(value) => Some(value.to_str()?),
+        None => None,
+    };
+    local_keyless_base_url_from(registry, override_url)
+}
+
+fn local_keyless_base_url_from(
+    registry: &ProviderRegistry,
+    override_url: Option<&str>,
+) -> Option<String> {
+    let configured = override_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .or_else(|| registry.base_url("heterion-local"))?;
+    let base_url = crate::placeholders::expand_placeholders(configured)?;
+    is_local_keyless_url(&base_url).then_some(base_url)
+}
+
+pub(crate) fn is_local_keyless_url(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some((scheme, rest)) = base_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = url.host_str().unwrap_or_default();
+    matches!(scheme, "http" | "https")
+        && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        && (authority == host
+            || authority
+                .strip_prefix(host)
+                .is_some_and(|suffix| suffix.starts_with(':')))
+        && !authority.contains('@')
+        && !base_url.contains(['\\', '{', '}'])
+        && !base_url
+            .chars()
+            .any(|ch| ch.is_ascii_control() || ch == ' ')
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+/// A local proof is for the exact chat endpoint, within the same 24-hour
+/// window as the provider probe panel. Invalid timestamps fail closed.
+pub fn local_keyless_probe_served(conn: &rusqlite::Connection, base_url: &str) -> bool {
+    let Some(probe) = repos::get_provider_probe(conn, "heterion-local") else {
+        return false;
+    };
+    probe.url == crate::openai::resolve_chat_url(base_url)
+        && probe.reason == crate::provider_status::ProviderReason::Served.as_str()
+        && matches!(probe.status, Some(200..=299))
+        && conn
+            .query_row(
+                "SELECT datetime(?1) > datetime('now', '-24 hours') AND datetime(?1) <= datetime('now')",
+                [&probe.probed_at],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+}
+
+/// Store the observation shared by startup and the manual probe.
+pub fn store_provider_probe(
+    db: &heterion_router_db::Db,
+    provider: &str,
+    base_url: &str,
+    outcome: &ProbeOutcome,
+) {
+    let guard = db.connection();
+    if provider == "heterion-local" {
+        if !is_local_keyless_url(base_url)
+            || outcome.url != crate::openai::resolve_chat_url(base_url)
+        {
+            return;
+        }
+        // A missing response neither revokes nor renews a fresh same-URL proof.
+        if outcome.status.is_none()
+            && outcome.reason == ProviderReason::Unknown
+            && local_keyless_probe_served(&guard, base_url)
+        {
+            return;
+        }
+    }
+    let _ = repos::upsert_provider_probe(
+        &guard,
+        &repos::ProviderProbeRow {
+            provider: provider.to_string(),
+            url: outcome.url.clone(),
+            status: outcome.status.map(i64::from),
+            reason: outcome.reason.as_str().to_string(),
+            body_excerpt: outcome.body.clone(),
+            probed_at: String::new(),
+        },
+    );
+}
+
+/// Never follow a local measurement off-machine through a proxy or redirect.
+pub fn local_keyless_http(timeout: std::time::Duration) -> Result<reqwest::Client, reqwest::Error> {
+    heterion_router_http::client::loopback_client_builder()
+        .timeout(timeout)
+        .build()
+}
 
 /// What one connection's measurement produced.
 #[derive(Debug, Clone)]
@@ -48,6 +154,10 @@ pub struct SyncOutcome {
     pub quota: Option<QuotaReading>,
     /// What went wrong, when something did.
     pub error: Option<String>,
+    /// When this measurement started; a late older result is ignored.
+    pub measured_unix: i64,
+    /// Credential generation this measurement ran under.
+    pub generation: u64,
 }
 
 /// The models a platform lists, fetched with `token`.
@@ -58,10 +168,27 @@ pub async fn fetch_catalog(
     base_url: &str,
     token: &str,
 ) -> Result<Vec<CatalogModel>, String> {
+    if format == Some("gemini") {
+        return fetch_gemini_catalog(http, provider, base_url, token).await;
+    }
     let Some(url) = catalog::models_url(format, base_url) else {
         return Err("the provider declares no models endpoint".to_string());
     };
-    let mut request = http.get(&url);
+    let body = catalogue_page(http, provider, format, &url, token).await?;
+    if provider == "agentrouter" {
+        return catalog::agentrouter_catalog(&body);
+    }
+    catalog::try_parse_catalog(&body)
+}
+
+async fn catalogue_page(
+    http: &reqwest::Client,
+    provider: &str,
+    format: Option<&str>,
+    url: &str,
+    token: &str,
+) -> Result<String, String> {
+    let mut request = http.get(url);
     for (name, value) in catalog::catalog_headers(provider, format, token) {
         request = request.header(name, value);
     }
@@ -77,7 +204,61 @@ pub async fn fetch_catalog(
     if !status.is_success() {
         return Err(format!("catalogue answered HTTP {status}"));
     }
-    Ok(catalog::parse_catalog(&body))
+    Ok(body)
+}
+
+/// Gemini lists its models page by page (nextPageToken) and publishes
+/// input_token_limit + supportedGenerationMethods instead of the generic
+/// OpenAI fields. AI Studio shows the full list; a single unpaginated
+/// /v1beta/models call returns only the first page, so the fetch walks all
+/// pages up to a bounded number and feeds the entries into the same parser.
+async fn fetch_gemini_catalog(
+    http: &reqwest::Client,
+    provider: &str,
+    base_url: &str,
+    token: &str,
+) -> Result<Vec<CatalogModel>, String> {
+    let Some(base) = catalog::models_url(Some("gemini"), base_url) else {
+        return Err("the provider declares no models endpoint".to_string());
+    };
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let mut page_token: Option<String> = None;
+    let mut seen_tokens: HashSet<String> = HashSet::new();
+    for _ in 0..100 {
+        let mut url = reqwest::Url::parse(&base)
+            .map_err(|error| format!("catalogue URL invalid: {error}"))?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("pageSize", "1000");
+            if let Some(token) = page_token.as_deref() {
+                query.append_pair("pageToken", token);
+            }
+        }
+        let body = catalogue_page(http, provider, Some("gemini"), url.as_str(), token).await?;
+        let value: serde_json::Value =
+            serde_json::from_str(&body).map_err(|_| "catalogue: invalid JSON".to_string())?;
+        let page = value
+            .get("models")
+            .or_else(|| value.get("data"))
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "catalogue: missing model list".to_string())?;
+        entries.extend(page.iter().cloned());
+        let next = value
+            .get("nextPageToken")
+            .or_else(|| value.get("next_page_token"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|token| !token.is_empty());
+        let Some(next) = next else {
+            break;
+        };
+        if !seen_tokens.insert(next.to_string()) {
+            return Err("catalogue pagination loop: repeated page token".to_string());
+        }
+        page_token = Some(next.to_string());
+    }
+    let combined = serde_json::json!({ "models": entries }).to_string();
+    catalog::try_parse_catalog(&combined)
 }
 
 /// Client version the Codex catalogue request expects (measured
@@ -125,11 +306,15 @@ pub async fn fetch_codex_catalog(
         .get_with_headers(&url, &borrowed)
         .await
         .map_err(|error| error.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("catalogue answered HTTP {status}"));
+    }
     let body = response
         .text()
         .await
         .map_err(|error| format!("catalogue answer unreadable: {error}"))?;
-    Ok(crate::catalog::parse_codex_catalog(&body))
+    catalog::try_parse_codex_catalog(&body)
 }
 
 /// The quota of one provider, read from a minimal request.
@@ -525,7 +710,9 @@ fn jitter_factor(key: &str) -> f64 {
 
 #[derive(Default)]
 struct KeyState {
-    last: Option<(u64, Arc<SyncOutcome>)>,
+    stored: bool,
+    // The dedup window is valid only for the credential that was measured.
+    last: Option<(u64, u64, Arc<SyncOutcome>)>,
 }
 
 /// The single entry point for every measurement: startup, manual sync,
@@ -593,8 +780,7 @@ impl SyncCoordinator {
     }
 
     /// Invalidate every measurement of this credential that is already in
-    /// flight: its late result may update the catalogue history (guarded by
-    /// the observation time) but must not reopen the route's health.
+    /// flight, including its schedule, health, catalogue and quota effects.
     pub fn invalidate_credential(&self, provider: &str, connection: Option<&str>) {
         let key = match connection {
             Some(connection) => format!("{provider}|{connection}"),
@@ -604,8 +790,12 @@ impl SyncCoordinator {
             Ok(generations) => generations,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let generation = generations.entry(key).or_insert(0);
+        let generation = generations.entry(key.clone()).or_insert(0);
         *generation = generation.saturating_add(1);
+        self.schedules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
     }
 
     fn record(&self, key: &str, base_interval_secs: u64, success: bool) {
@@ -626,29 +816,63 @@ impl SyncCoordinator {
 
     /// Measure one target, coalescing concurrent callers.
     pub async fn measure(&self, http: &reqwest::Client, target: SyncTarget) -> Arc<SyncOutcome> {
+        let generation = self.generation(&target.key());
+        self.probe(http, target, generation).await
+    }
+
+    /// Capture before loading credentials, never after waiting in a queue.
+    pub fn generation_snapshot(&self) -> HashMap<String, u64> {
+        self.generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    async fn probe(
+        &self,
+        http: &reqwest::Client,
+        target: SyncTarget,
+        generation: u64,
+    ) -> Arc<SyncOutcome> {
         let key = target.key();
         let state = self.key_state(&key);
         let mut guard = state.lock().await;
         let now = unix_now();
-        if let Some((at, outcome)) = guard.last.as_ref()
+
+        if let Some((at, measured_generation, outcome)) = guard.last.as_ref()
+            && *measured_generation == generation
             && now.saturating_sub(*at) < self.dedup_secs
         {
             return outcome.clone();
         }
-        let generation = self.generation(&key);
         let permit = self
             .permits
             .clone()
             .acquire_owned()
             .await
             .expect("the coordinator semaphore is never closed");
-        let outcome = Arc::new(sync_connection(http, &target).await);
+        if self.generation(&key) != generation {
+            return Arc::new(SyncOutcome {
+                provider: target.provider,
+                connection_id: target.connection_id,
+                catalog: vec![],
+                observed_catalog: vec![],
+                free_only: target.free_only,
+                quota: None,
+                error: Some("credential changed".into()),
+                measured_unix: now as i64,
+                generation,
+            });
+        }
+        let mut outcome = sync_connection(http, &target).await;
+        outcome.generation = generation;
+        let outcome = Arc::new(outcome);
         drop(permit);
-        guard.last = Some((now, outcome.clone()));
-        self.record(&key, target.base_interval_secs(), outcome.error.is_none());
-        // A credential change during the measurement revokes its verdict: the
-        // late result of the old generation must not reopen the route.
-        if self.generation(&key) == generation {
+        let generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+        if generations.get(&key).copied().unwrap_or_default() == generation {
+            guard.last = Some((now, generation, outcome.clone()));
+            guard.stored = false;
+            self.record(&key, target.base_interval_secs(), outcome.error.is_none());
             match outcome_failure(&outcome) {
                 Some(class) => {
                     self.health.record_failure(
@@ -680,18 +904,62 @@ impl SyncCoordinator {
         targets: Vec<SyncTarget>,
         http: &reqwest::Client,
     ) -> Vec<Arc<SyncOutcome>> {
+        self.measure_captured(db, targets, http, self.generation_snapshot())
+            .await
+    }
+
+    /// Persist only the latest single-flight result once, after the entire pass.
+    pub async fn measure_captured(
+        &self,
+        db: &heterion_router_db::Db,
+        targets: Vec<SyncTarget>,
+        http: &reqwest::Client,
+        snapshot: HashMap<String, u64>,
+    ) -> Vec<Arc<SyncOutcome>> {
+        #[cfg(test)]
+        let targets: Vec<_> = targets
+            .into_iter()
+            .filter(|target| crate::admin::normal_admin_races::retain_target(db, target))
+            .collect();
         let mut seen = HashSet::new();
         let targets: Vec<SyncTarget> = targets
             .into_iter()
             .filter(|target| seen.insert(target.key()))
             .collect();
         let outcomes: Vec<Arc<SyncOutcome>> = futures::stream::iter(targets)
-            .map(|target| async move { self.measure(http, target).await })
+            .map(|target| {
+                #[cfg(test)]
+                let target = {
+                    let mut t = target;
+                    crate::admin::normal_admin_races::override_target(db, &mut t);
+                    t
+                };
+                let generation = snapshot.get(&target.key()).copied().unwrap_or_default();
+                self.probe(http, target, generation)
+            })
             .buffer_unordered(self.limit)
             .collect()
             .await;
         for outcome in &outcomes {
-            store_outcome(db, outcome);
+            let key = format!("{}|{}", outcome.provider, outcome.connection_id);
+            #[cfg(test)]
+            crate::admin::normal_admin_races::hook(db, "before_store");
+            let state = self.key_state(&key);
+            let mut slot = state.lock().await;
+            if slot.stored
+                || !slot
+                    .last
+                    .as_ref()
+                    .is_some_and(|(_, _, last)| Arc::ptr_eq(last, outcome))
+            {
+                continue;
+            }
+            // PATCH uses DB -> generations as well. Neither guard crosses an await.
+            let guard = db.connection();
+            let generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+            if outcome.generation == generations.get(&key).copied().unwrap_or_default() {
+                slot.stored = store_locked(&guard, outcome);
+            }
         }
         outcomes
     }
@@ -704,7 +972,8 @@ impl SyncCoordinator {
         crypto: Option<&heterion_router_crypto::FieldCrypto>,
         http: &reqwest::Client,
     ) -> Vec<Arc<SyncOutcome>> {
-        self.measure_targets(db, sync_targets(db, registry, crypto), http)
+        let snapshot = self.generation_snapshot();
+        self.measure_captured(db, sync_targets(db, registry, crypto), http, snapshot)
             .await
     }
 
@@ -729,6 +998,7 @@ impl SyncCoordinator {
 
 /// Measure one connection: its catalogue and its quota.
 pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> SyncOutcome {
+    let measured_unix = unix_now() as i64;
     let SyncTarget {
         provider,
         format,
@@ -743,6 +1013,17 @@ pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> Syn
     // is pinned to an egress; the generic /models probe would do neither.
     let catalog = if provider == "codex" {
         fetch_codex_catalog(base_url, token, proxy_url.as_deref()).await
+    } else if provider == "heterion-local" && connection_id == ANONYMOUS_CONNECTION {
+        if !token.is_empty() || !is_local_keyless_url(base_url) {
+            Err("invalid anonymous local catalogue target".to_string())
+        } else {
+            match local_keyless_http(std::time::Duration::from_secs(20)) {
+                Ok(local_http) => {
+                    fetch_catalog(&local_http, provider, Some(format), base_url, "").await
+                }
+                Err(error) => Err(format!("local catalogue client failed: {error}")),
+            }
+        }
     } else {
         fetch_catalog(http, provider, Some(format.as_str()), base_url, token).await
     };
@@ -768,7 +1049,9 @@ pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> Syn
     // follows it, because the registry still lists models the platform retired
     // (llm7, nvidia — measured 17.11.2026).
     let mut candidates: Vec<String> = Vec::new();
-    if let Some(model) = model.as_ref() {
+    if let Some(model) = model.as_ref()
+        && (provider != "agentrouter" || catalog.iter().any(|m| m.id == *model))
+    {
         candidates.push(model.clone());
     }
     // A non-chat model must not be probed even when it sits first in the
@@ -817,13 +1100,18 @@ pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> Syn
         free_only: *free_only,
         quota,
         error,
+        measured_unix,
+        generation: 0,
     }
 }
 
 /// Store a measurement: the catalogue in `provider_catalog`, the quota in
 /// `quota_snapshots` (the history table).
 pub fn store_outcome(db: &heterion_router_db::Db, outcome: &SyncOutcome) {
-    let guard = db.connection();
+    store_locked(&db.connection(), outcome);
+}
+
+fn store_locked(guard: &rusqlite::Connection, outcome: &SyncOutcome) -> bool {
     // Only a non-empty authoritative listing is evidence. A failed, empty or
     // unreadable answer changes nothing: absence needs two consecutive fresh
     // misses, and a failure is not one of them (ADR-034).
@@ -842,22 +1130,19 @@ pub fn store_outcome(db: &heterion_router_db::Db, outcome: &SyncOutcome) {
                 (model.id.clone(), model.context_length, offered)
             })
             .collect();
-        let observed_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_secs() as i64)
-            .unwrap_or(0);
         let observation = repos::CatalogObservation {
             provider: &outcome.provider,
             connection_id: &outcome.connection_id,
-            observed_unix,
+            observed_unix: outcome.measured_unix,
             models: &models,
         };
-        if let Err(error) = repos::record_catalog_observation(&guard, &observation) {
+        if let Err(error) = repos::record_catalog_observation(guard, &observation) {
             tracing::warn!(
                 provider = %outcome.provider,
                 connection_id = %outcome.connection_id,
                 "catalogue write failed: {error}"
             );
+            return false;
         }
     }
     if let Some(reading) = &outcome.quota {
@@ -880,14 +1165,16 @@ pub fn store_outcome(db: &heterion_router_db::Db, outcome: &SyncOutcome) {
             raw_data: Some(payload),
             created_at: String::new(),
         };
-        if let Err(error) = repos::insert_quota_snapshot(&guard, &row) {
+        if let Err(error) = repos::insert_quota_snapshot(guard, &row) {
             tracing::warn!(
                 provider = %outcome.provider,
                 connection_id = %outcome.connection_id,
                 "quota reading write failed: {error}"
             );
+            return false;
         }
     }
+    true
 }
 
 /// What a measurement proved about the route, if it failed.
@@ -970,9 +1257,15 @@ pub fn sync_targets(
         repos::list_connections(&guard).unwrap_or_default()
     };
 
+    let local_connected = connections
+        .iter()
+        .any(|row| row.provider == "heterion-local");
     let mut targets: Vec<SyncTarget> = Vec::new();
+    // load_credentials returns every active credential for the provider.
+    // Expanding it per connection would schedule N² targets for N accounts.
+    let mut expanded = HashSet::new();
     for connection in connections {
-        if !connection.is_active {
+        if !connection.is_active || !expanded.insert(connection.provider.clone()) {
             continue;
         }
         let Some(entry) = registry.get(&connection.provider) else {
@@ -989,6 +1282,16 @@ pub fn sync_targets(
         else {
             continue;
         };
+        // A credential alone does not give a CLI, web or proprietary
+        // executor an HTTP listing. Keep the dedicated Codex path.
+        if catalog::measurability(
+            entry.format.as_deref(),
+            entry.executor.as_deref(),
+            Some(&base_url),
+        ) == catalog::Measurability::NotMeasurable
+        {
+            continue;
+        }
         let model = entry.models.first().map(|model| model.id.clone());
         let free_only = entry.free_only.unwrap_or(false);
         let credentials = {
@@ -1059,21 +1362,33 @@ pub fn sync_targets(
         if !served.contains(&entry.id) {
             continue;
         }
+        let base_url = if entry.id == "heterion-local" {
+            local_keyless_base_url(registry).filter(|base_url| {
+                crate::provider_status::keyless_candidate(
+                    entry.format.as_deref(),
+                    entry.auth_type.as_deref(),
+                    Some(base_url),
+                    entry.executor.as_deref(),
+                    local_connected,
+                ) && local_keyless_probe_served(&db.connection(), base_url)
+            })
+        } else {
+            entry
+                .base_url
+                .as_deref()
+                .and_then(crate::placeholders::expand_placeholders)
+        };
+        let Some(base_url) = base_url else {
+            continue;
+        };
         if catalog::measurability(
             entry.format.as_deref(),
             entry.executor.as_deref(),
-            entry.base_url.as_deref(),
+            Some(&base_url),
         ) != catalog::Measurability::Http
         {
             continue;
         }
-        let Some(base_url) = entry
-            .base_url
-            .as_ref()
-            .and_then(|url| crate::placeholders::expand_placeholders(url))
-        else {
-            continue;
-        };
         targets.push(SyncTarget {
             provider: entry.id.clone(),
             format: entry.format.clone().unwrap_or_default(),
@@ -1185,7 +1500,11 @@ mod tests {
                     &guard,
                     &repos::ProviderProbeRow {
                         provider: entry.id.clone(),
-                        url: "https://probe.test/v1/chat/completions".to_string(),
+                        url: if entry.id == "heterion-local" {
+                            crate::openai::resolve_chat_url(entry.base_url.as_deref().unwrap())
+                        } else {
+                            "https://probe.test/v1/chat/completions".to_string()
+                        },
                         status: Some(200),
                         reason: crate::provider_status::ProviderReason::Served
                             .as_str()
@@ -1222,6 +1541,69 @@ mod tests {
                 .any(|target| target.provider == "heterion-local"),
             "the local reserve is listed without any connection row"
         );
+    }
+
+    #[test]
+    fn startup_local_override_is_limited_to_loopback_http() {
+        let registry = ProviderRegistry::load();
+        for url in [
+            "http://127.0.0.1:49152/v1",
+            "https://[::1]:49152/v1",
+            "http://localhost/v1",
+        ] {
+            assert_eq!(
+                local_keyless_base_url_from(&registry, Some(url)).as_deref(),
+                Some(url)
+            );
+        }
+        for url in [
+            "http://127.0.0.2/v1",
+            "http://example.test/v1",
+            "http://localhost:80@example.test/v1",
+            "http://user@localhost/v1",
+            "http://127.1/v1",
+            "ftp://localhost/v1",
+            "http://localhost/v1?query",
+            "http://localhost/v1#fragment",
+        ] {
+            assert_eq!(
+                local_keyless_base_url_from(&registry, Some(url)),
+                None,
+                "{url}"
+            );
+        }
+        assert_eq!(
+            local_keyless_base_url_from(&registry, Some("  ")).as_deref(),
+            registry.base_url("heterion-local"),
+        );
+    }
+
+    #[test]
+    fn startup_local_sync_requires_evidence_for_the_effective_url() {
+        let db = empty_db();
+        let registry = ProviderRegistry::load();
+        let mut probe = repos::ProviderProbeRow {
+            provider: "heterion-local".to_string(),
+            url: "http://127.0.0.1:49152/v1/chat/completions".to_string(),
+            status: Some(200),
+            reason: "served".to_string(),
+            body_excerpt: String::new(),
+            probed_at: String::new(),
+        };
+        repos::upsert_provider_probe(&db.connection(), &probe).unwrap();
+        assert!(sync_targets(&db, &registry, None).is_empty());
+
+        let base = registry.base_url("heterion-local").unwrap();
+        probe.url = crate::openai::resolve_chat_url(base);
+        repos::upsert_provider_probe(&db.connection(), &probe).unwrap();
+        let targets = sync_targets(&db, &registry, None);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].base_url, base);
+        assert!(targets[0].token.is_empty());
+        db.connection()
+            .execute_batch("UPDATE provider_probes SET probed_at = datetime('now', '-25 hours')")
+            .unwrap();
+        assert!(sync_targets(&db, &registry, None).is_empty());
     }
 
     /// A keyless provider that failed its probe is not servable: the platform
@@ -1385,6 +1767,29 @@ mod tests {
         upstream.verify().await;
     }
 
+    #[test]
+    fn failed_catalogue_write_remains_retryable() {
+        let db = empty_db();
+        let guard = db.connection();
+        let outcome = SyncOutcome {
+            provider: "example".into(),
+            connection_id: "fixture".into(),
+            catalog: Vec::new(),
+            observed_catalog: vec![model("example-chat", None)],
+            free_only: false,
+            quota: None,
+            error: None,
+            measured_unix: unix_now() as i64,
+            generation: 0,
+        };
+        guard.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert!(!store_locked(&guard, &outcome));
+        guard.execute_batch("PRAGMA query_only=OFF").unwrap();
+        assert!(repos::list_provider_catalog(&guard).is_empty());
+        assert!(store_locked(&guard, &outcome));
+        assert_eq!(repos::list_provider_catalog(&guard).len(), 1);
+    }
+
     /// Plan §6.1: an unsupported model is recorded (the platform still lists
     /// it, and the UI shows it) but never admitted to the catalogue Auto
     /// plans against.
@@ -1399,6 +1804,8 @@ mod tests {
             free_only: false,
             quota: None,
             error: None,
+            measured_unix: unix_now() as i64,
+            generation: 0,
         };
         store_outcome(&db, &outcome);
 
@@ -1426,6 +1833,8 @@ mod tests {
             free_only: false,
             quota: None,
             error: None,
+            measured_unix: unix_now() as i64,
+            generation: 0,
         };
         store_outcome(&db, &outcome);
 

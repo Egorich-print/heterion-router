@@ -6,16 +6,22 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use heterion_router_core::{ChatCompletionRequest, GatewayError};
+use heterion_router_db::Db;
 use heterion_router_gateway::{
     backend::ChatBackend,
-    codex::{CodexBackend, CodexCredential},
+    codex::{CodexBackend, CodexCredential, authorize_url, pkce_pair},
+    codex_login::{CodexLoginManager, LoginError},
     routing::RoutingBackend,
 };
 use heterion_router_routing::Router;
 use heterion_router_routing::breaker::BreakerState;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use wiremock::matchers::{header, method};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -191,4 +197,209 @@ async fn all_accounts_exhausted_records_a_model_scoped_cooldown() {
         !routing.cooldowns().is_in_cooldown("codex", None),
         "a model-scoped 429 must not put the whole provider in cooldown"
     );
+}
+
+fn query_params(url: &str) -> HashMap<&str, &str> {
+    url.split_once('?')
+        .map(|(_, query)| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn query_param<'a>(url: &'a str, key: &str) -> &'a str {
+    query_params(url)
+        .get(key)
+        .copied()
+        .unwrap_or_else(|| panic!("missing {key} in {url}"))
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let mut buffer = 0u32;
+        for (index, byte) in chunk.iter().enumerate() {
+            buffer |= u32::from(*byte) << (16 - index * 8);
+        }
+        for index in 0..=chunk.len() {
+            let shift = 18 - index * 6;
+            out.push(ALPHABET[((buffer >> shift) & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn login_manager(port: u16) -> Arc<CodexLoginManager> {
+    let db = Arc::new(Db::open_in_memory().unwrap());
+    db.migrate().unwrap();
+    Arc::new(CodexLoginManager::new(db, None).with_callback_port(port))
+}
+
+#[test]
+fn authorize_url_forces_account_selection() {
+    let (_, challenge) = pkce_pair();
+    let url = authorize_url(
+        "state-select",
+        &challenge,
+        "http://localhost:1455/auth/callback",
+        "pi",
+    );
+    let params = query_params(&url);
+    assert_eq!(
+        params.get("prompt").copied(),
+        Some("select_account"),
+        "authorize_url must force the account picker: {url}"
+    );
+    assert_eq!(params.get("state").copied(), Some("state-select"));
+    assert_eq!(params.get("response_type").copied(), Some("code"));
+    assert!(
+        params
+            .get("client_id")
+            .is_some_and(|value| !value.is_empty()),
+        "authorize_url must carry a client id: {url}"
+    );
+}
+
+#[test]
+fn authorize_url_carries_a_fresh_s256_pkce_challenge() {
+    let (verifier, challenge) = pkce_pair();
+    let (other_verifier, other_challenge) = pkce_pair();
+    assert_ne!(verifier, other_verifier);
+    assert_ne!(challenge, other_challenge);
+    assert!((43..=128).contains(&verifier.len()), "{}", verifier.len());
+    let digest = Sha256::digest(verifier.as_bytes());
+    assert_eq!(
+        challenge,
+        base64url(&digest),
+        "PKCE challenge must be S256 of the verifier"
+    );
+
+    let url = authorize_url(
+        "state-pkce",
+        &challenge,
+        "http://localhost:1455/auth/callback",
+        "pi",
+    );
+    let params = query_params(&url);
+    assert_eq!(
+        params.get("code_challenge").copied(),
+        Some(challenge.as_str())
+    );
+    assert_eq!(params.get("code_challenge_method").copied(), Some("S256"));
+    assert!(
+        !params.contains_key("code_verifier"),
+        "the verifier must not travel in the browser URL: {url}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_is_scoped_to_the_pending_login_and_frees_the_slot() {
+    let manager = login_manager(0);
+    let first = manager.start_browser(None, None).await.unwrap();
+    assert_eq!(
+        manager.status(&first.login_id).await.unwrap().state,
+        "pending"
+    );
+    assert!(manager.status("codexlogin-not-current").await.is_none());
+    assert!(!manager.cancel("codexlogin-not-current").await);
+    assert_eq!(
+        manager.status(&first.login_id).await.unwrap().state,
+        "pending"
+    );
+    assert!(manager.cancel(&first.login_id).await);
+    assert_eq!(
+        manager.status(&first.login_id).await.unwrap().state,
+        "cancelled"
+    );
+
+    let second = manager.start_browser(None, None).await.unwrap();
+    assert_ne!(first.login_id, second.login_id);
+    assert_eq!(
+        manager.status(&second.login_id).await.unwrap().state,
+        "pending"
+    );
+    assert!(manager.cancel(&second.login_id).await);
+}
+
+#[tokio::test]
+async fn cancelled_login_does_not_release_its_status_or_callback_link_for_reuse() {
+    let probe = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let manager = login_manager(port);
+    let first = manager.start_browser(None, None).await.unwrap();
+    let first_url = first
+        .auth_url
+        .as_deref()
+        .expect("browser login has auth_url");
+    let first_state = query_param(first_url, "state").to_string();
+    assert!(manager.cancel(&first.login_id).await);
+
+    // Cancellation must stop the callback listener and release its port so a
+    // fresh login can bind the same address.
+    let mut second = None;
+    let mut busy = None;
+    for _ in 0..100 {
+        match manager.start_browser(None, None).await {
+            Ok(start) => {
+                second = Some(start);
+                break;
+            }
+            Err(LoginError::PortsBusy(reason)) => {
+                busy = Some(reason);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("unexpected login error: {error:?}"),
+        }
+    }
+    let second =
+        second.unwrap_or_else(|| panic!("cancelled callback port was not released: {busy:?}"));
+    let second_url = second
+        .auth_url
+        .as_deref()
+        .expect("browser login has auth_url");
+    assert_ne!(first_state.as_str(), query_param(second_url, "state"));
+    assert_ne!(
+        query_param(first_url, "code_challenge"),
+        query_param(second_url, "code_challenge")
+    );
+
+    // The old login id must not observe or cancel the new login.
+    assert!(manager.status(&first.login_id).await.is_none());
+    assert!(!manager.cancel(&first.login_id).await);
+    assert_eq!(
+        manager.status(&second.login_id).await.unwrap().state,
+        "pending"
+    );
+
+    // The old auth link's state must not complete the new login.
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket
+        .write_all(
+            format!(
+                "GET /auth/callback?code=stale&state={first_state} HTTP/1.1\r\n\
+                 Host: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).await.unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "old auth link must be rejected: {response}"
+    );
+    assert_eq!(
+        manager.status(&second.login_id).await.unwrap().state,
+        "pending"
+    );
+    assert!(manager.cancel(&second.login_id).await);
 }

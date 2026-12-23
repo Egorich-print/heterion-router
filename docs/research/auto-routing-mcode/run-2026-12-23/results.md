@@ -1,0 +1,39 @@
+# Results — команды, проверки и матрица, run 2026-12-23
+
+## Воспроизводимые команды (experimental worktree)
+```sh
+# worktree: codex/auto-routing-research (база 039d389 + правки владельца + untracked-модули)
+rustc +1.100.1 -Vv          # rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo +1.100.1 check -p heterion-router-gateway   # exit 0 — база компилируется
+python3 scripts/auto_routing_inventory.py    # exit 0 — инвентарь (catalog-evidence.tsv)
+python3 docs/research/auto-routing-mcode/run-2026-12-23/replay.py  # exit 0 — матрица выбора
+```
+Изолированный стенд: временная БД не требовалась для офлайн-replay (чистая логика над снимками); live-Shadow на временной БД — см. план внедрения. Рабочий шлюз/БД/launchd не тронуты.
+
+## Матрица выбора по классам (offline-replay; AA-general = прокси балла измерения)
+| Класс | Eligible (после gate) | B0 | B1 | Oracle (AA max) | Best-fixed | Пробел покрытия |
+| --- | --- | --- | --- | --- | --- | --- |
+| mechanical | 13 | qwen3.5-4b-free | qwen3.5-4b-free | heterion-local (25) | qwen3.5-4b-free | нет |
+| io | 2 | deepseek-v4-pro | deepseek-v4-pro | heterion-local (25) | deepseek-v4.1-flash-free | да (best-fixed не проходит gate) |
+| edit | 1 | heterion-local | heterion-local | heterion-local | codestral-latest | да (только резерв проходит) |
+| test | 0 | — | — | — | codestral-latest | **да — пул пуст** |
+| debug | 0 | — | — | — | gpt-6.1-sol | **да — пул пуст** |
+| design | 0 | — | — | — | gpt-6.1-sol | **да — пул пуст** |
+| review | 0 | — | — | — | claude-fable-5-1 | **да — пул пуст** |
+| vision | 2 | deepseek-v4-pro | deepseek-v4-pro | heterion-local | gemini-3-flash-preview | да (vision-кандидаты без балла) |
+| general | 13 | qwen3.5-4b-free | qwen3.5-4b-free | heterion-local (25) | gpt-5.6-sol | нет |
+
+**Сводка:** классов с пустым пулом = 4/9 (test, debug, design, review). B1 меняет выбор B0 в **0** классах. B0cost-first (берёт Free/самого дешёвого).
+
+## Ключевые находки
+1. **B1 не даёт выигрыша сейчас.** Evidence-переранжирование не меняет выбор B0 ни в одном классе: баллы измерения существуют лишь для ~3 кандидатов, и они не образуют непрерывный scored-прогон в той же B0-группе, который B1 мог бы двинуть. → Apply B1 преждевременно; держать в Shadow.
+2. **Покрытие evidence —узкое место B0 и B1.** Из 2372 реестровых маршрутов лишь **11** замапплены на AA-слаг; лишь **1** coverage-модель (deepseek/deepseek-v4-pro) имеет *exact* публичный результат. Интеллект-гейт B0 (`unknown_intelligence` / `below_intelligence_minimum`) для 4 классов не оставляет ни одного кандидата.
+3. **B0 — cost-first, не quality-first.** Сортировка reserve→band→cost_class→request_cost→seconds_per_task→priority ставит Free/дешёвые выше флагманов. Для mechanical/general это qwen3.5-4b-free, а не оркестровый флагман.
+4. **Best-fixed устойчив к разрежённым данным.** Статические правила задача→профиль не требуют балла измерения, поэтому рекомендуют модели, которые гейт B0 отбрасывает (io→deepseek-flash-free, vision→gemini-flash). Это резерв при пустом пуле.
+5. **Stealth-кандидаты Tier-1 без публичных результатов.** agentrouter/gpt-5.6-sol и gpt-6.1-sol — `not_found`; их результат способен изменить выбор (кодинг/MCP, 500k контекст), но проверять генерацией только при явном бюджете.
+
+## Границы доказательств (обязательно читать)
+- Replay использует **AA-general как прокси** балла измерения и **не моделирует** capability-фильтры пула (no_vision/no_tools) либо band/request_cost/seconds_per_task в живом виде. Живая intelligence-БД шлюза может быть богаче снимков AA; здесь она недоступна без bearer-токена.
+- Вывод «4 класса с пустым пулом» относится к ** AA-основу** как доступному публичному доказательству, а не обязательно к живой БД.
+- Цифры контр-субагента (τ²-bench 81.7%, Arena 1511, RouterArena -18%, over-selection 2.4×) : существование источников подтверждено, конкретные значения оркестратором независимо не пересчитаны.
+- Черновые измерения помечены в baseline.md и variants.md.

@@ -123,6 +123,153 @@ pub const MIGRATIONS: &[Migration] = &[
             CREATE INDEX IF NOT EXISTS idx_provider_catalog_fetched
                 ON provider_catalog (fetched_at);",
     },
+    Migration {
+        version: "006",
+        name: "model_intelligence",
+        sql: r#"
+            CREATE TABLE IF NOT EXISTS model_intelligence (
+                id INTEGER PRIMARY KEY,
+                provider TEXT NOT NULL CHECK (length(trim(provider)) > 0),
+                model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
+                dimension TEXT NOT NULL
+                    CHECK (dimension IN ('general', 'coding', 'agentic', 'vision')),
+                score REAL CHECK (score IS NULL OR (score >= 0 AND score <= 100)),
+                as_of TEXT NOT NULL
+                    CHECK (as_of GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'),
+                source TEXT NOT NULL CHECK (length(trim(source)) > 0),
+                source_url TEXT NOT NULL CHECK (length(trim(source_url)) > 0),
+                confidence TEXT
+                    CHECK (confidence IS NULL OR confidence IN ('high', 'medium', 'low')),
+                aa_slug TEXT,
+                slug_alias TEXT,
+                time_per_task_min REAL
+                    CHECK (time_per_task_min IS NULL OR time_per_task_min >= 0),
+                cost_per_task_usd REAL
+                    CHECK (cost_per_task_usd IS NULL OR cost_per_task_usd >= 0),
+                price_in REAL CHECK (price_in IS NULL OR price_in >= 0),
+                price_out REAL CHECK (price_out IS NULL OR price_out >= 0),
+                context INTEGER CHECK (context IS NULL OR context > 0),
+                tools INTEGER CHECK (tools IS NULL OR tools IN (0, 1)),
+                vision INTEGER CHECK (vision IS NULL OR vision IN (0, 1)),
+                reasoning INTEGER CHECK (reasoning IS NULL OR reasoning IN (0, 1)),
+                free_route INTEGER CHECK (free_route IS NULL OR free_route IN (0, 1)),
+                raw_ref TEXT,
+                imported_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (provider, model_id, dimension, as_of, source)
+            );
+            -- The UNIQUE constraint above already indexes
+            -- (provider, model_id, dimension, as_of, source), which is the
+            -- exact prefix the latest-by-dimension lookup needs; a second
+            -- index would only duplicate it.
+            CREATE VIEW IF NOT EXISTS model_intelligence_latest AS
+            SELECT *
+            FROM model_intelligence AS mi
+            WHERE mi.id = (
+                SELECT cand.id
+                FROM model_intelligence AS cand
+                WHERE cand.provider = mi.provider
+                  AND cand.model_id = mi.model_id
+                  AND cand.dimension = mi.dimension
+                ORDER BY cand.as_of DESC, cand.id DESC
+                LIMIT 1
+            );
+        "#,
+    },
+    Migration {
+        version: "007",
+        name: "task_demand",
+        sql: r#"
+            CREATE TABLE IF NOT EXISTS task_demand (
+                task_class TEXT NOT NULL PRIMARY KEY CHECK (length(trim(task_class)) > 0),
+                needs_tools INTEGER
+                    CHECK (needs_tools IS NULL OR needs_tools IN (0, 1)),
+                needs_vision INTEGER
+                    CHECK (needs_vision IS NULL OR needs_vision IN (0, 1)),
+                needs_reasoning INTEGER
+                    CHECK (needs_reasoning IS NULL OR needs_reasoning IN (0, 1)),
+                source TEXT,
+                as_of TEXT,
+                notes TEXT
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS task_demand_requirement (
+                task_class TEXT NOT NULL,
+                dimension TEXT NOT NULL
+                    CHECK (dimension IN ('general', 'coding', 'agentic', 'vision')),
+                min_score REAL NOT NULL CHECK (min_score >= 0 AND min_score <= 100),
+                PRIMARY KEY (task_class, dimension)
+            ) WITHOUT ROWID;
+            INSERT OR IGNORE INTO task_demand
+                (task_class, needs_tools, needs_vision, needs_reasoning, source, as_of, notes)
+            VALUES
+                ('mechanical', NULL, NULL, NULL, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'transfer/format/list: cheapest adequate model, speed matters'),
+                ('io', 1, NULL, NULL, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'read/search/grep/collect: native tools, context on demand'),
+                ('edit', 1, NULL, NULL, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'bounded code/text edit: native tools'),
+                ('test', NULL, NULL, NULL, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'run and repair a test'),
+                ('debug', NULL, NULL, NULL, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'root cause, failure, regression'),
+                ('design', NULL, NULL, 1, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'architecture and multi-file design with evidence'),
+                ('review', NULL, NULL, NULL, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'audit and independent verification of defects'),
+                ('vision', NULL, 1, NULL, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'images and screenshots'),
+                ('general', NULL, NULL, NULL, 'plan 2026-12-11, section 3', '2026-12-11',
+                 'no hint or unrecognised: previous Auto behaviour, no new constraint');
+            INSERT OR IGNORE INTO task_demand_requirement (task_class, dimension, min_score) VALUES
+                ('mechanical', 'general', 0),
+                ('io', 'general', 20),
+                ('edit', 'coding', 25),
+                ('test', 'coding', 30),
+                ('test', 'agentic', 25),
+                ('debug', 'coding', 45),
+                ('debug', 'agentic', 40),
+                ('design', 'general', 55),
+                ('review', 'general', 45),
+                ('vision', 'general', 20);
+        "#,
+    },
+    Migration {
+        version: "008",
+        name: "model_intelligence_no_overwrite",
+        sql: r#"
+            CREATE TRIGGER IF NOT EXISTS model_intelligence_append_only
+            BEFORE INSERT ON model_intelligence
+            WHEN EXISTS (
+                SELECT 1
+                FROM model_intelligence AS existing
+                WHERE existing.provider = NEW.provider
+                  AND existing.model_id = NEW.model_id
+                  AND existing.dimension = NEW.dimension
+                  AND existing.as_of = NEW.as_of
+                  AND existing.source = NEW.source
+                  AND (
+                      existing.score IS NOT NEW.score
+                      OR existing.source_url IS NOT NEW.source_url
+                      OR existing.confidence IS NOT NEW.confidence
+                      OR existing.aa_slug IS NOT NEW.aa_slug
+                      OR existing.slug_alias IS NOT NEW.slug_alias
+                      OR existing.time_per_task_min IS NOT NEW.time_per_task_min
+                      OR existing.cost_per_task_usd IS NOT NEW.cost_per_task_usd
+                      OR existing.price_in IS NOT NEW.price_in
+                      OR existing.price_out IS NOT NEW.price_out
+                      OR existing.context IS NOT NEW.context
+                      OR existing.tools IS NOT NEW.tools
+                      OR existing.vision IS NOT NEW.vision
+                      OR existing.reasoning IS NOT NEW.reasoning
+                      OR existing.free_route IS NOT NEW.free_route
+                      OR existing.raw_ref IS NOT NEW.raw_ref
+                  )
+            )
+            BEGIN
+                SELECT RAISE(ABORT,
+                    'model_intelligence append-only conflict: same identity, different values');
+            END;
+        "#,
+    },
 ];
 
 /// Columns the combo archive feature (ADR-015) needs on `combos` that
@@ -334,6 +481,59 @@ fn ensure_provider_connections_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Columns the usage series (M2a) needs on `usage_history`: where each token
+/// count came from (`reported` / `estimated` / `unknown`).
+///
+/// Additive and nullable like the journal and key columns, and added the same
+/// boot-time way: `ALTER TABLE` is not idempotent, and a database owned by the
+/// Node server may already carry the columns, in which case the PRAGMA check
+/// makes this step a no-op. Rows written before the columns existed keep NULL,
+/// which the read side reports as unknown provenance — never as reported.
+const USAGE_HISTORY_COMPAT_COLUMNS: &[(&str, &str)] = &[
+    (
+        "tokens_input_provenance",
+        "TEXT CHECK (tokens_input_provenance IS NULL \
+            OR tokens_input_provenance IN ('reported', 'estimated', 'unknown'))",
+    ),
+    (
+        "tokens_output_provenance",
+        "TEXT CHECK (tokens_output_provenance IS NULL \
+            OR tokens_output_provenance IN ('reported', 'estimated', 'unknown'))",
+    ),
+    (
+        "tokens_cache_read_provenance",
+        "TEXT CHECK (tokens_cache_read_provenance IS NULL \
+            OR tokens_cache_read_provenance IN ('reported', 'estimated', 'unknown'))",
+    ),
+];
+
+/// Add any [`USAGE_HISTORY_COMPAT_COLUMNS`] the database lacks.
+fn ensure_usage_history_provenance_columns(conn: &Connection) -> Result<()> {
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'usage_history'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)?;
+    if table.is_none() {
+        return Ok(());
+    }
+    let mut statement = conn.prepare("PRAGMA table_info(usage_history)")?;
+    let present: HashSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (column, ddl) in USAGE_HISTORY_COMPAT_COLUMNS {
+        if !present.contains(*column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE usage_history ADD COLUMN {column} {ddl}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 /// Add any [`CATALOG_COMPAT_COLUMNS`] the database lacks.
 ///
 /// Same boot-time convergence as the journal and key columns: `ALTER TABLE`
@@ -362,6 +562,76 @@ fn ensure_provider_catalog_columns(conn: &Connection) -> Result<()> {
             ))?;
         }
     }
+    Ok(())
+}
+
+/// SQL of one ledger migration, for boot-time repairs that must recreate a
+/// table after an older column layout was archived.
+fn migration_sql(version: &str) -> &'static str {
+    MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == version)
+        .map(|migration| migration.sql)
+        .expect("known migration version")
+}
+
+/// Rebuild a pre-006-schema `model_intelligence` table left in a database
+/// whose ledger already records migration 006 as applied.
+///
+/// The 006 migration was rewritten in place during development: databases
+/// created from the older definition keep the 8-column table (model, source,
+/// category, score, elo_raw, confidence, synced_at, expires_at) while the
+/// current readers and the boot-time trigger expect the 20-column journal.
+/// The old rows are preserved under `model_intelligence_legacy`; the current
+/// table, view and trigger are recreated from the shipped migration SQL.
+fn ensure_model_intelligence_schema(conn: &mut Connection) -> Result<()> {
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'model_intelligence'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)?;
+    if table.is_none() {
+        return Ok(());
+    }
+    let mut statement = conn.prepare("PRAGMA table_info(model_intelligence)")?;
+    let present: HashSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(statement);
+    if present.contains("provider") && present.contains("model_id") {
+        return Ok(());
+    }
+
+    let transaction = conn.transaction()?;
+    transaction.execute_batch(
+        "DROP VIEW IF EXISTS model_intelligence_latest;
+         DROP TRIGGER IF EXISTS model_intelligence_append_only;",
+    )?;
+    let mut legacy = "model_intelligence_legacy".to_string();
+    let mut suffix = 2_u32;
+    loop {
+        let taken: Option<String> = transaction
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [&legacy],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if taken.is_none() {
+            break;
+        }
+        legacy = format!("model_intelligence_legacy_{suffix}");
+        suffix += 1;
+    }
+    transaction.execute_batch(&format!(
+        "ALTER TABLE model_intelligence RENAME TO {legacy};"
+    ))?;
+    transaction.execute_batch(migration_sql("006"))?;
+    transaction.execute_batch(migration_sql("008"))?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -399,7 +669,33 @@ pub fn migrate(conn: &mut Connection) -> Result<Vec<String>> {
     ensure_call_logs_columns(conn)?;
     ensure_provider_catalog_columns(conn)?;
     ensure_provider_connections_columns(conn)?;
+    ensure_usage_history_provenance_columns(conn)?;
+    ensure_model_intelligence_schema(conn)?;
+    ensure_model_availability_table(conn)?;
     Ok(newly_applied)
+}
+
+/// Per-model availability and measured benchmark calibration.
+///
+/// `available = 0` hides a model the router measured as unreachable from the
+/// Auto pool and the operator catalogue; a model absent from this table is
+/// unknown (visible, as before). `benchmark_score` is the mean score of the
+/// balanced agentic suite (0..6) and drives the calibrated priority.
+fn ensure_model_availability_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS model_availability (
+            provider TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            available INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1)),
+            status INTEGER,
+            reason TEXT NOT NULL DEFAULT '',
+            checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+            benchmark_score REAL CHECK (benchmark_score IS NULL OR (benchmark_score >= 0 AND benchmark_score <= 6)),
+            benchmark_attempts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (provider, model_id)
+        );",
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -420,7 +716,10 @@ mod tests {
                 "002".to_string(),
                 "003".to_string(),
                 "004".to_string(),
-                "005".to_string()
+                "005".to_string(),
+                "006".to_string(),
+                "007".to_string(),
+                "008".to_string()
             ]
         );
 
@@ -435,8 +734,9 @@ mod tests {
             )
             .unwrap();
         // 17 base tables + the three capability tables + the probe table +
-        // the catalogue table + the ledger.
-        assert_eq!(tables, 23);
+        // the catalogue table + model_intelligence + task_demand + its
+        // requirement table + model_availability + the ledger.
+        assert_eq!(tables, 27);
     }
 
     /// The exact schema a database created before ADR-015 has: ledger says
@@ -490,7 +790,10 @@ mod tests {
                 "002".to_string(),
                 "003".to_string(),
                 "004".to_string(),
-                "005".to_string()
+                "005".to_string(),
+                "006".to_string(),
+                "007".to_string(),
+                "008".to_string()
             ]
         );
 
@@ -570,7 +873,10 @@ mod tests {
                 "002".to_string(),
                 "003".to_string(),
                 "004".to_string(),
-                "005".to_string()
+                "005".to_string(),
+                "006".to_string(),
+                "007".to_string(),
+                "008".to_string()
             ]
         );
     }
@@ -718,5 +1024,162 @@ mod tests {
             )
             .unwrap();
         assert_eq!(revoked, "2026-01-01 00:00:00");
+    }
+
+    /// A database from the old 8-column model_intelligence layout gets the
+    /// current journal, view and trigger on boot; its legacy rows survive in
+    /// an archive table and the repair is a no-op on the next boot.
+    #[test]
+    fn legacy_model_intelligence_is_archived_and_rebuilt() {
+        let db = Db::open_in_memory().unwrap();
+        let mut guard = db.connection();
+        migrate(&mut guard).unwrap();
+        guard
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS model_intelligence_append_only;
+                 DROP VIEW IF EXISTS model_intelligence_latest;
+                 DROP TABLE model_intelligence;
+                 CREATE TABLE model_intelligence (
+                     model TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     category TEXT NOT NULL,
+                     score REAL NOT NULL,
+                     elo_raw INTEGER,
+                     confidence TEXT,
+                     synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     expires_at TEXT,
+                     PRIMARY KEY (model, source, category)
+                 ) WITHOUT ROWID;
+                 INSERT INTO model_intelligence (model, source, category, score, confidence)
+                 VALUES ('legacy-model', 'arena_elo', 'default', 0.98, 'high');",
+            )
+            .unwrap();
+
+        migrate(&mut guard).unwrap();
+
+        let columns: HashSet<String> = {
+            let mut statement = guard
+                .prepare("PRAGMA table_info(model_intelligence)")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        for column in ["provider", "model_id", "dimension", "as_of", "source_url"] {
+            assert!(columns.contains(column), "{column} missing after repair");
+        }
+        let legacy_rows: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM model_intelligence_legacy",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_rows, 1);
+
+        guard
+            .execute_batch(
+                "INSERT INTO model_intelligence
+                    (provider, model_id, dimension, score, as_of, source, source_url)
+                 VALUES ('gemini', 'gemini-test', 'general', 77.5, '2026-12-15', 'aa', 'https://example.test/model');",
+            )
+            .unwrap();
+        let rows = crate::repos::latest_intelligence(&guard).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "gemini");
+        assert_eq!(rows[0].model_id, "gemini-test");
+        assert_eq!(rows[0].score, Some(77.5));
+
+        migrate(&mut guard).unwrap();
+        let legacy_after: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM model_intelligence_legacy",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_after, 1);
+    }
+
+    /// The token-provenance columns the usage series needs are additive: a row
+    /// written before they existed reads back as NULL (unknown), never as
+    /// `reported`, and an invented provenance value is refused.
+    #[test]
+    fn usage_history_provenance_columns_are_additive_and_null_safe() {
+        const PROVENANCE: [&str; 3] = [
+            "tokens_input_provenance",
+            "tokens_output_provenance",
+            "tokens_cache_read_provenance",
+        ];
+
+        let db = Db::open_in_memory().unwrap();
+        let mut guard = db.connection();
+        migrate(&mut guard).unwrap();
+
+        // Simulate a database whose journal predates the provenance columns
+        // and already holds a row.
+        guard
+            .execute_batch(
+                "ALTER TABLE usage_history DROP COLUMN tokens_input_provenance;
+                 ALTER TABLE usage_history DROP COLUMN tokens_output_provenance;
+                 ALTER TABLE usage_history DROP COLUMN tokens_cache_read_provenance;
+                 INSERT INTO usage_history (provider, model, timestamp)
+                 VALUES ('opencode-free', 'deepseek-v4.1-flash-free', '2026-12-01 10:00:00');",
+            )
+            .unwrap();
+
+        migrate(&mut guard).unwrap();
+
+        let columns: HashSet<String> = {
+            let mut statement = guard.prepare("PRAGMA table_info(usage_history)").unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        for column in PROVENANCE {
+            assert!(columns.contains(column), "{column} missing");
+        }
+
+        // The legacy row survives with unknown provenance.
+        let provenance: (Option<String>, Option<String>, Option<String>) = guard
+            .query_row(
+                "SELECT tokens_input_provenance, tokens_output_provenance,
+                        tokens_cache_read_provenance
+                 FROM usage_history",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            provenance,
+            (None, None, None),
+            "a row from before the columns is unknown, not reported"
+        );
+
+        // New writes may state provenance; a made-up value is rejected.
+        guard
+            .execute(
+                "UPDATE usage_history SET tokens_input_provenance = 'reported',
+                        tokens_output_provenance = 'estimated',
+                        tokens_cache_read_provenance = 'unknown'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            guard
+                .execute(
+                    "UPDATE usage_history SET tokens_input_provenance = 'guessed'",
+                    [],
+                )
+                .is_err(),
+            "the provenance allowlist is enforced"
+        );
+
+        // Second boot finds the columns and is a no-op.
+        migrate(&mut guard).unwrap();
     }
 }

@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path as StdPath, PathBuf};
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -35,7 +36,7 @@ use crate::JsonBody;
 use crate::apikeys;
 use crate::auth::ManageAuthenticated;
 use crate::combos::{dispatch_backend, parse_combo_rich};
-use crate::restart;
+use crate::{provider_status, provider_sync, restart};
 
 /// Query for the time-ranged endpoints.
 #[derive(Debug, Deserialize)]
@@ -224,6 +225,10 @@ pub async fn providers(State(state): State<AppState>, _auth: ManageAuthenticated
     let served: HashSet<&str> = state.backend_names.iter().map(String::as_str).collect();
     let web_adapters = web_adapter_ids(&state);
 
+    let snapshot = state
+        .catalog_state
+        .as_ref()
+        .map(|catalog| catalog.snapshot());
     let matrix: Vec<Value> = registry
         .iter()
         .map(|entry| {
@@ -267,7 +272,7 @@ pub async fn providers(State(state): State<AppState>, _auth: ManageAuthenticated
                     "none" | "optional"
                 ),
                 "base_url": entry.base_url.clone().unwrap_or_default(),
-                "models": entry.models.len(),
+                "models": snapshot.as_ref().and_then(|s|s.account_models(&entry.id)).map_or(entry.models.len(), |models|models.len()),
                 "served": reason.is_served(),
                 "reason": reason.as_str(),
                 "can_add_key": is_key_provider(entry),
@@ -291,8 +296,13 @@ fn provider_probe_state(state: &AppState) -> (HashMap<String, ProviderProbeRow>,
         return (HashMap::new(), HashSet::new());
     };
     let guard = db.connection();
+    // Probes use SQLite UTC timestamps. Expire the panel's verdict, not the history.
+    let cutoff: String = guard
+        .query_row("SELECT datetime('now', '-24 hours')", [], |row| row.get(0))
+        .unwrap_or_default();
     let probes = repos::list_provider_probes(&guard)
         .into_iter()
+        .filter(|row| row.probed_at > cutoff)
         .map(|row| (row.provider.clone(), row))
         .collect();
     let connected = repos::list_connections(&guard)
@@ -456,17 +466,40 @@ pub async fn probe_provider(
             Json(json!({"error": format!("unknown provider: {provider}")})),
         );
     };
-    let Some(base_url) = entry.base_url.as_deref() else {
+    probe_provider_entry(&state, provider, entry, || {
+        provider_sync::local_keyless_base_url(registry)
+    })
+    .await
+}
+
+async fn probe_provider_entry(
+    state: &AppState,
+    provider: String,
+    entry: &ProviderEntry,
+    local_base_url: impl FnOnce() -> Option<String>,
+) -> (StatusCode, Json<Value>) {
+    let local = entry.id == "heterion-local";
+    let base_url = if local {
+        local_base_url()
+            .filter(|url| provider_sync::is_local_keyless_url(url))
+            .map(Cow::Owned)
+    } else {
+        entry.base_url.as_deref().map(Cow::Borrowed)
+    };
+    let Some(base_url) = base_url else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "the provider declares no base URL"})),
         );
     };
-    let model = entry.models.first().map(|model| model.id.clone());
-    let http = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
+    let model = entry.models.first().map(|model| model.id.as_str());
+    let timeout = Duration::from_secs(10);
+    let http = if local {
+        provider_sync::local_keyless_http(timeout)
+    } else {
+        reqwest::Client::builder().timeout(timeout).build()
+    };
+    let http = match http {
         Ok(http) => http,
         Err(error) => {
             return (
@@ -476,8 +509,7 @@ pub async fn probe_provider(
         }
     };
     let Some(outcome) =
-        crate::provider_status::probe(&http, entry.format.as_deref(), base_url, model.as_deref())
-            .await
+        provider_status::probe(&http, entry.format.as_deref(), &base_url, model).await
     else {
         return (
             StatusCode::BAD_REQUEST,
@@ -485,18 +517,8 @@ pub async fn probe_provider(
         );
     };
     if let Some(db) = state.db.as_ref() {
-        let guard = db.connection();
-        let _ = repos::upsert_provider_probe(
-            &guard,
-            &ProviderProbeRow {
-                provider: provider.clone(),
-                url: outcome.url.clone(),
-                status: outcome.status.map(|status| status as i64),
-                reason: outcome.reason.as_str().to_string(),
-                body_excerpt: outcome.body.clone(),
-                probed_at: String::new(),
-            },
-        );
+        let probe_id = if local { entry.id.as_str() } else { &provider };
+        provider_sync::store_provider_probe(db, probe_id, &base_url, &outcome);
     }
     (
         StatusCode::OK,
@@ -508,6 +530,16 @@ pub async fn probe_provider(
             "body": outcome.body,
         })),
     )
+}
+
+/// The storage sentinel for a keyless provider is not a connection the
+/// clients can open: present it as an unscoped measurement.
+fn connection_scope(connection_id: &str) -> &str {
+    if connection_id == crate::provider_sync::ANONYMOUS_CONNECTION {
+        ""
+    } else {
+        connection_id
+    }
 }
 
 /// `GET /api/providers/catalog` — the model catalogue the platforms themselves
@@ -525,10 +557,21 @@ pub async fn provider_catalog(
     };
     let guard = db.connection();
     let rows = repos::list_provider_catalog(&guard);
+    let availability = repos::model_availability(&guard).unwrap_or_default();
+    let hidden_providers = repos::unavailable_providers(&guard).unwrap_or_default();
 
     let mut by_provider: std::collections::BTreeMap<String, Vec<&repos::ProviderCatalogRow>> =
         std::collections::BTreeMap::new();
     for row in &rows {
+        if hidden_providers.contains(&row.provider) {
+            continue;
+        }
+        if availability
+            .get(&(row.provider.clone(), row.model_id.clone()))
+            .is_some_and(|entry| !entry.available)
+        {
+            continue;
+        }
         by_provider
             .entry(row.provider.clone())
             .or_default()
@@ -546,10 +589,36 @@ pub async fn provider_catalog(
                 .iter()
                 .filter(|row| seen.insert(row.model_id.as_str()))
                 .map(|row| {
+                    let stale = row.stale_at.is_some();
+                    // Any authoritative observation proves the model was supported
+                    // then; misses change freshness, not that historical evidence.
+                    let support = if row.observed_unix > 0 {
+                        "supported"
+                    } else {
+                        "unknown"
+                    };
+                    let freshness = if stale {
+                        "stale"
+                    } else if row.observed_unix > 0 {
+                        "fresh"
+                    } else {
+                        "unknown"
+                    };
                     json!({
                         "id": row.model_id,
                         "context_length": row.context_length,
-                        "connection_id": row.connection_id,
+                        "connection_id": connection_scope(&row.connection_id),
+                        "support": support,
+                        "freshness": freshness,
+                        "stale": stale,
+                        "source": Value::Null,
+                        "as_of": row.fetched_at,
+                        "last_seen": (row.observed_unix > 0).then_some(row.observed_unix),
+                        "stale_at": row.stale_at,
+                        "misses": row.misses,
+                        "admitted": row.admitted,
+                        "admission": if row.observed_unix == 0 { "unknown" } else if row.admitted { "admitted_to_auto" } else { "excluded_from_auto" },
+                        "reason": (row.misses >= 2).then_some("two_consecutive_misses"),
                     })
                 })
                 .collect();
@@ -589,7 +658,7 @@ pub async fn provider_quota(
         .map(|row| {
             json!({
                 "provider": row.provider,
-                "connection_id": row.connection_id,
+                "connection_id": connection_scope(&row.connection_id),
                 "window": row.window_key,
                 "state": quota_state(row.raw_data.as_deref()),
                 "remaining_percentage": row.remaining_percentage,
@@ -602,6 +671,85 @@ pub async fn provider_quota(
         })
         .collect();
     Json(json!({ "providers": providers }))
+}
+
+/// `GET /api/accounts/quota` — one row per connection, never a provider aggregate.
+///
+/// Every stored connection is listed, whatever its provider. Only the shared
+/// per-account cache supplies a reading, keyed by connection id: a row with no
+/// exact reading reports why (`unknown`, `unsupported`, `disabled`,
+/// `needs_key`) instead of borrowing a provider-wide figure. Names, emails and
+/// credentials never enter the answer, and storage failures are not echoed.
+pub async fn account_quota(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> Json<Value> {
+    let Some(db) = state.db.as_ref() else {
+        return Json(json!({ "accounts": [], "connection_error": null }));
+    };
+    let rows = match repos::list_connections(&db.connection()) {
+        Ok(rows) => rows,
+        Err(_) => {
+            return Json(json!({
+                "accounts": [],
+                "connection_error": "connections unavailable",
+            }));
+        }
+    };
+
+    let now = crate::now_unix();
+    let accounts: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            let windows = state.account_quota.windows(&row.id);
+            let credential_required =
+                !matches!(row.auth_type.as_deref(), Some("none" | "optional"));
+            let needs_key = credential_required && !row.has_credential;
+            let (status, reading) = if !row.is_active {
+                ("disabled", None)
+            } else if needs_key {
+                ("needs_key", None)
+            } else if let Some(windows) = windows {
+                let mut reading = json!(windows.reading());
+                let weekly_fresh = windows.weekly.map(|w| w.fresh(now));
+                let short_fresh = windows.short.map(|w| w.fresh(now));
+                // Keep the legacy shape when both windows share a timestamp and
+                // status. Mixed readings expose each window's own clock/status.
+                if let (Some(weekly), Some(short)) = (windows.weekly, windows.short)
+                    && (weekly.checked_at != short.checked_at || weekly_fresh != short_fresh)
+                {
+                    reading["weekly_checked_at"] = json!(weekly.checked_at);
+                    reading["short_checked_at"] = json!(short.checked_at);
+                    reading["weekly_fresh"] = json!(weekly_fresh);
+                    reading["short_fresh"] = json!(short_fresh);
+                }
+                let status = if weekly_fresh == Some(false) || short_fresh == Some(false) {
+                    "stale"
+                } else {
+                    "fresh"
+                };
+                (status, Some(reading))
+            } else if account_quota_supported(&row.provider) {
+                ("unknown", None)
+            } else {
+                ("unsupported", None)
+            };
+            json!({
+                "connection_id": row.id,
+                "provider": row.provider,
+                "is_active": row.is_active,
+                "status": status,
+                "reading": reading,
+            })
+        })
+        .collect();
+
+    Json(json!({ "accounts": accounts, "connection_error": null }))
+}
+
+/// Providers with an exact per-account quota reader today.
+fn account_quota_supported(provider: &str) -> bool {
+    provider == "codex"
 }
 
 /// The state a reading was taken in, read out of the stored payload.
@@ -677,6 +825,7 @@ fn trigger_measurement(state: &AppState, provider: String, connection: Option<St
         else {
             return;
         };
+        let snapshot = coordinator.generation_snapshot();
         let targets: Vec<_> = crate::provider_sync::sync_targets(&db, &registry, crypto.as_deref())
             .into_iter()
             .filter(|target| {
@@ -689,10 +838,16 @@ fn trigger_measurement(state: &AppState, provider: String, connection: Option<St
         if targets.is_empty() {
             return;
         }
-        let outcomes = coordinator.measure_targets(&db, targets, &http).await;
+        let outcomes = coordinator
+            .measure_captured(&db, targets, &http, snapshot)
+            .await;
         if let Some(catalog) = catalog_state.as_ref() {
-            let models = crate::provider_sync::live_catalog(&db, &coordinator.health());
-            let generation = catalog.publish(models);
+            #[cfg(test)]
+            normal_admin_races::hook(&db, "before_publish");
+            let generation = catalog
+                .publish_from(|| crate::provider_sync::live_catalog(&db, &coordinator.health()));
+            #[cfg(test)]
+            normal_admin_races::hook(&db, "after_publish");
             tracing::info!(
                 generation,
                 provider = %provider,
@@ -740,15 +895,14 @@ pub async fn reset_sticky(
 fn publish_catalog_snapshot(state: &AppState) -> Option<u64> {
     let db = state.db.as_ref()?;
     let catalog = state.catalog_state.as_ref()?;
-    let models = match state.sync_coordinator.as_ref() {
+    let generation = catalog.publish_from(|| match state.sync_coordinator.as_ref() {
         Some(coordinator) => crate::provider_sync::live_catalog(db, &coordinator.health()),
         None => {
             let guard = db.connection();
             heterion_router_db::repos::catalog_snapshot(&guard)
         }
-    };
-    let providers = models.len();
-    let generation = catalog.publish(models);
+    });
+    let providers = catalog.snapshot().models.len();
     tracing::info!(
         generation,
         providers,
@@ -800,11 +954,20 @@ pub async fn sync_provider(
         );
     };
 
+    let Some(coordinator) = state.sync_coordinator.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"no sync coordinator"})),
+        );
+    };
+    let snapshot = coordinator.generation_snapshot();
     let credentials = {
         let guard = db.connection();
         crate::credentials::load_credentials(&guard, &provider, state.crypto.as_deref())
             .unwrap_or_default()
     };
+    #[cfg(test)]
+    normal_admin_races::hook(db, "after_targets");
     if credentials.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -813,9 +976,9 @@ pub async fn sync_provider(
     }
     let model = entry.models.first().map(|model| model.id.clone());
     let free_only = entry.free_only.unwrap_or(false);
-    let mut outcomes = Vec::new();
-    for credential in credentials {
-        let target = crate::provider_sync::SyncTarget {
+    let targets = credentials
+        .into_iter()
+        .map(|credential| crate::provider_sync::SyncTarget {
             provider: provider.clone(),
             format: entry.format.clone().unwrap_or_default(),
             base_url: base_url.clone(),
@@ -824,14 +987,13 @@ pub async fn sync_provider(
             token: credential.token.clone(),
             proxy_url: credential.proxy_url.clone(),
             free_only,
-        };
-        let outcome = match state.sync_coordinator.as_ref() {
-            Some(coordinator) => coordinator.measure(&http, target).await,
-            None => {
-                std::sync::Arc::new(crate::provider_sync::sync_connection(&http, &target).await)
-            }
-        };
-        crate::provider_sync::store_outcome(db, outcome.as_ref());
+        })
+        .collect();
+    let mut outcomes = Vec::new();
+    for outcome in coordinator
+        .measure_captured(db, targets, &http, snapshot)
+        .await
+    {
         outcomes.push(json!({
             "connection_id": outcome.connection_id,
             "models": outcome.catalog.len(),
@@ -1097,6 +1259,8 @@ pub async fn create_connection(
         Ok(()) => {
             if row.is_active {
                 trigger_measurement(&state, row.provider.clone(), Some(row.id.clone()));
+            } else if let Some(coordinator) = state.sync_coordinator.as_ref() {
+                coordinator.invalidate_credential(&row.provider, Some(&row.id));
             }
             (
                 StatusCode::CREATED,
@@ -1501,6 +1665,115 @@ pub async fn usage(
     }))
 }
 
+/// List published benchmark observations; unknown scores remain JSON null.
+pub async fn intelligence_models(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> Json<Value> {
+    let now = crate::now_unix();
+    let snapshot = state.intelligence.snapshot();
+    let rows: Vec<_> = snapshot
+        .observations()
+        .map(|observation| {
+            json!({
+                "provider": observation.provider,
+                "model_id": observation.model_id,
+                "dimension": observation.dimension,
+                "score": observation.score,
+                "band": null,
+                "freshness": observation.freshness(now),
+                "source": observation.source,
+                "source_url": observation.source_url,
+                "as_of": observation.as_of,
+                "confidence": observation.confidence,
+                "time_per_task_min": observation.time_per_task_min,
+            })
+        })
+        .collect();
+    Json(json!({"models": rows}))
+}
+
+/// Publish a fresh immutable snapshot after an offline import; no DB writes.
+pub async fn reload_intelligence(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+) -> (StatusCode, Json<Value>) {
+    let Some(db) = state.db.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "intelligence storage unavailable"})),
+        );
+    };
+    match tokio::task::spawn_blocking(move || state.intelligence.reload(&db)).await {
+        Ok(Ok(snapshot)) => (
+            StatusCode::OK,
+            Json(json!({"observations": snapshot.observations().count()})),
+        ),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "intelligence reload failed"})),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageSeriesQuery {
+    days: u32,
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+fn usage_series_filter(value: Option<&str>, max: usize) -> bool {
+    value.is_none_or(|value| {
+        !value.is_empty()
+            && value.len() <= max
+            && value.trim() == value
+            && !value.chars().any(char::is_control)
+    })
+}
+
+/// One rolling UTC history window for the operator dashboard.
+pub async fn usage_series(
+    State(state): State<AppState>,
+    _auth: ManageAuthenticated,
+    Query(query): Query<UsageSeriesQuery>,
+) -> Result<Json<heterion_router_db::usage_series::Series>, (StatusCode, Json<Value>)> {
+    if !matches!(query.days, 1 | 7 | 30 | 90)
+        || !usage_series_filter(query.provider.as_deref(), 128)
+        || !usage_series_filter(query.model.as_deref(), 512)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid usage series filter"})),
+        ));
+    }
+    let Some(db) = state.db.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "usage storage unavailable"})),
+        ));
+    };
+    let to = crate::provider_sync::unix_now().min(i64::MAX as u64) as i64;
+    let result = tokio::task::spawn_blocking(move || {
+        heterion_router_db::usage_series::read(
+            &db.connection(),
+            query.days,
+            to,
+            query.provider.as_deref(),
+            query.model.as_deref(),
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(series)) => Ok(Json(series)),
+        _ => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "usage series unavailable"})),
+        )),
+    }
+}
+
 /// `GET /api/logs?limit=50` — recent calls, newest first.
 pub async fn logs(
     State(state): State<AppState>,
@@ -1899,6 +2172,8 @@ pub async fn update_connection(
                 previously_active.is_some_and(|active| active != row.is_active) || proxy_changed;
             if row.is_active {
                 trigger_measurement(&state, row.provider.clone(), Some(row.id.clone()));
+            } else if let Some(coordinator) = state.sync_coordinator.as_ref() {
+                coordinator.invalidate_credential(&row.provider, Some(&row.id));
             }
             (
                 StatusCode::OK,
@@ -2073,6 +2348,10 @@ pub async fn cancel_codex_login(
 }
 
 #[cfg(test)]
+#[path = "normal_admin_races.rs"]
+pub(crate) mod normal_admin_races;
+
+#[cfg(test)]
 mod tests {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
@@ -2086,6 +2365,111 @@ mod tests {
     use crate::auth::ManageAuthenticated;
     use crate::backend::EchoBackend;
     use heterion_router_providers::ProviderRegistry;
+
+    #[tokio::test]
+    async fn manual_local_probe_uses_the_effective_url_without_overwriting_its_proof() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        let state = AppState::with_db(Arc::new(EchoBackend), db.clone());
+        let registry = ProviderRegistry::load();
+        let mut entry = registry.get("heterion-local").unwrap().clone();
+        let registry_server = MockServer::start().await;
+        let override_server = MockServer::start().await;
+        entry.base_url = Some(format!("{}/v1", registry_server.uri()));
+        let base_url = format!("http://localhost:{}/v1", override_server.address().port());
+        let chat_url = crate::openai::resolve_chat_url(&base_url);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("local probe"))
+            .mount(&override_server)
+            .await;
+
+        let run_probe =
+            || probe_provider_entry(&state, entry.id.clone(), &entry, || Some(base_url.clone()));
+        let (status, Json(probe)) = run_probe().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            probe,
+            json!({
+                "provider": "heterion-local", "url": chat_url, "status": 200,
+                "reason": "served", "body": "local probe",
+            }),
+        );
+        assert!(
+            registry_server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let requests = override_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("authorization"));
+        let proof = repos::get_provider_probe(&db.connection(), &entry.id).unwrap();
+        assert_eq!(proof.url, chat_url);
+        assert_eq!(proof.reason, "served");
+
+        let (status, _) = probe_provider_entry(&state, entry.id.clone(), &entry, || None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            registry_server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            repos::get_provider_probe(&db.connection(), &entry.id),
+            Some(proof),
+        );
+
+        override_server.reset().await;
+        let location = format!("{}/v1/chat/completions", registry_server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", location.as_str()))
+            .mount(&override_server)
+            .await;
+        let (status, Json(probe)) = run_probe().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(probe["url"], chat_url);
+        assert_eq!(probe["status"], 307);
+        assert_eq!(probe["reason"], "unknown");
+        assert!(
+            registry_server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let stored = repos::get_provider_probe(&db.connection(), &entry.id).unwrap();
+        assert_eq!(stored.url, chat_url);
+        assert_eq!(stored.status, Some(307));
+    }
+
+    #[test]
+    fn provider_probe_expires_without_changing_history() {
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        let state = AppState::with_db(Arc::new(EchoBackend), db.clone());
+        db.connection()
+            .execute_batch(
+                "INSERT INTO provider_probes(provider,url,status,reason,body_excerpt,probed_at)
+             VALUES ('codex','',401,'needs_key','',datetime('now'))",
+            )
+            .unwrap();
+        assert!(provider_probe_state(&state).0.contains_key("codex"));
+        db.connection()
+            .execute_batch("UPDATE provider_probes SET probed_at = datetime('now','-25 hours')")
+            .unwrap();
+        assert!(!provider_probe_state(&state).0.contains_key("codex"));
+        assert!(repos::get_provider_probe(&db.connection(), "codex").is_some());
+    }
 
     /// Counts live bytes allocated by the *current thread* while armed, so a
     /// test can prove a handler did not pull a whole file into memory. Only
@@ -2569,6 +2953,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_catalog_projects_authoritative_support_and_freshness() {
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        db.connection().execute(
+            "INSERT INTO provider_catalog (provider, connection_id, model_id, context_length, fetched_at, misses, stale_at, admitted, observed_unix, first_seen_unix) VALUES ('p', 'c', 'm', 32768, '2026-12-10 12:00:00', 0, NULL, 0, 1796904000, 1796817600), ('p', 'c', 'old', NULL, '2026-12-01 12:00:00', 2, '2026-12-10 12:00:00', 1, 1796126400, 1795000000)", [],
+        ).unwrap();
+        let state = AppState::with_db(Arc::new(EchoBackend), db);
+        let body = body_of(
+            provider_catalog(State(state), ManageAuthenticated)
+                .await
+                .into_response(),
+        )
+        .await;
+        let models = body["providers"][0]["models"].as_array().unwrap();
+        let fresh = models.iter().find(|row| row["id"] == "m").unwrap();
+        assert_eq!(fresh["context_length"], 32768);
+        assert_eq!(fresh["connection_id"], "c");
+        assert_eq!(fresh["support"], "supported");
+        assert_eq!(fresh["freshness"], "fresh");
+        assert_eq!(fresh["stale"], false);
+        assert_eq!(fresh["source"], Value::Null);
+        assert_eq!(fresh["as_of"], "2026-12-10 12:00:00");
+        assert_eq!(fresh["last_seen"], 1796904000);
+        assert_eq!(fresh["stale_at"], Value::Null);
+        assert_eq!(fresh["admitted"], false);
+        assert_eq!(fresh["admission"], "excluded_from_auto");
+        let stale = models.iter().find(|row| row["id"] == "old").unwrap();
+        assert_eq!(stale["freshness"], "stale");
+        assert_eq!(stale["stale"], true);
+        assert_eq!(stale["support"], "supported");
+        assert_eq!(stale["last_seen"], 1796126400);
+        assert_eq!(stale["stale_at"], "2026-12-10 12:00:00");
+        assert_eq!(stale["misses"], 2);
+        assert_eq!(stale["reason"], "two_consecutive_misses");
+    }
+
     /// Exa Search speaks its own protocol (`executor: "exa"`), so it carries
     /// no modelled wire format — but the gateway does build a backend for it
     /// (ADR-019), and a key stored in `provider_connections` is exactly what
@@ -2814,5 +3235,211 @@ mod tests {
         assert_eq!(provider_label("open-router"), "Open Router");
         assert_eq!(provider_label("anthropic"), "Anthropic");
         assert_eq!(provider_label(""), "");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_quota_lists_every_connection_without_leaking_details() {
+        use crate::account_quota::{QuotaCache, Reading};
+
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        let now = crate::now_unix();
+        let stale_checked_at = now.saturating_sub(700);
+        let connection = |id: &str,
+                          provider: &str,
+                          auth_type: &str,
+                          is_active: bool,
+                          credential: Option<&str>| {
+            let (access_token, api_key) = if auth_type == "oauth" {
+                (credential.map(str::to_string), None)
+            } else {
+                (None, credential.map(str::to_string))
+            };
+            repos::ConnectionRow {
+                id: id.to_string(),
+                provider: provider.to_string(),
+                auth_type: Some(auth_type.to_string()),
+                name: Some(format!("Private {id}")),
+                email: Some(format!("{id}@private.invalid")),
+                priority: 10,
+                is_active,
+                access_token,
+                refresh_token: None,
+                expires_at: None,
+                api_key,
+                proxy_url: None,
+                proxy_enabled: true,
+                provider_specific_data: None,
+            }
+        };
+        let rows = [
+            connection(
+                "codex-fresh",
+                "codex",
+                "oauth",
+                true,
+                Some("enc:v1:oauth-secret-token-fresh"),
+            ),
+            connection(
+                "codex-stale",
+                "codex",
+                "oauth",
+                true,
+                Some("enc:v1:oauth-secret-token-stale"),
+            ),
+            connection(
+                "codex-unknown",
+                "codex",
+                "oauth",
+                true,
+                Some("enc:v1:oauth-secret-token-unknown"),
+            ),
+            connection(
+                "codex-disabled",
+                "codex",
+                "oauth",
+                false,
+                Some("enc:v1:oauth-secret-token-disabled"),
+            ),
+            connection("codex-needs-key", "codex", "oauth", true, None),
+            connection(
+                "openai-unsupported",
+                "openai",
+                "apikey",
+                true,
+                Some("sk-live-very-secret-key"),
+            ),
+        ];
+        {
+            let guard = db.connection();
+            for row in &rows {
+                repos::upsert_connection(&guard, row).unwrap();
+            }
+        }
+
+        let cache = QuotaCache::default();
+        cache.put(
+            "codex-fresh",
+            Reading {
+                weekly_remaining_pct: Some(23.5),
+                short_remaining_pct: Some(75.0),
+                weekly_reset_at: Some(now + 500_000),
+                short_reset_at: Some(now + 1_000),
+                checked_at: now,
+            },
+        );
+        cache.put(
+            "codex-stale",
+            Reading {
+                weekly_remaining_pct: Some(90.0),
+                short_remaining_pct: Some(10.0),
+                weekly_reset_at: Some(now + 400_000),
+                short_reset_at: Some(now + 2_000),
+                checked_at: stale_checked_at,
+            },
+        );
+        cache.put(
+            "codex-stale",
+            Reading {
+                short_remaining_pct: Some(12.0),
+                short_reset_at: Some(now + 3_000),
+                checked_at: now,
+                ..Reading::default()
+            },
+        );
+        let state = AppState::with_db(Arc::new(EchoBackend), db).with_account_quota(cache);
+
+        let response = account_quota(State(state), ManageAuthenticated)
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_of(response).await;
+        assert_eq!(body["connection_error"], Value::Null);
+
+        let accounts = body["accounts"].as_array().expect("accounts array");
+        assert_eq!(
+            accounts.len(),
+            rows.len(),
+            "every connection is listed: {body}"
+        );
+        let find = |id: &str| {
+            accounts
+                .iter()
+                .find(|account| account["connection_id"] == id)
+                .unwrap_or_else(|| panic!("missing account {id}: {body}"))
+        };
+
+        let fresh = find("codex-fresh");
+        assert_eq!(fresh["provider"], "codex");
+        assert_eq!(fresh["is_active"], true);
+        assert_eq!(fresh["status"], "fresh");
+        assert_eq!(fresh["reading"]["weekly_remaining_pct"], json!(23.5));
+        assert_eq!(fresh["reading"]["short_remaining_pct"], json!(75.0));
+        assert_eq!(fresh["reading"]["weekly_reset_at"], json!(now + 500_000));
+        assert_eq!(fresh["reading"]["short_reset_at"], json!(now + 1_000));
+        assert_eq!(fresh["reading"]["checked_at"], json!(now));
+
+        let stale = find("codex-stale");
+        assert_eq!(stale["status"], "stale");
+        assert_eq!(stale["reading"]["weekly_remaining_pct"], json!(90.0));
+        assert_eq!(stale["reading"]["short_remaining_pct"], json!(12.0));
+        assert_eq!(stale["reading"]["checked_at"], json!(stale_checked_at));
+        assert_eq!(
+            stale["reading"]["weekly_checked_at"],
+            json!(stale_checked_at)
+        );
+        assert_eq!(stale["reading"]["short_checked_at"], json!(now));
+        assert_eq!(stale["reading"]["weekly_fresh"], false);
+        assert_eq!(stale["reading"]["short_fresh"], true);
+
+        let unknown = find("codex-unknown");
+        assert_eq!(unknown["status"], "unknown");
+        assert_eq!(unknown["reading"], Value::Null);
+        assert_eq!(unknown["provider"], "codex");
+        assert_eq!(unknown["is_active"], true);
+
+        let unsupported = find("openai-unsupported");
+        assert_eq!(unsupported["status"], "unsupported");
+        assert_eq!(unsupported["reading"], Value::Null);
+        assert_eq!(unsupported["provider"], "openai");
+
+        let disabled = find("codex-disabled");
+        assert_eq!(disabled["status"], "disabled");
+        assert_eq!(disabled["is_active"], false);
+        assert_eq!(disabled["reading"], Value::Null);
+
+        let needs_key = find("codex-needs-key");
+        assert_eq!(needs_key["status"], "needs_key");
+        assert_eq!(needs_key["reading"], Value::Null);
+
+        for account in accounts {
+            let mut fields: Vec<&str> = account
+                .as_object()
+                .expect("account object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            fields.sort_unstable();
+            assert_eq!(
+                fields,
+                [
+                    "connection_id",
+                    "is_active",
+                    "provider",
+                    "reading",
+                    "status"
+                ],
+                "no names, emails or secrets may be exposed: {account}"
+            );
+        }
+        let text = body.to_string();
+        for secret in [
+            "Private ",
+            "@private.invalid",
+            "oauth-secret-token",
+            "sk-live-very-secret-key",
+        ] {
+            assert!(!text.contains(secret), "leaked {secret}: {body}");
+        }
     }
 }

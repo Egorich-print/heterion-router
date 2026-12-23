@@ -147,6 +147,16 @@ impl BreakerSet {
         self.breaker(backend).allow(now)
     }
 
+    /// Replace eligibility flags with refusals. Each eligible row still calls allow.
+    pub fn mark_refusals(&mut self, backend: &str, now: Instant, flags: &mut [bool]) {
+        if flags.contains(&true) {
+            let breaker = self.breaker(backend);
+            for flag in flags {
+                *flag = *flag && !breaker.allow(now);
+            }
+        }
+    }
+
     /// Record a success for `backend`.
     pub fn record_success(&mut self, backend: &str) {
         self.breaker(backend).record_success();
@@ -166,6 +176,19 @@ impl BreakerSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_skips_exclusions_and_grants_only_one_probe() {
+        let mut set = BreakerSet::new(1, 60);
+        let start = Instant::now();
+        set.record_failure("a", start);
+        let now = start + Duration::from_secs(60);
+        let mut flags = [false, true, true, false, true];
+        set.mark_refusals("a", now, &mut flags);
+        assert_eq!(flags, [false, false, true, false, true]);
+        assert!(!set.allow("a", now));
+        assert!(set.allow("b", now));
+    }
 
     #[test]
     fn opens_after_threshold_and_recovers() {

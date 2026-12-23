@@ -151,12 +151,43 @@ fn normalize_proxy_url(url: &str) -> String {
     trimmed.to_string()
 }
 
+/// Transport for already validated loopback URLs: no proxy, no redirect,
+/// and `localhost` resolves only to the loopback interfaces.
+pub fn loopback_client_builder() -> reqwest::ClientBuilder {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(
+            "localhost",
+            &[
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+            ],
+        )
+}
+
 impl HttpClient {
     /// Build a client whose connect, response and idle budgets are all
     /// `timeout_secs`. The budget is *not* a total deadline: a stream may run
     /// for as long as it keeps producing chunks.
     pub fn new(timeout_secs: u64) -> Result<Self> {
         Self::with_timeouts(HttpTimeouts::uniform(Duration::from_secs(timeout_secs)))
+    }
+
+    /// Build a direct client for a validated loopback URL, with no total stream deadline.
+    pub fn new_loopback(timeout_secs: u64) -> Result<Self> {
+        let timeouts = HttpTimeouts::uniform(Duration::from_secs(timeout_secs));
+        Ok(Self {
+            inner: loopback_client_builder()
+                .connect_timeout(timeouts.connect)
+                .read_timeout(timeouts.idle)
+                .build()
+                .map_err(HttpError::Transport)?,
+            timeouts,
+            proxied: false,
+        })
     }
 
     /// Build a client with the three budgets split apart.

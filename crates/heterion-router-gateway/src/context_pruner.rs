@@ -5,6 +5,7 @@
 
 use heterion_router_core::{ChatCompletionRequest, ChatMessage};
 use serde_json::Value;
+use std::{collections::HashMap, ops::Range};
 
 /// Number of active trailing interaction turns preserved verbatim.
 pub const DEFAULT_RETAIN_TAIL_TURNS: usize = 4;
@@ -35,6 +36,12 @@ pub const TOKEN_BUDGET_SAFETY_FACTOR: f64 = 0.90;
 /// that runs into the platform's balancer timeout.
 pub fn model_context_limit(model: &str) -> u32 {
     crate::model_spec::model_spec(model).context_window
+}
+
+/// Provider-aware variant: the same slug behind two platforms can have two
+/// windows (Codex vs AgentRouter).
+pub fn model_context_limit_for(provider: &str, model: &str) -> u32 {
+    crate::model_spec::model_spec_for(provider, model).context_window
 }
 
 /// Partition result indicating initial user goal index and active tail cutoff boundary.
@@ -95,7 +102,7 @@ impl std::io::Write for ByteCounter {
 }
 
 #[inline]
-fn json_bytes(val: &Value) -> usize {
+fn json_bytes(val: &impl serde::Serialize) -> usize {
     let mut counter = ByteCounter(0);
     let _ = serde_json::to_writer(&mut counter, val);
     counter.0
@@ -248,27 +255,59 @@ pub fn fold_tool_content(raw_text: &str, tool_call_id: &str, is_error: bool) -> 
     s
 }
 
-/// Zero-allocation prompt token estimator for pruning checks.
+fn chat_bytes(message: &ChatMessage, full: bool) -> usize {
+    let text_len = match &message.content {
+        None => 0,
+        Some(Value::String(s)) => s.len(),
+        Some(content) if full => json_bytes(content),
+        _ => message.text().len(),
+    };
+    let sidecar = if full {
+        message.reasoning_content.as_ref().map_or(0, String::len)
+            + message.name.as_ref().map_or(0, String::len)
+    } else {
+        0
+    };
+    message.role.len()
+        + text_len
+        + sidecar
+        + 16
+        + message.tool_calls.as_ref().map_or(0, json_bytes)
+        + message.tool_call_id.as_ref().map_or(0, String::len)
+}
+
+fn estimate(bytes: usize) -> u32 {
+    u32::try_from(bytes / 4 + 1).unwrap_or(u32::MAX)
+}
+
+fn schema_bytes(req: &ChatCompletionRequest) -> usize {
+    let format = if req.responses_input.is_some() {
+        // Responses text replaces the translated Chat response_format.
+        req.extra.get("text").or(req.response_format.as_ref())
+    } else {
+        req.response_format.as_ref()
+    };
+    req.tools.as_ref().map_or(0, json_bytes) + format.map_or(0, json_bytes)
+}
+
+fn native_fixed_bytes(req: &ChatCompletionRequest) -> usize {
+    // Codex replaces input with responses_input but keeps the separately
+    // translated instructions (the first system/developer Chat message).
+    schema_bytes(req)
+        + req
+            .messages
+            .iter()
+            .find(|msg| is_instruction(&msg.role))
+            .and_then(|msg| msg.content.as_ref())
+            .map_or(0, json_bytes)
+}
+
+/// Prompt-only estimate; output reserve is applied separately by the guard.
 pub fn fast_estimate_tokens(req: &ChatCompletionRequest) -> u32 {
-    let mut bytes = 0usize;
-    for message in &req.messages {
-        let text_len = match &message.content {
-            None => 0,
-            Some(Value::String(s)) => s.len(),
-            _ => message.text().len(),
-        };
-        bytes += message.role.len() + text_len + 16;
-        if let Some(calls) = &message.tool_calls {
-            bytes += json_bytes(calls);
-        }
-        if let Some(id) = &message.tool_call_id {
-            bytes += id.len();
-        }
-    }
-    if let Some(tools) = &req.tools {
-        bytes += json_bytes(tools);
-    }
-    (bytes / 4 + 1) as u32
+    estimate(match &req.responses_input {
+        Some(input) => native_fixed_bytes(req) + json_bytes(input),
+        None => schema_bytes(req) + chat_history_bytes(&req.messages, false),
+    })
 }
 
 /// Fast check before doing full inspector analysis to prevent redundant heap allocations.
@@ -415,6 +454,517 @@ pub fn can_prune_to_fit(request: &ChatCompletionRequest, target_token_limit: u32
     let mut cloned = request.clone();
     let (pruned_tokens, _) = prune_request(&mut cloned, target_token_limit);
     pruned_tokens <= target_token_limit
+}
+
+const INVALID_TOOL_GROUP: &str = "invalid_tool_group";
+const CONTEXT_BUDGET_EXCEEDED: &str = "context_budget_exceeded";
+const DEFAULT_OUTPUT_RESERVE: u32 = 512;
+const EMERGENCY_TOOL_BYTES: usize = 16_384;
+
+fn is_instruction(role: &str) -> bool {
+    matches!(role, "system" | "developer")
+}
+
+fn chat_history_bytes(messages: &[ChatMessage], full: bool) -> usize {
+    messages
+        .iter()
+        .map(|message| chat_bytes(message, full))
+        .sum()
+}
+
+fn nonempty_id(id: Option<&str>) -> Result<&str, &'static str> {
+    id.filter(|id| !id.trim().is_empty())
+        .ok_or(INVALID_TOOL_GROUP)
+}
+
+fn chat_groups(messages: &[ChatMessage]) -> Result<Vec<Range<usize>>, &'static str> {
+    let mut groups = Vec::new();
+    let mut pending = std::collections::HashSet::new();
+    let mut i = 0;
+    while let Some(message) = messages.get(i) {
+        let start = i;
+        i += 1;
+        if message.role == "tool" || message.tool_call_id.is_some() {
+            return Err(INVALID_TOOL_GROUP);
+        }
+        let Some(calls) = &message.tool_calls else {
+            continue;
+        };
+        let calls = calls.as_array().ok_or(INVALID_TOOL_GROUP)?;
+        if calls.is_empty() {
+            continue;
+        }
+        if message.role != "assistant" {
+            return Err(INVALID_TOOL_GROUP);
+        }
+        for call in calls {
+            let id = nonempty_id(call.get("id").and_then(Value::as_str))?;
+            if !pending.insert(id) {
+                return Err(INVALID_TOOL_GROUP);
+            }
+        }
+        while !pending.is_empty() {
+            let result = messages.get(i).ok_or(INVALID_TOOL_GROUP)?;
+            if result.role != "tool" || result.tool_calls.is_some() || result.content.is_none() {
+                return Err(INVALID_TOOL_GROUP);
+            }
+            let id = nonempty_id(result.tool_call_id.as_deref())?;
+            if !pending.remove(id) {
+                return Err(INVALID_TOOL_GROUP);
+            }
+            i += 1;
+        }
+        groups.push(start..i);
+    }
+    Ok(groups)
+}
+
+fn native_kind(item: &Value) -> &str {
+    item.get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("message")
+}
+
+fn native_role(item: &Value) -> &str {
+    if native_kind(item) == "message" {
+        item.get("role").and_then(Value::as_str).unwrap_or("")
+    } else {
+        ""
+    }
+}
+
+// Only client-side tool families have a separate result item. Hosted tool
+// calls (search, etc.) are not evidence of a pending client result.
+fn native_output_kind(call: &str) -> Option<&'static str> {
+    match call {
+        "function_call" => Some("function_call_output"),
+        "custom_tool_call" => Some("custom_tool_call_output"),
+        "computer_call" => Some("computer_call_output"),
+        "shell_call" => Some("shell_call_output"),
+        "apply_patch_call" => Some("apply_patch_call_output"),
+        _ => None,
+    }
+}
+
+fn native_groups(items: &[Value]) -> Result<Vec<Range<usize>>, &'static str> {
+    let mut groups = Vec::new();
+    let mut pending = HashMap::new();
+    let mut i = 0;
+    while i < items.len() {
+        let start = i;
+        // Reasoning that introduces a tool batch belongs to that batch.
+        while items
+            .get(i)
+            .is_some_and(|item| native_kind(item) == "reasoning")
+        {
+            i += 1;
+        }
+        let Some(item) = items.get(i) else {
+            break;
+        };
+        if native_output_kind(native_kind(item)).is_none() {
+            if native_kind(item).ends_with("_call_output") {
+                return Err(INVALID_TOOL_GROUP);
+            }
+            i += 1;
+            continue;
+        }
+        while let Some(item) = items.get(i) {
+            let kind = native_kind(item);
+            let Some(output_kind) = native_output_kind(kind) else {
+                if kind == "reasoning" {
+                    i += 1;
+                    continue;
+                }
+                break;
+            };
+            let id = nonempty_id(item.get("call_id").and_then(Value::as_str))?;
+            if pending.insert(id, output_kind).is_some() {
+                return Err(INVALID_TOOL_GROUP);
+            }
+            i += 1;
+        }
+        while !pending.is_empty() {
+            let result = items.get(i).ok_or(INVALID_TOOL_GROUP)?;
+            let id = nonempty_id(result.get("call_id").and_then(Value::as_str))?;
+            if pending.remove(id) != Some(native_kind(result))
+                || result.get("output").is_none_or(Value::is_null)
+            {
+                return Err(INVALID_TOOL_GROUP);
+            }
+            i += 1;
+        }
+        groups.push(start..i);
+    }
+    Ok(groups)
+}
+
+fn native_tail(items: &[Value], groups: &[Range<usize>]) -> usize {
+    let mut groups = groups.iter().rev().peekable();
+    (0..items.len())
+        .rev()
+        .filter(|&i| {
+            if groups.peek().is_some_and(|group| group.start == i) {
+                groups.next();
+                true
+            } else {
+                matches!(native_role(&items[i]), "user" | "assistant")
+            }
+        })
+        .nth(DEFAULT_RETAIN_TAIL_TURNS - 1)
+        .unwrap_or(0)
+}
+
+// Fold strings only: structured content can carry images, annotations, or
+// other protocol data that cannot safely be replaced by a text preview.
+fn fold_chat_result(message: &mut ChatMessage, min_bytes: usize) -> usize {
+    if message.role != "tool"
+        || !matches!(&message.content, Some(Value::String(text)) if text.len() > min_bytes)
+    {
+        return 0;
+    }
+    let is_error = quick_is_tool_error(message);
+    let Some(Value::String(text)) = &mut message.content else {
+        return 0;
+    };
+    let before = text.len();
+    before
+        - fold_tool_string_in_place(
+            text,
+            message.tool_call_id.as_deref().unwrap_or_default(),
+            is_error,
+        )
+}
+
+fn fold_native_result(item: &mut Value, min_bytes: usize) -> usize {
+    if !native_kind(item).ends_with("_call_output") {
+        return 0;
+    }
+    let Some(id) = item.get("call_id").and_then(Value::as_str) else {
+        return 0;
+    };
+    let Some(Value::String(text)) = item.get("output") else {
+        return 0;
+    };
+    if text.len() <= min_bytes {
+        return 0;
+    }
+    let folded = fold_tool_content(text, id, contains_err_marker(text.as_bytes()));
+    if folded.len() == text.len() {
+        return 0;
+    }
+    let folded = Value::String(folded);
+    let saved = json_bytes(&item["output"]).saturating_sub(json_bytes(&folded));
+    if saved > 0 {
+        item["output"] = folded;
+    }
+    saved
+}
+
+fn shrink_groups<T>(
+    items: &mut Vec<T>,
+    groups: &[Range<usize>],
+    tail: usize,
+    mut bytes: usize,
+    budget: u32,
+    item_bytes: impl Fn(&T) -> usize,
+    fold: impl Fn(&mut T, usize) -> usize,
+) {
+    let (old, active) = groups.split_at(groups.partition_point(|group| group.end <= tail));
+    // JIT pruning folds all old outputs before considering whole-group removal.
+    for group in old {
+        for item in &mut items[group.clone()] {
+            bytes -= fold(item, MIN_TOOL_PRUNE_BYTES);
+        }
+    }
+    if estimate(bytes) <= budget {
+        return;
+    }
+    let mut dropped = 0;
+    for group in old {
+        bytes -= items[group.clone()].iter().map(&item_bytes).sum::<usize>();
+        dropped += 1;
+        if estimate(bytes) <= budget {
+            break;
+        }
+    }
+    if estimate(bytes) > budget {
+        'fold: for group in active {
+            for item in &mut items[group.clone()] {
+                bytes -= fold(item, EMERGENCY_TOOL_BYTES);
+                if estimate(bytes) <= budget {
+                    break 'fold;
+                }
+            }
+        }
+    }
+    if dropped > 0 {
+        let mut removed = old[..dropped].iter().peekable();
+        let mut i = 0;
+        items.retain(|_| {
+            let keep = removed.peek().is_none_or(|group| !group.contains(&i));
+            i += 1;
+            if removed.peek().is_some_and(|group| group.end == i) {
+                removed.next();
+            }
+            keep
+        });
+    }
+}
+
+/// Validates the outbound history, then fits it to the supplied model window.
+/// On rejection the request is left untouched.
+pub(crate) fn prepare_context(
+    request: &mut ChatCompletionRequest,
+    limit: u32,
+) -> Result<(), &'static str> {
+    let explicit = request.max_completion_tokens.or(request.max_tokens);
+    let reserve = if request.responses_input.is_some() {
+        request
+            .extra
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
+            .or(explicit)
+    } else {
+        explicit
+    }
+    .unwrap_or(DEFAULT_OUTPUT_RESERVE);
+    let budget = limit.saturating_sub(reserve);
+    if let Some(input) = &request.responses_input {
+        let fixed = native_fixed_bytes(request);
+        let bytes = fixed + json_bytes(input);
+        if let Value::Array(items) = input {
+            let groups = native_groups(items)?;
+            if estimate(bytes) <= budget {
+                return Ok(());
+            }
+            // References may target removed items. Do not rewrite such an input.
+            if items
+                .iter()
+                .any(|item| native_kind(item) == "item_reference")
+            {
+                return Err(CONTEXT_BUDGET_EXCEEDED);
+            }
+            let tail = native_tail(items, &groups);
+            let mut shortened = items.clone();
+            // Each removed native item also removes one comma; at least one
+            // item is always protected by the tail boundary.
+            shrink_groups(
+                &mut shortened,
+                &groups,
+                tail,
+                bytes,
+                budget,
+                |item| json_bytes(item) + 1,
+                fold_native_result,
+            );
+            native_groups(&shortened)?;
+            if estimate(fixed + json_bytes(&shortened)) <= budget {
+                request.responses_input = Some(Value::Array(shortened));
+                return Ok(());
+            }
+        } else if input.is_string() && estimate(bytes) <= budget {
+            return Ok(());
+        } else if !input.is_string() {
+            return Err(INVALID_TOOL_GROUP);
+        }
+    } else {
+        let groups = chat_groups(&request.messages)?;
+        let fixed = schema_bytes(request);
+        let bytes = fixed + chat_history_bytes(&request.messages, true);
+        if estimate(bytes) <= budget {
+            return Ok(());
+        }
+        let tail =
+            partition_conversation(&request.messages, DEFAULT_RETAIN_TAIL_TURNS).tail_cutoff_idx;
+        let mut shortened = request.messages.clone();
+        shrink_groups(
+            &mut shortened,
+            &groups,
+            tail,
+            bytes,
+            budget,
+            |message| chat_bytes(message, true),
+            fold_chat_result,
+        );
+        chat_groups(&shortened)?;
+        if estimate(fixed + chat_history_bytes(&shortened, true)) <= budget {
+            request.messages = shortened;
+            return Ok(());
+        }
+    }
+    Err(CONTEXT_BUDGET_EXCEEDED)
+}
+
+#[cfg(test)]
+mod context_guard_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chat(messages: Value) -> ChatCompletionRequest {
+        serde_json::from_value(json!({"model": "fixture", "messages": messages})).unwrap()
+    }
+
+    #[test]
+    fn context_guard_budget_includes_tools_format_and_reserve() {
+        let mut req = chat(json!([{"role":"user","content":"task"}]));
+        let base = fast_estimate_tokens(&req);
+        req.tools = Some(
+            json!([{"type":"function","function":{"name":"fixture","parameters":{
+                "description": "a".repeat(800)
+            }}}]),
+        );
+        assert!(fast_estimate_tokens(&req) >= base + 200);
+        let with_tools = fast_estimate_tokens(&req);
+        req.response_format =
+            Some(json!({"type":"json_schema","json_schema":{"description": "b".repeat(800)}}));
+        let prompt = fast_estimate_tokens(&req);
+        assert!(prompt >= with_tools + 200);
+        req.max_completion_tokens = Some(512);
+        assert_eq!(fast_estimate_tokens(&req), prompt);
+        assert!(prepare_context(&mut req, prompt + 512).is_ok());
+        assert!(prepare_context(&mut req, prompt + 511).is_err());
+        assert!(prepare_context(&mut req, 512).is_err());
+
+        let mut native = crate::responses_to_chat(&json!({
+            "model":"fixture", "input":"task", "max_output_tokens":512,
+            "instructions":"c".repeat(800),
+            "text":{"format":{"type":"json_schema","name":"fixture","schema":{
+                "description":"d".repeat(800)
+            }}}
+        }))
+        .unwrap();
+        let before = fast_estimate_tokens(&native);
+        assert!(before > 400);
+        assert!(prepare_context(&mut native, before + 512).is_ok());
+        assert!(prepare_context(&mut native, before + 511).is_err());
+    }
+
+    #[test]
+    fn context_guard_chat_removes_whole_old_group_and_folds_active_output() {
+        let mut req = chat(json!([
+            {"role":"system","content":"instructions"},
+            {"role":"user","content":"initial goal"},
+            {"role":"assistant","tool_calls":[
+                {"id":"old-a","function":{"arguments":"ж".repeat(4000)}},
+                {"id":"old-b","function":{"arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"old-b","content":"old second"},
+            {"role":"tool","tool_call_id":"old-a","content":"old first"},
+            {"role":"user","content":"step"},
+            {"role":"assistant","content":"ok"},
+            {"role":"developer","content":"more instructions"},
+            {"role":"user","content":"current task"},
+            {"role":"assistant","tool_calls":[{"id":"active-a"},{"id":"active-b"}]},
+            {"role":"tool","tool_call_id":"active-b","content":"🌱".repeat(5000)},
+            {"role":"tool","tool_call_id":"active-a","content":"keep verbatim"}
+        ]));
+        let original = req.messages.clone();
+        req.max_tokens = Some(512);
+        assert!(prepare_context(&mut req, 1024).is_ok());
+        assert_eq!(req.messages[..2], original[..2]);
+        assert_eq!(req.messages[2..7], original[5..10]);
+        assert_eq!(req.messages[7].tool_call_id.as_deref(), Some("active-b"));
+        assert!(
+            req.messages[7]
+                .text()
+                .starts_with("[Tool Output Digest: id=active-b")
+        );
+        assert_eq!(req.messages[8..], original[11..]);
+        assert!(fast_estimate_tokens(&req) <= 512);
+    }
+
+    #[test]
+    fn context_guard_native_removes_whole_group_and_folds_wire_input() {
+        let mut req = crate::responses_to_chat(&json!({
+            "model":"fixture", "max_output_tokens":512, "input":[
+                {"type":"message","role":"user","content":"initial goal"},
+                {"type":"reasoning","encrypted_content":"s".repeat(8000)},
+                {"type":"function_call","call_id":"old-a","name":"a","arguments":"{}"},
+                {"type":"custom_tool_call","call_id":"old-b","name":"b","input":"x"},
+                {"type":"custom_tool_call_output","call_id":"old-b","output":"old second"},
+                {"type":"function_call_output","call_id":"old-a","output":"old first"},
+                {"role":"user","content":"step"},
+                {"role":"assistant","content":"ok"},
+                {"role":"developer","content":"instructions"},
+                {"role":"user","content":"current task"},
+                {"type":"custom_tool_call","call_id":"active-a","name":"a","input":"x"},
+                {"type":"function_call","call_id":"active-b","name":"b","arguments":"{}"},
+                {"type":"function_call_output","call_id":"active-b","output":"🌱".repeat(5000)},
+                {"type":"custom_tool_call_output","call_id":"active-a","output":"keep verbatim"}
+            ]
+        }))
+        .unwrap();
+        let original = req.responses_input.clone().unwrap();
+        assert!(prepare_context(&mut req, 1024).is_ok());
+        let items = req.responses_input.as_ref().unwrap().as_array().unwrap();
+        let original = original.as_array().unwrap();
+        assert_eq!(items[0], original[0]);
+        assert_eq!(items[1..7], original[6..12]);
+        assert_eq!(items[7]["call_id"], "active-b");
+        assert!(
+            items[7]["output"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Tool Output Digest: id=active-b")
+        );
+        assert_eq!(items[8..], original[13..]);
+        assert!(fast_estimate_tokens(&req) <= 512);
+    }
+
+    #[test]
+    fn context_guard_rejects_bad_groups_before_budget_checks() {
+        for (calls, results) in [
+            (json!([{"id":"a"},{"id":"b"}]), json!(["b"])),
+            (json!([{"id":"a"}]), json!(["b"])),
+            (json!([{"id":"a"}]), json!(["a", "a"])),
+            (json!([{"id":"a"},{"id":"a"}]), json!(["a", "a"])),
+            (json!([{"id":""}]), json!([""])),
+        ] {
+            let mut messages = vec![json!({"role":"assistant","tool_calls":calls})];
+            messages.extend(
+                results
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|id| json!({"role":"tool","tool_call_id":id,"content":"result"})),
+            );
+            let mut req = chat(json!(messages));
+            assert!(prepare_context(&mut req, 4096).is_err());
+        }
+        let mut req = chat(json!([{"role":"user","content":"only a projection"}]));
+        for items in [
+            json!([{"type":"custom_tool_call_output","call_id":"a","output":"orphan"}]),
+            json!([
+                {"type":"custom_tool_call","call_id":"a"},
+                {"type":"function_call_output","call_id":"a","output":"wrong kind"}
+            ]),
+            json!([
+                {"type":"function_call","call_id":"a"},
+                {"role":"user","content":"interruption"},
+                {"type":"function_call_output","call_id":"a","output":"late"}
+            ]),
+        ] {
+            req.responses_input = Some(items);
+            let before = req.responses_input.clone();
+            assert!(prepare_context(&mut req, 4096).is_err());
+            assert_eq!(req.responses_input, before);
+        }
+    }
+
+    #[test]
+    fn context_guard_cannot_drop_active_group_or_flatten_structured_result() {
+        let mut req = chat(json!([
+            {"role":"user","content":"task"},
+            {"role":"assistant","tool_calls":[{"id":"a"}]},
+            {"role":"tool","tool_call_id":"a","content":[{"type":"text","text":"x".repeat(24000)}]}
+        ]));
+        let original = req.messages.clone();
+        req.max_tokens = Some(512);
+        assert!(prepare_context(&mut req, 1024).is_err());
+        assert_eq!(req.messages, original);
+    }
 }
 
 #[cfg(test)]
@@ -719,6 +1269,28 @@ mod tests {
         // Because long_id makes envelope_len > omitted_bytes, non-expansion guard must preserve verbatim
         assert_eq!(new_len, raw.len());
         assert_eq!(s, raw);
+    }
+
+    #[test]
+    fn fast_estimate_counts_response_format_schema() {
+        let mut request = ChatCompletionRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage::plain("user", "hi")],
+            ..Default::default()
+        };
+        let before = fast_estimate_tokens(&request);
+        request.response_format = Some(serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "object", "properties": {"value": {"type": "string"}}}
+            }
+        }));
+        let after = fast_estimate_tokens(&request);
+        assert!(
+            after > before + 10,
+            "response_format schema must be counted: before={before} after={after}"
+        );
     }
 
     #[test]

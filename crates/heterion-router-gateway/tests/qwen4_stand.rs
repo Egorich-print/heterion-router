@@ -19,6 +19,7 @@ use heterion_router_db::{Db, repos::ModelCapabilityRow};
 use heterion_router_gateway::{
     backend::{ChatBackend, ChunkStream, stamp_attribution},
     capabilities::CapabilityStore,
+    free_routes::{ConnectionScope, FreeEvidence, FreeGate, ModelScope},
     provider_sync::{SyncTarget, fetch_catalog, sync_connection},
     routing::RoutingBackend,
 };
@@ -176,6 +177,19 @@ fn local_capabilities() -> CapabilityStore {
 }
 
 fn stand(qwen: Arc<QwenMock>, vision: Arc<VisionMock>) -> RoutingBackend {
+    stand_with_relay(qwen, vision)
+        // Only the local fixture is eligible for free Auto. Gemini must not
+        // randomly win a primary request intended to exercise the local path.
+        .with_free_gate(FreeGate::with_evidence(vec![FreeEvidence {
+            provider: "heterion-qwen4",
+            models: ModelScope::Only(&["qwen4-iq2s-256k"]),
+            connections: ConnectionScope::FreePool,
+            source: "local test fixture",
+            expires_unix: None,
+        }]))
+}
+
+fn stand_with_relay(qwen: Arc<QwenMock>, vision: Arc<VisionMock>) -> RoutingBackend {
     let db = Arc::new(Db::open_in_memory().unwrap());
     let mut backends: HashMap<String, Arc<dyn ChatBackend>> = HashMap::new();
     backends.insert("heterion-qwen4".to_string(), qwen as Arc<dyn ChatBackend>);
@@ -254,6 +268,21 @@ async fn the_local_reserve_returns_a_structured_tool_call() {
     assert!(seen.tools.is_some(), "the tool schemas reached the model");
     assert_eq!(qwen.calls(), 1);
     assert_eq!(vision.calls(), 0);
+}
+
+#[tokio::test]
+async fn local_vision_does_not_borrow_even_when_gemini_is_eligible() {
+    let qwen = Arc::new(QwenMock::new());
+    let vision = Arc::new(VisionMock {
+        calls: AtomicUsize::new(0),
+    });
+    let routing = stand_with_relay(qwen.clone(), vision.clone());
+    let mut request = vision_request();
+    request.model = "heterion-qwen4/qwen4-iq2s-256k".into();
+    let response = routing.complete(request).await.unwrap();
+    assert_eq!(response.choices[0].message.text(), "vision-answer");
+    assert_eq!(vision.calls(), 0);
+    assert_eq!(qwen.calls(), 1);
 }
 
 #[tokio::test]

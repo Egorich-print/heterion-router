@@ -178,8 +178,6 @@ async fn the_curated_ladder_stays_on_top_of_the_tail() {
     let plan = routing.auto_plan(&request());
     let curated: Vec<(String, String)> = vec![
         ("gemini".into(), "gemini-3-flash-preview".into()),
-        ("agentrouter".into(), "gpt-5.6-sol".into()),
-        ("agentrouter".into(), "gpt-6.1-sol".into()),
         ("mistral".into(), "codestral-latest".into()),
         ("gemini".into(), "gemma-4-26b-a4b-it".into()),
         ("gemini".into(), "gemini-3.5-flash-lite".into()),

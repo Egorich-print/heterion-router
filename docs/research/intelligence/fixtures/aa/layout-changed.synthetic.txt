@@ -1,0 +1,3 @@
+SYNTHETIC-FIXTURE: hand-written for parser tests; NOT a captured page. See fixtures/README.md.
+
+<html><body><h1>Model overview</h1><p>We redesigned this page.</p></body></html>

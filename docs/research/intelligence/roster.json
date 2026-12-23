@@ -1,0 +1,180 @@
+{
+  "schema_version": 1,
+  "kind": "planning-roster-not-cli-input",
+  "as_of": "2026-12-12",
+  "status": "no-apply-ready-input",
+  "cli_contract": {
+    "script": "scripts/apply_agent_roster.py",
+    "required_roster": "non-empty JSON array of records with exactly agent, role, task_class, primary, fallback, effort, paid, rationale",
+    "required_evidence": "--evidence JSON {format:1,routes:{route_key:{cost_class,efforts,source,source_url,as_of}}}",
+    "current_evidence_status": "no authorized route evidence snapshot is present; no apply-ready rows can be emitted",
+    "dry_run": "The CLI defaults to dry-run but still validates the complete roster and evidence; it does not accept this planning document or an empty apply-ready set. Do not reshape or bypass this file to force a run."
+  },
+  "apply_ready": [],
+  "keep": [
+    {
+      "agent": "code-runner",
+      "status": "leave_unchanged",
+      "current_assignment": "custom_provider:heterion/mistral/codestral-latest",
+      "note": "Existing assignment from the plan; retained as-is, not revalidated for route cost/effort or CLI apply."
+    },
+    {
+      "agent": "deep-architect",
+      "status": "leave_unchanged",
+      "current_assignment": "custom_provider:heterion/auto-subagent",
+      "note": "Existing combo assignment; retained verbatim. It is not a registry route key and is not claimed to be CLI-compatible."
+    },
+    {
+      "agent": "fast-vision",
+      "status": "leave_unchanged",
+      "current_assignment": "gemini/gemini-3.1-flash-lite",
+      "note": "Existing assignment from the plan; retained as-is, not revalidated for route cost/effort or CLI apply."
+    },
+    {
+      "agent": "quick-scout",
+      "status": "leave_unchanged",
+      "current_assignment": "auto-fast",
+      "note": "Existing combo assignment; retained verbatim. It is not a registry route key and is not claimed to be CLI-compatible."
+    },
+    {
+      "agent": "vision-reader",
+      "status": "leave_unchanged",
+      "current_assignment": "ollama-cloud/gemma4:31b",
+      "note": "Existing assignment from the plan; retained as-is, not revalidated for route cost/effort or CLI apply."
+    },
+    {
+      "agent": "wide-vision",
+      "status": "leave_unchanged",
+      "current_assignment": "gemini/gemini-3-flash-preview",
+      "note": "Existing assignment from the plan; retained as-is, not revalidated for route cost/effort or CLI apply."
+    }
+  ],
+  "recommendations": [
+    {
+      "agent": "quick-scout",
+      "role": "scouting / read and search",
+      "task_class": "io",
+      "primary": "custom_provider:heterion/opencode-free/deepseek-v4.1-flash-free",
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §1/§5 names DeepSeek V4.1 Flash free as a candidate and records AA Intelligence 32 with dated plan evidence; no authorized route evidence snapshot or effort support is available to make this apply-ready.",
+      "status": "recommendation_only"
+    },
+    {
+      "agent": "code-runner",
+      "role": "code editing and tests",
+      "task_class": "edit",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 lists Codestral and DeepSeek Flash as candidates and DeepSeek V4 Pro as TBD; no route evidence snapshot establishes the applicable model, cost class or effort.",
+      "status": "hold"
+    },
+    {
+      "agent": "deep-architect",
+      "role": "architecture / debugging",
+      "task_class": "design",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 names current auto-subagent or best free as candidates; paid alternatives are TBD. Preserve current combo; no route-level evidence supports replacement.",
+      "status": "hold"
+    },
+    {
+      "agent": "fast-vision",
+      "role": "vision",
+      "task_class": "vision",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 lists current vision routes and DeepSeek Flash as candidate; paid Gemini Pro unspecified. Preserve existing assignment pending authorized route evidence.",
+      "status": "hold"
+    },
+    {
+      "agent": "wide-vision",
+      "role": "vision",
+      "task_class": "vision",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 lists current vision routes and DeepSeek Flash as candidate; no authorized route evidence snapshot supports a change.",
+      "status": "hold"
+    },
+    {
+      "agent": "vision-reader",
+      "role": "vision",
+      "task_class": "vision",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 lists existing Gemma route as a candidate; no authorized evidence snapshot supports replacing the existing assignment.",
+      "status": "hold"
+    },
+    {
+      "agent": "feature-parity",
+      "role": "review / edit",
+      "task_class": "review",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 says best free coding candidate TBD; paid suggestions are TBD. No assignment evidence.",
+      "status": "hold"
+    },
+    {
+      "agent": "sld-recon",
+      "role": "review / edit",
+      "task_class": "review",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 says best free coding candidate TBD; paid suggestions are TBD. No assignment evidence.",
+      "status": "hold"
+    },
+    {
+      "agent": "gpui-port",
+      "role": "review / edit",
+      "task_class": "review",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 says best free coding candidate TBD; paid suggestions are TBD. No assignment evidence.",
+      "status": "hold"
+    },
+    {
+      "agent": "alicecraft-*",
+      "role": "review / edit",
+      "task_class": "review",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 leaves candidate TBD. Wildcard is a role group, not a concrete agent path; no assignment evidence.",
+      "status": "hold"
+    },
+    {
+      "agent": "mavis",
+      "role": "root / general",
+      "task_class": "general",
+      "primary": null,
+      "fallback": null,
+      "effort": null,
+      "paid": null,
+      "rationale": "Plan §5 explicitly leaves current default; no model, cost, or effort change is authorized.",
+      "status": "leave_unchanged"
+    }
+  ],
+  "notes": [
+    "No raw AA snapshot is present; no additional benchmark claims are made.",
+    "Current assignments are preserved as descriptive keep records, not asserted to satisfy the CLI key schema.",
+    "The plan's stated paid budget/allowlist requirement remains fail-closed; budget and allowlist are not inferred here."
+  ]
+}

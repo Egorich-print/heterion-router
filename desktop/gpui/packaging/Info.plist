@@ -37,6 +37,13 @@
 	<string>0.1.0</string>
 	<key>CFBundleVersion</key>
 	<string>0.1.0</string>
+	<key>LSEnvironment</key>
+	<dict>
+		<key>HETERION_ROUTER_AUTO_ALLOW_ALL_PROVIDERS</key>
+		<string>1</string>
+		<key>HETERION_ROUTER_AUTO_EXCLUDE_PROVIDERS</key>
+		<string>codex,deepseek</string>
+	</dict>
 	<key>LSMinimumSystemVersion</key>
 	<string>11.0</string>
 	<key>NSHighResolutionCapable</key>

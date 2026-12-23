@@ -15,81 +15,102 @@ fn color(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
-/// Page background (`--bg`).
+// The dark working palette. Keep the roles in sync with app.css.
 pub fn bg() -> Hsla {
-    color(0x0d1117)
+    color(0x0b0b0b)
 }
-
-/// Panel background (`--panel`).
-pub fn panel() -> Hsla {
-    color(0x161b22)
+pub fn raised() -> Hsla {
+    color(0x171717)
 }
-
-/// Raised panel background (`--panel-2`).
-pub fn panel_2() -> Hsla {
-    color(0x1c2430)
+pub fn rule() -> Hsla {
+    color(0x303030)
 }
-
-/// Border color (`--border`).
-pub fn border() -> Hsla {
-    color(0x2a3341)
+pub fn control() -> Hsla {
+    color(0x797979)
 }
-
-/// Primary text (`--text`).
-pub fn text() -> Hsla {
-    color(0xe6edf3)
+pub fn paper() -> Hsla {
+    color(0xf5f5f5)
 }
-
-/// Muted text (`--muted`).
 pub fn muted() -> Hsla {
-    color(0x8b98a9)
+    color(0xa3a3a3)
+}
+pub fn selected() -> Hsla {
+    color(0x292929)
+}
+/// Only for the confirmed success of a specific request, never for availability.
+pub fn signal() -> Hsla {
+    color(0xc6ff00)
+}
+pub fn pending() -> Hsla {
+    color(0x62ccfa)
+}
+pub fn limit() -> Hsla {
+    color(0xffb45d)
+}
+pub fn failure() -> Hsla {
+    color(0xff786d)
 }
 
-/// Accent (`--accent`).
+// Compatibility roles for views. Neither the general accent nor generic OK
+// are evidence that an individual request succeeded.
+pub fn panel() -> Hsla {
+    raised()
+}
+pub fn panel_2() -> Hsla {
+    selected()
+}
+pub fn border() -> Hsla {
+    rule()
+}
+pub fn text() -> Hsla {
+    paper()
+}
 pub fn accent() -> Hsla {
     color(0x4f8cff)
 }
-
-/// Success (`--ok`).
 pub fn ok() -> Hsla {
     color(0x3fb950)
 }
-
-/// Warning (`--warn`).
 pub fn warn() -> Hsla {
-    color(0xd29922)
+    limit()
 }
-
-/// Failure (`--bad`).
 pub fn bad() -> Hsla {
-    color(0xf85149)
+    failure()
 }
 
-/// The accent at low opacity, for banners and chart tracks.
+/// The accent at low opacity, for selections and chart tracks.
 pub fn accent_faint() -> Hsla {
     rgba(0x4f8cff33).into()
 }
 
-/// The failure color at low opacity, for error banners.
 pub fn bad_faint() -> Hsla {
-    rgba(0xf8514924).into()
+    failure().opacity(0.14)
 }
-
-/// The success color at low opacity, for notice banners.
 pub fn ok_faint() -> Hsla {
-    rgba(0x3fb9501f).into()
+    ok().opacity(0.12)
 }
 
-/// Sidebar width in pixels (`.sidebar` is `208px` wide in the CSS).
-pub const SIDEBAR_WIDTH: f32 = 208.0;
-/// Content padding around the active view (`.content` is `22px 26px`).
-pub const CONTENT_PADDING_X: f32 = 26.0;
-/// Content padding around the active view (`.content` is `22px 26px`).
-pub const CONTENT_PADDING_Y: f32 = 22.0;
-/// Corner radius of cards and panels.
-pub const RADIUS: f32 = 8.0;
-/// Corner radius of small controls.
-pub const RADIUS_SM: f32 = 6.0;
+/// A 2px focus ring with a 2px dark gap, outside the control's border.
+pub fn focus_ring() -> Vec<gpui::BoxShadow> {
+    [(paper(), 4.0), (bg(), 2.0)]
+        .into_iter()
+        .map(|(color, spread)| gpui::BoxShadow {
+            color,
+            offset: gpui::point(gpui::px(0.0), gpui::px(0.0)),
+            blur_radius: gpui::px(0.0),
+            spread_radius: gpui::px(spread),
+        })
+        .collect()
+}
+
+pub const SIDEBAR_WIDTH: f32 = 184.0;
+pub const CONTENT_PADDING_X: f32 = 24.0;
+pub const CONTENT_PADDING_Y: f32 = 24.0;
+pub const COLUMN_GAP: f32 = 16.0;
+pub const ROW_HEIGHT: f32 = 36.0;
+pub const DENSE_ROW_HEIGHT: f32 = 32.0;
+pub const RADIUS: f32 = 3.0;
+pub const RADIUS_SM: f32 = RADIUS;
 
 /// Monospace family for ids, key prefixes and code.
 pub const MONO_FAMILY: &str = "SF Mono";
@@ -115,4 +136,42 @@ pub fn is_auth_error(error: &crate::api::ApiError) -> bool {
 /// name carries the row's key: `element_id(format!("providers-toggle-{id}"))`.
 pub fn element_id(name: impl Into<SharedString>) -> ElementId {
     ElementId::named_usize(name, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_palette_matches_web_tokens() {
+        let css = include_str!("../../ui/src/app.css");
+        for (role, value) in [
+            ("bg", bg()),
+            ("raised", raised()),
+            ("rule", rule()),
+            ("control", control()),
+            ("paper", paper()),
+            ("muted", muted()),
+            ("selected", selected()),
+            ("signal", signal()),
+            ("pending", pending()),
+            ("limit", limit()),
+            ("failure", failure()),
+            ("accent", accent()),
+            ("ok", ok()),
+        ] {
+            let prefix = format!("--{role}: #");
+            let hex = css
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(&prefix))
+                .unwrap_or_else(|| panic!("missing web token: {role}"));
+            assert_eq!(
+                color(u32::from_str_radix(hex.trim_end_matches(';'), 16).unwrap()),
+                value,
+                "{role}"
+            );
+        }
+        assert_ne!(signal(), accent());
+        assert_ne!(signal(), ok());
+    }
 }

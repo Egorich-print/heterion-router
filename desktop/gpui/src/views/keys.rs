@@ -7,8 +7,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, FontWeight, IntoElement, Render, SharedString,
-    Window, div, px,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, FontWeight,
+    IntoElement, KeyDownEvent, Render, SharedString, Window, div, px, rems,
 };
 
 use crate::api::{self, ApiKey, CreateKeyBody, CreatedKey, KeyStateResponse, KeysResponse};
@@ -16,7 +16,15 @@ use crate::theme;
 use crate::widgets::{self, TextInput};
 
 /// The columns of the key table.
-const COLUMNS: [&str; 6] = ["name", "prefix", "status", "created", "last used", ""];
+const COLUMNS: [&str; 7] = [
+    "Имя",
+    "Область действия",
+    "Префикс",
+    "Статус",
+    "Создан (UTC)",
+    "Использован (UTC)",
+    "",
+];
 
 /// The longest name the gateway accepts.
 const MAX_NAME_LEN: usize = 64;
@@ -41,6 +49,8 @@ pub struct KeysView {
     pub busy: bool,
     /// The name field of the issue form.
     name_input: Entity<TextInput>,
+    /// Focus target of the in-place revocation confirmation.
+    confirm_focus: FocusHandle,
 }
 
 impl KeysView {
@@ -52,7 +62,7 @@ impl KeysView {
         let on_change = this.clone();
         let on_submit = this.clone();
         name_input.update(cx, |input, _| {
-            input.set_placeholder("e.g. laptop");
+            input.set_placeholder("например, laptop");
             input.set_on_change(move |value, cx| {
                 let _ = on_change.update(cx, |view, cx| {
                     view.draft_name = value.to_string();
@@ -74,6 +84,7 @@ impl KeysView {
             pending_revoke: None,
             busy: false,
             name_input,
+            confirm_focus: cx.focus_handle(),
         };
         view.refresh(cx);
         view
@@ -114,7 +125,9 @@ impl KeysView {
             return;
         }
         if name.chars().count() > MAX_NAME_LEN {
-            self.error = Some(format!("name must be at most {MAX_NAME_LEN} characters"));
+            self.error = Some(format!(
+                "Имя должно быть не длиннее {MAX_NAME_LEN} символов"
+            ));
             self.notice = None;
             cx.notify();
             return;
@@ -153,9 +166,24 @@ impl KeysView {
     }
 
     /// Ask before revoking. gpui has no modal dialog, so the question is
-    /// asked in place, right above the table.
-    fn request_revoke(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+    /// asked in place, right above the table, and Esc cancels it.
+    fn request_revoke(
+        &mut self,
+        id: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_revoke = Some((id, name));
+        window.focus(&self.confirm_focus);
+        cx.notify();
+    }
+
+    /// Close the revocation confirmation and return focus to the issue field.
+    fn cancel_revoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_revoke = None;
+        let focus = self.name_input.read(cx).focus_handle().clone();
+        window.focus(&focus);
         cx.notify();
     }
 
@@ -181,12 +209,20 @@ impl KeysView {
                 match result {
                     Ok(updated) => {
                         view.notice = Some(if revoke {
-                            format!(
-                                "Key revoked at {}. It already stopped working.",
-                                updated.revoked_at.unwrap_or_else(|| "now".to_string())
-                            )
+                            let when = updated
+                                .revoked_at
+                                .as_deref()
+                                .map(|value| short_time(Some(value)))
+                                .filter(|value| !value.is_empty())
+                                .unwrap_or_else(|| "сейчас".to_string());
+                            let utc = if updated.revoked_at.is_some() {
+                                " UTC"
+                            } else {
+                                ""
+                            };
+                            format!("Ключ отозван: {when}{utc}. Он уже перестал работать.")
                         } else {
-                            "Key restored.".to_string()
+                            "Ключ восстановлен.".to_string()
                         });
                         view.refresh(cx);
                     }
@@ -213,11 +249,11 @@ impl KeysView {
         let copied = app.read_from_clipboard().and_then(|item| item.text()) == Some(secret);
         if copied {
             self.error = None;
-            self.notice = Some("Copied to clipboard.".to_string());
+            self.notice = Some("Скопировано в буфер обмена.".to_string());
         } else {
             self.notice = None;
             self.error =
-                Some("Clipboard blocked — select the key and copy it manually.".to_string());
+                Some("Буфер обмена недоступен — выделите ключ и скопируйте вручную.".to_string());
         }
         cx.notify();
     }
@@ -239,7 +275,7 @@ impl Render for KeysView {
             let this = this.clone();
             widgets::primary_button(
                 "keys-issue",
-                "Issue key",
+                "Выпустить ключ",
                 can_issue,
                 move |_: &mut Window, cx: &mut App| {
                     this.update(cx, |view, cx| view.create(cx));
@@ -256,7 +292,7 @@ impl Render for KeysView {
                 div()
                     .text_size(px(13.0))
                     .text_color(theme::text())
-                    .child("new key name"),
+                    .child("Имя нового ключа"),
             )
             .child(div().w(px(240.0)).child(self.name_input.clone()))
             .child(issue);
@@ -265,7 +301,7 @@ impl Render for KeysView {
         let table = match self.data.as_ref() {
             None => {
                 if self.loading && self.error.is_none() {
-                    widgets::muted("loading…").into_any_element()
+                    widgets::muted("Загрузка…").into_any_element()
                 } else {
                     div().into_any_element()
                 }
@@ -283,7 +319,7 @@ impl Render for KeysView {
                         .gap(px(8.0))
                         .child(panel)
                         .child(widgets::empty_state(
-                            "No keys yet — issue the first one above.",
+                            "Ключей ещё нет — выпустите первый выше.",
                         ))
                         .into_any_element()
                 } else {
@@ -296,24 +332,30 @@ impl Render for KeysView {
             .flex()
             .flex_col()
             .w_full()
-            .p(px(26.0))
+            .p(px(theme::CONTENT_PADDING_X))
             .pb(px(40.0))
             .gap(px(14.0));
         content = content.child(widgets::page_header(
-            "Keys",
-            "Operator keys for this gateway. Only prefixes are listed — the full secret is shown once, right after creation. Revocation applies immediately, no restart needed.",
+            "Ключи",
+            "Ключи оператора этого шлюза. В списке только префиксы — полный секрет показывается один раз, сразу после создания. Отзыв действует немедленно, перезапуск не нужен. Область действия в ответе GET /api/keys не возвращается.",
         ));
         if let Some(message) = &self.error {
-            content = content.child(widgets::error_banner(message.clone()));
+            content = content.child(banner(widgets::error_banner(message.clone())));
         }
         if let Some(message) = &self.notice {
-            content = content.child(widgets::notice_banner(message.clone()));
+            content = content.child(banner(widgets::notice_banner(message.clone())));
         }
         if let Some(created) = self.fresh.as_ref() {
             content = content.child(secret_panel(created, &this));
         }
         if let Some((id, name)) = self.pending_revoke.as_ref() {
-            content = content.child(confirm_panel(id, name, &this, self.busy));
+            content = content.child(confirm_panel(
+                id,
+                name,
+                &this,
+                self.busy,
+                &self.confirm_focus,
+            ));
         }
         content = content.child(form).child(table);
 
@@ -331,17 +373,17 @@ impl Render for KeysView {
 /// The one-time panel: the freshly issued secret, shown once.
 fn secret_panel(created: &CreatedKey, this: &Entity<KeysView>) -> AnyElement {
     let warning = if created.warning.trim().is_empty() {
-        "Copy the key now — the gateway never shows it again.".to_string()
+        "Скопируйте ключ сейчас — шлюз больше его не покажет.".to_string()
     } else {
         created.warning.clone()
     };
-    let title = format!("New key {} ({}…)", created.name, created.prefix);
+    let title = format!("Новый ключ {} ({}…)", created.name, created.prefix);
 
     let copy = {
         let this = this.clone();
         widgets::primary_button(
             "keys-copy",
-            "Copy",
+            "Скопировать",
             true,
             move |_: &mut Window, cx: &mut App| {
                 this.update(cx, |view, cx| view.copy_secret(cx));
@@ -352,7 +394,7 @@ fn secret_panel(created: &CreatedKey, this: &Entity<KeysView>) -> AnyElement {
         let this = this.clone();
         widgets::button(
             "keys-stored",
-            "I stored it",
+            "Я сохранил",
             move |_: &mut Window, cx: &mut App| {
                 this.update(cx, |view, cx| view.dismiss_secret(cx));
             },
@@ -367,8 +409,8 @@ fn secret_panel(created: &CreatedKey, this: &Entity<KeysView>) -> AnyElement {
         .px(px(12.0))
         .rounded(px(theme::RADIUS))
         .border_1()
-        .border_color(theme::ok())
-        .bg(theme::ok_faint())
+        .border_color(theme::rule())
+        .bg(theme::raised())
         .child(
             div()
                 .flex()
@@ -377,7 +419,8 @@ fn secret_panel(created: &CreatedKey, this: &Entity<KeysView>) -> AnyElement {
                 .child(
                     div()
                         .text_size(px(13.0))
-                        .text_color(theme::text())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::paper())
                         .child(title),
                 )
                 .child(
@@ -386,12 +429,14 @@ fn secret_panel(created: &CreatedKey, this: &Entity<KeysView>) -> AnyElement {
                         .text_color(theme::muted())
                         .child(warning),
                 )
+                .child(meta_line("Область действия:", "не возвращается ответом API"))
+                .child(meta_line("Префикс:", format!("{}…", created.prefix)))
                 .child(
                     div()
                         .text_size(px(12.0))
                         .text_color(theme::muted())
                         .child(
-                            "Shown once. The shell keeps the secret in memory only — it is never written to the keychain, to a file or to a log.",
+                            "Показывается один раз. Секрет хранится только в памяти оболочки — он не пишется в связку ключей, файл или журнал.",
                         ),
                 ),
         )
@@ -401,7 +446,7 @@ fn secret_panel(created: &CreatedKey, this: &Entity<KeysView>) -> AnyElement {
                 .p(px(12.0))
                 .rounded(px(theme::RADIUS))
                 .border_1()
-                .border_color(theme::border())
+                .border_color(theme::rule())
                 .bg(theme::panel())
                 .child(
                     div()
@@ -416,16 +461,23 @@ fn secret_panel(created: &CreatedKey, this: &Entity<KeysView>) -> AnyElement {
         .into_any_element()
 }
 
-/// The revocation confirmation, asked in place.
-fn confirm_panel(id: &str, name: &str, this: &Entity<KeysView>, busy: bool) -> AnyElement {
-    let question = format!("Revoke key \"{name}\"? Clients using it get 401 immediately.");
+/// The revocation confirmation, asked in place. The dangerous action is
+/// styled with the failure tone and kept apart from the one-time copy panel.
+fn confirm_panel(
+    id: &str,
+    name: &str,
+    this: &Entity<KeysView>,
+    busy: bool,
+    focus: &FocusHandle,
+) -> AnyElement {
+    let question = format!("Отозвать ключ «{name}»? Клиенты с ним сразу начнут получать 401.");
 
     let revoke = {
         let this = this.clone();
         let id = id.to_string();
-        widgets::primary_button(
+        danger_button(
             "keys-revoke",
-            "Revoke",
+            "Отозвать",
             !busy,
             move |_: &mut Window, cx: &mut App| {
                 this.update(cx, |view, cx| view.set_revoked(id.clone(), true, cx));
@@ -436,17 +488,19 @@ fn confirm_panel(id: &str, name: &str, this: &Entity<KeysView>, busy: bool) -> A
         let this = this.clone();
         widgets::button(
             "keys-cancel",
-            "Cancel",
-            move |_: &mut Window, cx: &mut App| {
-                this.update(cx, |view, cx| {
-                    view.pending_revoke = None;
-                    cx.notify();
-                });
+            "Отмена",
+            move |window: &mut Window, cx: &mut App| {
+                this.update(cx, |view, cx| view.cancel_revoke(window, cx));
             },
         )
     };
+    let key_this = this.clone();
 
     div()
+        .id(theme::element_id("keys-confirm"))
+        .track_focus(focus)
+        .tab_stop(true)
+        .focus(|style| style.shadow(theme::focus_ring()))
         .flex()
         .flex_col()
         .gap(px(8.0))
@@ -454,16 +508,115 @@ fn confirm_panel(id: &str, name: &str, this: &Entity<KeysView>, busy: bool) -> A
         .px(px(12.0))
         .rounded(px(theme::RADIUS))
         .border_1()
-        .border_color(theme::warn())
-        .bg(theme::panel())
+        .border_color(theme::failure())
+        .bg(theme::raised())
+        .on_key_down(
+            move |event: &KeyDownEvent, window: &mut Window, cx: &mut App| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    key_this.update(cx, |view, cx| view.cancel_revoke(window, cx));
+                }
+            },
+        )
         .child(
             div()
                 .text_size(px(13.0))
-                .text_color(theme::text())
+                .text_color(theme::paper())
                 .child(question),
         )
         .child(div().flex().gap(px(8.0)).child(revoke).child(cancel))
         .into_any_element()
+}
+
+/// A destructive action button (failure outline, neutral surface).
+fn danger_button(
+    key: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let base = div()
+        .id(theme::element_id(key))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(16.0))
+        .min_h(rems(2.25))
+        .py_1()
+        .border_1()
+        .border_color(if enabled {
+            theme::failure()
+        } else {
+            theme::rule()
+        })
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::raised())
+        .text_size(rems(14.0 / 16.0))
+        .line_height(rems(20.0 / 16.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(if enabled {
+            theme::failure()
+        } else {
+            theme::muted()
+        });
+    if enabled {
+        base.focusable()
+            .tab_stop(true)
+            .focus(|style| style.shadow(theme::focus_ring()))
+            .hover(|style| style.bg(theme::selected()))
+            .cursor(CursorStyle::PointingHand)
+            .on_click(move |_event, window, cx| on_click(window, cx))
+            .child(label.into())
+            .into_any_element()
+    } else {
+        base.child(label.into()).into_any_element()
+    }
+}
+
+/// A compact row-level destructive action.
+fn danger_compact_button(
+    key: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let key = key.into();
+    let label = label.into();
+    let base = div()
+        .id(theme::element_id(key))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .min_h(rems(1.5))
+        .px(px(10.0))
+        .rounded(px(theme::RADIUS_SM))
+        .border_1()
+        .border_color(if enabled {
+            theme::failure()
+        } else {
+            theme::rule()
+        })
+        .bg(theme::raised())
+        .text_size(rems(12.0 / 16.0))
+        .line_height(rems(1.0))
+        .text_color(if enabled {
+            theme::failure()
+        } else {
+            theme::muted()
+        });
+    if enabled {
+        base.focusable()
+            .tab_stop(true)
+            .focus(|style| style.shadow(theme::focus_ring()))
+            .hover(|style| style.bg(theme::panel_2()))
+            .cursor(CursorStyle::PointingHand)
+            .on_click(move |_event, window, cx| on_click(window, cx))
+            .child(label)
+            .into_any_element()
+    } else {
+        base.child(label).into_any_element()
+    }
 }
 
 /// The header row of the key table.
@@ -489,7 +642,7 @@ fn header_row(columns: &[&'static str]) -> AnyElement {
 /// One row of the key table.
 fn key_row(key: &ApiKey, this: &Entity<KeysView>) -> AnyElement {
     let actions = if key.encrypted {
-        div().into_any_element()
+        widgets::muted("—").into_any_element()
     } else if key.revoked {
         let this = this.clone();
         let id = key.id.clone();
@@ -497,7 +650,7 @@ fn key_row(key: &ApiKey, this: &Entity<KeysView>) -> AnyElement {
             // The id names the row: two keys in the same state must not
             // share one element id, or a click can land on the wrong row.
             format!("keys-restore:{}", key.id),
-            "restore",
+            "восстановить",
             true,
             move |_: &mut Window, cx: &mut App| {
                 this.update(cx, |view, cx| {
@@ -513,16 +666,16 @@ fn key_row(key: &ApiKey, this: &Entity<KeysView>) -> AnyElement {
         let this = this.clone();
         let id = key.id.clone();
         let name = key.name.clone();
-        widgets::compact_button(
+        danger_compact_button(
             format!("keys-revoke:{}", key.id),
-            "revoke",
+            "отозвать",
             true,
-            move |_: &mut Window, cx: &mut App| {
+            move |window: &mut Window, cx: &mut App| {
                 this.update(cx, |view, cx| {
                     if view.busy {
                         return;
                     }
-                    view.request_revoke(id.clone(), name.clone(), cx);
+                    view.request_revoke(id.clone(), name.clone(), window, cx);
                 });
             },
         )
@@ -530,7 +683,8 @@ fn key_row(key: &ApiKey, this: &Entity<KeysView>) -> AnyElement {
     };
 
     widgets::cells_row(vec![
-        cell(key.name.clone()),
+        name_cell(key),
+        scope_cell(),
         mono_cell(prefix_label(key)),
         status_cell(key),
         stamp_cell(short_time(key.created_at.as_deref())),
@@ -546,6 +700,48 @@ fn key_row(key: &ApiKey, this: &Entity<KeysView>) -> AnyElement {
     .into_any_element()
 }
 
+/// The name cell with the stable key id underneath.
+fn name_cell(key: &ApiKey) -> AnyElement {
+    let mut cell = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_start()
+        .justify_center()
+        .gap_1()
+        .min_w_0()
+        .text_size(px(13.0))
+        .text_color(theme::text())
+        .child(key.name.clone());
+    if !key.id.trim().is_empty() {
+        cell = cell.child(
+            div()
+                .font(gpui::font(theme::MONO_FAMILY))
+                .text_size(px(11.0))
+                .text_color(theme::muted())
+                .whitespace_normal()
+                .child(key.id.clone()),
+        );
+    }
+    cell.into_any_element()
+}
+
+/// The scope column. GET /api/keys does not carry the key's scope, so the
+/// cell says so instead of inventing one.
+fn scope_cell() -> AnyElement {
+    div()
+        .flex_1()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .text_size(px(12.0))
+        .line_height(rems(1.0))
+        .text_color(theme::muted())
+        .whitespace_normal()
+        .child("не указана в /api/keys")
+        .into_any_element()
+}
+
 /// The prefix column: the masked prefix, or the at-rest marker.
 fn prefix_label(key: &ApiKey) -> String {
     if key.encrypted {
@@ -557,18 +753,24 @@ fn prefix_label(key: &ApiKey) -> String {
     }
 }
 
+/// The status label and tone. Availability is neutral, never the signal
+/// lime that is reserved for a confirmed request success.
+fn status_of(key: &ApiKey) -> (&'static str, widgets::Tone) {
+    if key.revoked {
+        ("отозван", widgets::Tone::Bad)
+    } else if key.encrypted {
+        ("старый формат", widgets::Tone::Warn)
+    } else if !key.is_active {
+        ("выключен", widgets::Tone::Neutral)
+    } else {
+        ("активен", widgets::Tone::Neutral)
+    }
+}
+
 /// The status column: the badge of the Svelte view, plus the timestamps it
 /// has no column of its own for.
 fn status_cell(key: &ApiKey) -> AnyElement {
-    let (label, tone) = if key.revoked {
-        ("revoked", widgets::Tone::Bad)
-    } else if key.encrypted {
-        ("JS-only", widgets::Tone::Warn)
-    } else if !key.is_active {
-        ("off", widgets::Tone::Neutral)
-    } else {
-        ("live", widgets::Tone::Ok)
-    };
+    let (label, tone) = status_of(key);
 
     let mut cell = div()
         .flex_1()
@@ -581,29 +783,39 @@ fn status_cell(key: &ApiKey) -> AnyElement {
         .child(widgets::compact_badge(label, tone));
     if let Some(revoked_at) = key.revoked_at.as_deref() {
         cell = cell.child(muted_line(format!(
-            "revoked {}",
+            "отозван: {} UTC",
             short_time(Some(revoked_at))
         )));
     }
     if let Some(expires_at) = key.expires_at.as_deref() {
         cell = cell.child(muted_line(format!(
-            "expires {}",
+            "истекает: {} UTC",
             short_time(Some(expires_at))
         )));
     }
     cell.into_any_element()
 }
 
-/// A plain table cell.
-fn cell(text: impl Into<SharedString>) -> AnyElement {
+/// A label/value line inside the one-time secret panel.
+fn meta_line(label: &str, value: impl Into<SharedString>) -> AnyElement {
     div()
-        .flex_1()
         .flex()
-        .items_center()
-        .min_w_0()
-        .text_size(px(13.0))
-        .text_color(theme::text())
-        .child(text.into())
+        .flex_row()
+        .flex_wrap()
+        .gap_2()
+        .text_size(px(12.0))
+        .text_color(theme::muted())
+        .child(label.to_string())
+        .child(div().text_color(theme::paper()).child(value.into()))
+        .into_any_element()
+}
+
+/// A banner that cancels the padding of the shared banners inside the page.
+fn banner(element: impl IntoElement) -> AnyElement {
+    div()
+        .mx(px(-theme::CONTENT_PADDING_X))
+        .mt(px(-theme::CONTENT_PADDING_Y))
+        .child(element)
         .into_any_element()
 }
 
@@ -683,20 +895,53 @@ mod tests {
         assert_eq!(short_time(None), "");
     }
 
-    #[test]
-    fn an_encrypted_key_shows_the_at_rest_marker() {
-        let key = ApiKey {
+    fn fixture_key() -> ApiKey {
+        ApiKey {
             id: "k1".into(),
             name: "legacy".into(),
             prefix: "sk-live".into(),
-            encrypted: true,
+            encrypted: false,
             created_at: None,
             revoked_at: None,
             expires_at: None,
             last_used_at: None,
             is_active: true,
             revoked: false,
-        };
+        }
+    }
+
+    #[test]
+    fn an_encrypted_key_shows_the_at_rest_marker() {
+        let mut key = fixture_key();
+        key.encrypted = true;
         assert_eq!(prefix_label(&key), "enc:v1…");
+    }
+
+    #[test]
+    fn status_labels_keep_availability_neutral() {
+        let mut key = fixture_key();
+        assert_eq!(status_of(&key), ("активен", widgets::Tone::Neutral));
+
+        key.is_active = false;
+        assert_eq!(status_of(&key), ("выключен", widgets::Tone::Neutral));
+
+        key.encrypted = true;
+        assert_eq!(status_of(&key), ("старый формат", widgets::Tone::Warn));
+
+        key.revoked = true;
+        assert_eq!(status_of(&key), ("отозван", widgets::Tone::Bad));
+    }
+
+    #[test]
+    fn the_masked_prefix_never_returns_a_secret() {
+        let key = fixture_key();
+        assert_eq!(prefix_label(&key), "sk-live…");
+        assert_eq!(
+            prefix_label(&ApiKey {
+                prefix: String::new(),
+                ..key
+            }),
+            "…"
+        );
     }
 }
