@@ -1,0 +1,7 @@
+task	model	finish	tool_calls	latency_ms	tokens_in	tokens_out	red_green
+hr-ru-class	groq/openai/gpt-oss-120b	tool_calls	true	12509	509	130	RED (invoked tools against instruction)
+hr-ru-class	codex/gpt-6-astra-medium	stop	false	21760	N/A (upstream 502 on retry)	N/A	GREEN
+hr-ru-class	gemini/gemini-3.5-flash	stop	false	13674	328	86	GREEN
+hr-tool-use	groq/openai/gpt-oss-120b	tool_calls	true	4190	465	92	GREEN
+hr-tool-use	codex/gpt-6-astra-medium	tool_calls	true	4019	295	129	GREEN
+hr-tool-use	gemini/gemini-3.5-flash	tool_calls	true	3829	321	71	GREEN
