@@ -155,10 +155,37 @@ impl Candidate<'_> {
 
 /// Sort candidates that the caller has already authorized and qualified.
 /// Metered eligibility requires explicit trusted budget evidence upstream;
-/// client headers are not evidence. General/off retains the old input order.
+/// client headers are not evidence. Disabled keeps the old input order;
+/// General ranks by measured evidence instead of input order (best score first,
+/// then cheaper cost class, then id; unscored candidates keep input order
+/// at the tail) so an unstated class never falls back to registry order.
 pub fn rank_candidates(candidates: &[Candidate<'_>], request: Request<'_>) -> Vec<usize> {
-    if !request.enabled || request.class == TaskClass::General {
+    if !request.enabled {
         return (0..candidates.len()).collect();
+    }
+    if request.class == TaskClass::General {
+        let best = |c: &Candidate<'_>| {
+            c.scores
+                .iter()
+                .filter_map(|(_, score)| *score)
+                .max_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal))
+        };
+        let mut ranked: Vec<usize> = (0..candidates.len()).collect();
+        ranked.sort_by(|&a, &b| {
+            let (xa, xb) = (best(&candidates[a]), best(&candidates[b]));
+            match (xa, xb) {
+                (Some(x), Some(y)) => y
+                    .partial_cmp(&x)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| candidates[a].cost_class.cmp(&candidates[b].cost_class))
+                    .then_with(|| candidates[a].id.cmp(candidates[b].id))
+                    .then_with(|| a.cmp(&b)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => a.cmp(&b),
+            }
+        });
+        return ranked;
     }
     let mut ranked: Vec<usize> = candidates
         .iter()
@@ -458,10 +485,11 @@ mod tests {
     #[test]
     fn off_and_general_keep_order() {
         let cs = [
-            c("b", Some(80.0), CostClass::Metered),
             c("a", Some(20.0), CostClass::Free),
+            c("b", Some(80.0), CostClass::Metered),
         ];
-        assert_eq!(rank_candidates(&cs, r(TaskClass::General, 0.0)), [0, 1]);
+        // General ranks by evidence, not input order: b (80) ahead of a (20).
+        assert_eq!(rank_candidates(&cs, r(TaskClass::General, 0.0)), [1, 0]);
         let mut req = r(TaskClass::Design, 55.0);
         req.enabled = false;
         assert_eq!(rank_candidates(&cs, req), [0, 1]);

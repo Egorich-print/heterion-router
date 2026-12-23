@@ -47,7 +47,20 @@ const ATTRIBUTION_SLOTS: usize = 256;
 /// model that answered is reported in the `x-router-model-used` header and in
 /// `call_logs`, while the body carries the name the client asked for.
 pub fn is_auto_model(model: &str) -> bool {
-    model == "heterion-router/auto" || model == "auto"
+    model == "heterion-router/auto"
+        || model == "auto"
+        || model.starts_with("auto/")
+        || model.starts_with("heterion-router/auto/")
+}
+
+/// `auto/<class>` alias (e.g. `auto/review`, `auto/edit`): the client states the
+/// task class explicitly instead of letting the heuristic guess. The suffix must
+/// parse as a known TaskClass; anything else stays a plain (unknown) auto request.
+pub fn auto_class_override(model: &str) -> Option<crate::task_class::TaskClass> {
+    let rest = model
+        .strip_prefix("heterion-router/auto/")
+        .or_else(|| model.strip_prefix("auto/"))?;
+    crate::task_class::TaskClass::parse_hint(rest)
 }
 
 /// Whether a base URL points at this machine.
@@ -1615,7 +1628,24 @@ impl RoutingBackend {
     /// typo that does not exist.
     fn resolve(&self, model: &str, request: &ChatCompletionRequest) -> Result<Plan, GatewayError> {
         if is_auto_model(model) {
-            let (rows, sticky) = self.auto_selection(request, Instant::now());
+            let class_hint = auto_class_override(model).map(|class| class.as_str().to_owned());
+            let (mut rows, sticky) =
+                self.auto_selection_hinted(request, Instant::now(), class_hint.as_deref());
+            if !rows.is_empty() {
+                let escalation = crate::escalation::detect(&request.messages);
+                if escalation.step > 0 && (escalation.step as usize) < rows.len() {
+                    rows.rotate_left(escalation.step as usize);
+                }
+                if let Some(row) = rows.first() {
+                    self.log_auto_decision(
+                        class_hint.as_deref().unwrap_or("auto"),
+                        &row.provider,
+                        &row.model,
+                        escalation.step,
+                        &escalation.reasons,
+                    );
+                }
+            }
             // Selected rows come first. If none survived, confirm the
             // approximate context filter against the largest actual window.
             if rows.first().is_some_and(|row| !row.excluded.is_empty())
@@ -2046,6 +2076,11 @@ impl RoutingBackend {
                 .cmp(&b.provider)
                 .then_with(|| a.model.cmp(&b.model))
         });
+        // Volunteer compute (aihorde) never joins the auto pool: code from
+        // private repositories would reach unknown third-party machines.
+        const AUTO_POOL_EXCLUDED_PROVIDERS: &[&str] = &["aihorde"];
+        pool.retain(|c| !AUTO_POOL_EXCLUDED_PROVIDERS.contains(&c.provider.as_str()));
+        tail.retain(|c| !AUTO_POOL_EXCLUDED_PROVIDERS.contains(&c.provider.as_str()));
         pool.extend(tail);
         pool
     }
@@ -2505,11 +2540,63 @@ impl RoutingBackend {
         request: &ChatCompletionRequest,
         now: Instant,
     ) -> (Vec<PlanCandidate>, Option<crate::sticky::StickyTicket>) {
-        let (rows, sticky, comparison) = self.auto_selection_with_hint_at(request, None, now);
+        self.auto_selection_hinted(request, now, None)
+    }
+
+    /// Like [`Self::auto_selection`], but with an explicit task-class hint from the
+    /// `auto/<class>` alias. The client header stays authoritative for classification.
+    fn auto_selection_hinted(
+        &self,
+        request: &ChatCompletionRequest,
+        now: Instant,
+        class_hint: Option<&str>,
+    ) -> (Vec<PlanCandidate>, Option<crate::sticky::StickyTicket>) {
+        let (rows, sticky, comparison) = self.auto_selection_with_hint_at(request, class_hint, now);
         if let Some(comparison) = comparison {
             tracing::debug!(?comparison, "Auto B0/B1 comparison");
         }
         (rows, sticky)
+    }
+
+    /// W3 decision log: class, chosen provider/model, escalation step and
+    /// reasons. Outcome (success/latency/tokens) stays in `call_logs`; the rows
+    /// are linked by creation time and the auto source marker.
+    fn log_auto_decision(
+        &self,
+        class: &str,
+        provider: &str,
+        model: &str,
+        escalation: u32,
+        reasons: &[&'static str],
+    ) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!(
+            "auto-{nanos}-{}",
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let factors = serde_json::json!({ "escalation": escalation, "reasons": reasons });
+        let guard = db.connection();
+        if let Err(error) = guard.execute(
+            "INSERT INTO routing_decisions(id, request_id, task_type, combo_id, provider_selected, model_selected, score, factors_json, fallbacks_triggered, success, latency_ms, cost, source, created_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, NULL, ?6, ?7, NULL, NULL, NULL, 'auto', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            rusqlite::params![
+                id,
+                class,
+                AUTO_COMBO_NAME,
+                provider,
+                model,
+                factors.to_string(),
+                escalation as i64
+            ],
+        ) {
+            tracing::warn!("routing decision log failed: {error}");
+        }
     }
 
     /// Local stand entry point; pass the original header (including malformed

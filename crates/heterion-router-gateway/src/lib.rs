@@ -29,6 +29,7 @@ pub mod cors;
 pub mod credentials;
 pub mod developer_role;
 pub mod embeddings;
+pub mod escalation;
 pub mod exa;
 pub mod free_routes;
 pub mod gemini;
