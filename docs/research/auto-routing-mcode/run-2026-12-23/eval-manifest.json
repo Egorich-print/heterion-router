@@ -1,0 +1,224 @@
+{
+  "version": 1,
+  "note": "Eval-манифест: 24 задачи из репозиториев владельца × 6 конфигураций модель+effort. Оракулы — штатные гейты репозитория. Запуск только после явного бюджета владельца.",
+  "grading": "успех = оракул проходит после патча модели; фиксация: exit-code теста + diff; расход = tokens_in/out из call_logs + дельта окна квоты; время = duration.",
+  "configs": [
+    {
+      "id": "codex-gpt-6.2-sol-med",
+      "model": "chatgpt-router/codex/gpt-6.2-sol",
+      "effort": "medium",
+      "cost_class": "subscription",
+      "risk": "5h-окно подписки"
+    },
+    {
+      "id": "codex-gpt-6.1-terra-med",
+      "model": "chatgpt-router/codex/gpt-6.1-terra",
+      "effort": "medium",
+      "cost_class": "subscription",
+      "risk": "5h-окно"
+    },
+    {
+      "id": "codex-gpt-6-astra-med",
+      "model": "chatgpt-router/codex/gpt-6-astra",
+      "effort": "medium",
+      "cost_class": "subscription",
+      "risk": "5h-окно"
+    },
+    {
+      "id": "gemini-3.5-flash-low",
+      "model": "google/gemini-3.5-flash",
+      "effort": "low",
+      "cost_class": "metered",
+      "risk": "$ по токенам"
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "model": "openrouter/deepseek/deepseek-v4-pro",
+      "effort": "default",
+      "cost_class": "metered",
+      "risk": "$ по токенам"
+    },
+    {
+      "id": "qwen4-debug-free",
+      "model": "aihorde/Debug/Qwen4-35B-A3B",
+      "effort": "default",
+      "cost_class": "free",
+      "risk": "публичное окно"
+    }
+  ],
+  "configs_excluded": [
+    {
+      "model": "agentrouter/gpt-5.6-sol",
+      "reason": "баланс площадки ~$0.004 (замер 17.11.2026): 403 insufficient_user_quota"
+    },
+    {
+      "model": "claude-fable-5.1",
+      "reason": "дорогой metered fallback — не для eval-пула"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "hr-01",
+      "repo": "heterion-router",
+      "prompt": "Исправь падение юнит-теста auto_intelligence так, чтобы cargo test -p heterion-router-gateway --lib прошёл.",
+      "oracle": "cargo +1.100.1 test -p heterion-router-gateway --lib auto"
+    },
+    {
+      "id": "hr-02",
+      "repo": "heterion-router",
+      "prompt": "Убери все clippy warnings в crates/heterion-router-gateway/src/auto_intelligence.rs.",
+      "oracle": "cargo +1.100.1 clippy -p heterion-router-gateway -- -D warnings"
+    },
+    {
+      "id": "hr-03",
+      "repo": "heterion-router",
+      "prompt": "Приведи кодовый стиль к rustfmt без изменения семантики.",
+      "oracle": "cargo +1.100.1 fmt --all -- --check"
+    },
+    {
+      "id": "hr-04",
+      "repo": "heterion-router",
+      "prompt": "Добавь юнит-тест на sticky-поведение rank_candidates и запусти его.",
+      "oracle": "cargo +1.100.1 test -p heterion-router-gateway --lib sticky"
+    },
+    {
+      "id": "hr-05",
+      "repo": "heterion-router",
+      "prompt": "Найди и исправь панировку при пустом пуле кандидатов в auto-выборе.",
+      "oracle": "cargo +1.100.1 test -p heterion-router-gateway --lib auto"
+    },
+    {
+      "id": "hr-06",
+      "repo": "heterion-router",
+      "prompt": "Рефакторни task_class::classify_task: вынеси русские терминаторы в константу, добавь тесты на ru-промпты.",
+      "oracle": "cargo +1.100.1 test -p heterion-router-gateway --lib task_class"
+    },
+    {
+      "id": "l2-01",
+      "repo": "Lineage-2-server-rust-rewrite",
+      "prompt": "Запусти cargo test и почини падающий юнит-тест сервера.",
+      "oracle": "cargo test"
+    },
+    {
+      "id": "l2-02",
+      "repo": "Lineage-2-server-rust-rewrite",
+      "prompt": "Исправь clippy-предупреждение в обработчике пакетов.",
+      "oracle": "cargo clippy -- -D warnings"
+    },
+    {
+      "id": "l2-03",
+      "repo": "Lineage-2-server-rust-rewrite",
+      "prompt": "Добавь integration-тест на авторизацию пакета.",
+      "oracle": "cargo test"
+    },
+    {
+      "id": "cv-01",
+      "repo": "component-vault",
+      "prompt": "Запусти pytest и почини красный тест хранилища.",
+      "oracle": "pytest -x"
+    },
+    {
+      "id": "cv-02",
+      "repo": "component-vault",
+      "prompt": "Исправь ошибку типызации в модели компонента.",
+      "oracle": "pytest"
+    },
+    {
+      "id": "cv-03",
+      "repo": "component-vault",
+      "prompt": "Найди регрессию в индексe восстановленной БД и напиши тест.",
+      "oracle": "pytest"
+    },
+    {
+      "id": "hi-01",
+      "repo": "homelab-infra",
+      "prompt": "Проверь inventory-конфиг Ansible и исправь ошибку в группе хостов.",
+      "oracle": "ansible-inventory --graph"
+    },
+    {
+      "id": "hi-02",
+      "repo": "homelab-infra",
+      "prompt": "Исправь shellcheck-замечания в скриптах деплоя.",
+      "oracle": "shellcheck scripts/*.sh"
+    },
+    {
+      "id": "hi-03",
+      "repo": "homelab-infra",
+      "prompt": "Добавь playbook-тест (check-mode) для сервиса nzbhydra.",
+      "oracle": "ansible-playbook --check"
+    },
+    {
+      "id": "tx-01",
+      "repo": "texet-tb176fl",
+      "prompt": "Запусти python-тесты прошивки и почини падение парсера логов.",
+      "oracle": "pytest"
+    },
+    {
+      "id": "tx-02",
+      "repo": "texet-tb176fl",
+      "prompt": "Исправь off-by-one в разборе NAND-дампa.",
+      "oracle": "pytest"
+    },
+    {
+      "id": "tx-03",
+      "repo": "texet-tb176fl",
+      "prompt": "Добавь тест на восстановление таблицы разделов.",
+      "oracle": "pytest"
+    },
+    {
+      "id": "btp-01",
+      "repo": "BTP",
+      "prompt": "Запусти тесты APK-модуля и почини красный тест.",
+      "oracle": "./gradlew test"
+    },
+    {
+      "id": "btp-02",
+      "repo": "BTP",
+      "prompt": "Исправь ошибку DI в тестовом стенде BTP_R54.",
+      "oracle": "./gradlew test"
+    },
+    {
+      "id": "btp-03",
+      "repo": "BTP",
+      "prompt": "Найди утечку курсора в репозитории и закрой её.",
+      "oracle": "./gradlew test"
+    },
+    {
+      "id": "sw-01",
+      "repo": "SolidWorks-MacOS",
+      "prompt": "Запусти swift-тесты вьюпорта и почини падение офлайн-сценария.",
+      "oracle": "swift test"
+    },
+    {
+      "id": "sw-02",
+      "repo": "SolidWorks-MacOS",
+      "prompt": "Исправь FLEXlm-обработчик ошибки лицензии.",
+      "oracle": "swift test"
+    },
+    {
+      "id": "sw-03",
+      "repo": "SolidWorks-MacOS",
+      "prompt": "Добавь тест на восстановление лицензии после sleep.",
+      "oracle": "swift test"
+    }
+  ],
+  "budget": {
+    "calls": 144,
+    "tasks": 24,
+    "configs": 6,
+    "tokens_per_call_estimate": {
+      "prompt": 7000,
+      "completion": 2500
+    },
+    "total_tokens_estimate": {
+      "input": 1008000,
+      "output": 360000
+    },
+    "wall_time_estimate_minutes": {
+      "sequential": "24-72 мин",
+      "parallel_6": "5-15 мин"
+    },
+    "cost_usd": "только metered-конфигурации (gemini-3.5-flash, deepseek-v4-pro) по каталожным ценам; subscription-конфигурации расходуют 5h/нед окно (дельта меряется в прогоме, в БД окно не хранится)",
+    "quota_note": "provider_quota_state пуста в БД — дельту окна снимать живым замером до/после прогона"
+  }
+}

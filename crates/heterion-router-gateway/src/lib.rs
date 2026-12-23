@@ -11,6 +11,7 @@ pub mod antigravity;
 pub mod apikeys;
 pub mod auth;
 pub mod auto_intelligence;
+pub mod auto_replay;
 pub mod backend;
 pub mod budgets;
 pub mod cache;

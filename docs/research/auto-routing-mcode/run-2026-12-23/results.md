@@ -23,7 +23,7 @@ python3 docs/research/auto-routing-mcode/run-2026-12-23/replay.py  # exit 0 — 
 | vision | 2 | deepseek-v4-pro | deepseek-v4-pro | heterion-local | gemini-3-flash-preview | да (vision-кандидаты без балла) |
 | general | 13 | qwen3.5-4b-free | qwen3.5-4b-free | heterion-local (25) | gpt-5.6-sol | нет |
 
-**Сводка:** классов с пустым пулом = 4/9 (test, debug, design, review). B1 меняет выбор B0 в **0** классах. B0cost-first (берёт Free/самого дешёвого).
+**Сводка (Python-копия, 13 маршрутов):** классов с пустым пулом = 4/9 (test, debug, design, review). B1 меняет выбор B0 в **0** классах. B0cost-first (берёт Free/самого дешёвого). **УТОЧНЕНО живым каталогом (Rust-код, 236 маршрутов): пусто 3/9 (edit/test/debug); design/review обслуживаются — см. LIVE CATALOG REPLAY ниже.**
 
 ## Ключевые находки
 1. **B1 не даёт выигрыша сейчас.** Evidence-переранжирование не меняет выбор B0 ни в одном классе: баллы измерения существуют лишь для ~3 кандидатов, и они не образуют непрерывный scored-прогон в той же B0-группе, который B1 мог бы двинуть. → Apply B1 преждевременно; держать в Shadow.
@@ -47,3 +47,45 @@ cargo +1.100.1 test -p heterion-router-gateway --lib auto
 - Покритые тесты: B0/B1 auto-ранжирование, sticky, локальный резерв (reserved attempt), cooldown/quality-деградация внутри Free-группы, metered-scope (`auto_intelligence_scope_requires_a_ready_codex_and_never_admits_metered`), replay-порядок (`w2_auto_replay::w2_auto_selection_replays_order_and_reasons_with_sticky_and_reserve`), task_class ingress.
 - В репозитории уже есть replay-харнесс `routing::w2_auto_replay` — офлайн-replay (`replay.py`) повторяет его логику выбора/причин на снимках evidence.
 - conclude: база worktree (main 039d389 + правки владельца + untracked-модули) компилируется и проходит авто-тесты на Rust 1.100.1; прототип-путь B0/B1 живой.
+
+## LIVE CATALOG REPLAY (2026-12-23, настоящий Rust-код, не Python-копия)
+
+Источник живого каталога: `model_intelligence_latest` в `~/.heterion-router/storage.sqlite`
+(экспорт `scripts/export_live_pool.py` → `live_pool.tsv`, 236 маршрутов с AA-оценкой).
+Ранжирование: `auto_intelligence::rank_candidates` (B0) и `rank_candidates_b1` (B1)
+в worktree на `cargo +1.100.1` (харнес `src/auto_replay.rs`, env-гейт).
+
+| Класс | B0-победитель | B1 (живые профили=пусто) | B1 (синтетич. evidence ∝ AA) | Пуст B0 |
+|---|---|---|---|---|
+| mechanical | aihorde:Debug/Qwen4-35B-A3B | same | api-airforce:gemini-4-argon | нет |
+| io | aihorde:Debug/Qwen4-35B-A3B | same | api-airforce:gemini-4-argon | нет |
+| edit | — | — | — | **да** |
+| test | — | — | — | **да** |
+| debug | — | — | — | **да** |
+| design | api-airforce:claude-opus-5.5 | same | same | нет |
+| review | api-airforce:gemini-4-argon | same | same | нет |
+| vision | aihorde:Debug/Qwen4-35B-A3B | same | api-airforce:gemini-4-argon | нет |
+| general | api-airforce:claude-fable-5.2 | same | same | нет |
+
+- **Пустых пулов на живом каталоге: 3/9** (edit/test/debug) — не 4/9, как на Python-копии
+  13-маршрутного списка. Причина: эти классы требуют per-dimension баллы (coding/reasoning),
+  а живая evidence-база содержит только измерение `general` (AA-general); per-dimension
+  колонки (reasoning/tools/vision) в `model_intelligence_latest` пустые (0 из 236).
+- **B1 с живыми профилями не меняет ничego** (профили пусты → MissingProfile → порядок B0).
+  С синтетическими evidence ∝ AA-оценке B1 меняет победителя в **3/9** классов
+  (io, mechanical, vision: Qwen4-debug → gemini-4-argon) — механизм работает,
+  но сегодня не на чем: BinaryEvidence-строк в живой БД нет.
+- **Пул реально пуст в продакшене:** `call_logs`: 3 163 из 54 536 неуспешных вызовов (5.8%
+  отказов; 2.1% всего трафика 148k) — ошибки «no backend/unknown model/request too large».
+- **Точность классификации задачи: 5/12 (42%)** на русскоязычных промптах
+  (`auto_replay::task_class_accuracy_probe`). Heuristic-терминаторы покрывают mechanical/design/
+  review, но test/debug/vision/io/edit на русском падают в `general` (Fallback) —
+  а general отключает интеллект-гейт B0 (входной порядок). Это главный дефект перед B1:
+  неправильный класс обнуляет весь интеллект. FIX-кандидат: русские терминаторы в
+  `task_class.rs` (задача hr-06 в eval-манифесте).
+- **Eval-манифест:** `eval-manifest.json` — 24 задачи из 6 репозиториев владельца × 6 конфигов
+  модель+effort, оракулы — штатные гейты репо; бюджет: 144 вызова, ~1.0M input / 0.36M output
+  токенов, 5–15 мин wall (параллель 6); subscription-конфигурации расходуют 5h-окно
+  (дельта меряется живьём, `provider_quota_state` в БД пуста). Запуск — только по явной
+  команде владельца.
+

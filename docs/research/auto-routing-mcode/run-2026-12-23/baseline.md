@@ -48,5 +48,7 @@
 - `opencode-free/deepseek-v4.1-flash-free` — not_found
 
 ## Границы доказательств
-- Живой каталог шлюза требует bearer-токена (`/v1/models` → invalid_api_key); инвентарь построен по реестру + снимкам, не по live-backend'ам.
+- Живой каталог шлюза требует bearer-токена (`/v1/models` → invalid_api_key для ключей из `api_keys`); зато SQLite-база `storage.sqlite` доступна напрямую — `model_intelligence_latest` даёт 236 живых маршрутов с AA-оценкой (экспорт `scripts/export_live_pool.py`). Инвентарь в `catalog-evidence.tsv` построен по реестру + снимкам; live-снимок — `live_pool.tsv`.
 - Сопоставимость оценок AA ограничена: разные срез/даты/кванты не объединяются без доказуемой связи.
+- Пустой пул в проде измерен по `call_logs`: 3 163/54 536 отказов (5.8%) — «no backend/unknown model/request too large».
+- Классификатор задач: 5/12 на русскоязычных промптах (test/debug/vision/io/edit → general/Fallback); интеллект-гейт B0 при general не работает.

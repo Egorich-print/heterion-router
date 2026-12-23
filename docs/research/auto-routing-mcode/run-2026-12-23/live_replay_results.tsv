@@ -1,0 +1,10 @@
+class	b0_winner	b1_empty_winner	b1_synthetic_winner	b0_top3	synthetic_changed
+debug	<empty>	<empty>	<empty>		false
+design	api-airforce:claude-opus-5.5	api-airforce:claude-opus-5.5	api-airforce:claude-opus-5.5	api-airforce:claude-opus-5.5|api-airforce:claude-sonnet-5.5|api-airforce:gpt-6.2-sol	false
+edit	<empty>	<empty>	<empty>		false
+general	api-airforce:claude-fable-5.2	api-airforce:claude-fable-5.2	api-airforce:claude-fable-5.2	api-airforce:claude-fable-5.2|bazaarlink:claude-fable-5.2|kilocode:anthropic/claude-fable-5.2	false
+io	aihorde:Debug/Qwen4-35B-A3B	aihorde:Debug/Qwen4-35B-A3B	api-airforce:gemini-4-argon	aihorde:Debug/Qwen4-35B-A3B|aihorde:Qwen/Qwen3.8-Flash-Next|aihorde:Qwen/Qwen4-35B-A3B	true
+mechanical	aihorde:Debug/Qwen4-35B-A3B	aihorde:Debug/Qwen4-35B-A3B	api-airforce:gemini-4-argon	aihorde:Debug/Qwen4-35B-A3B|aihorde:Nanbeige/Nanbeige4.3-3B|aihorde:Qwen/Qwen3.8-Flash-Next	true
+review	api-airforce:gemini-4-argon	api-airforce:gemini-4-argon	api-airforce:gemini-4-argon	api-airforce:gemini-4-argon|api-airforce:gemini-4-hydrogen|api-airforce:gpt-6.1-terra	false
+test	<empty>	<empty>	<empty>		false
+vision	aihorde:Debug/Qwen4-35B-A3B	aihorde:Debug/Qwen4-35B-A3B	api-airforce:gemini-4-argon	aihorde:Debug/Qwen4-35B-A3B|aihorde:Qwen/Qwen3.8-Flash-Next|aihorde:Qwen/Qwen4-35B-A3B	true
