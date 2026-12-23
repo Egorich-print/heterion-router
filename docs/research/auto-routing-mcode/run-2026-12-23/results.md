@@ -37,3 +37,13 @@ python3 docs/research/auto-routing-mcode/run-2026-12-23/replay.py  # exit 0 — 
 - Вывод «4 класса с пустым пулом» относится к ** AA-основу** как доступному публичному доказательству, а не обязательно к живой БД.
 - Цифры контр-субагента (τ²-bench 81.7%, Arena 1511, RouterArena -18%, over-selection 2.4×) : существование источников подтверждено, конкретные значения оркестратором независимо не пересчитаны.
 - Черновые измерения помечены в baseline.md и variants.md.
+
+## Верификация на изолированном стенде (тесты репозитория)
+```sh
+cargo +1.100.1 test -p heterion-router-gateway --lib auto
+# test result: ok. 38 passed; 0 failed; 751 filtered out; finished in 1.18s  (exit 0)
+```
+- `edition.workspace = true` — edition 2024 подтверждён в `crates/heterion-router-gateway/Cargo.toml`.
+- Покритые тесты: B0/B1 auto-ранжирование, sticky, локальный резерв (reserved attempt), cooldown/quality-деградация внутри Free-группы, metered-scope (`auto_intelligence_scope_requires_a_ready_codex_and_never_admits_metered`), replay-порядок (`w2_auto_replay::w2_auto_selection_replays_order_and_reasons_with_sticky_and_reserve`), task_class ingress.
+- В репозитории уже есть replay-харнесс `routing::w2_auto_replay` — офлайн-replay (`replay.py`) повторяет его логику выбора/причин на снимках evidence.
+- conclude: база worktree (main 039d389 + правки владельца + untracked-модули) компилируется и проходит авто-тесты на Rust 1.100.1; прототип-путь B0/B1 живой.
