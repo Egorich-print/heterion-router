@@ -350,6 +350,7 @@ fn quick_is_tool_error(msg: &ChatMessage) -> bool {
 
 /// Prunes intermediate tool messages older than the last 4 interaction turns.
 /// Returns (pruned_tokens, original_tokens).
+#[allow(clippy::needless_range_loop)] // индекс нужен для сверки с goal_idx/tail_idx
 pub fn prune_request(request: &mut ChatCompletionRequest, target_token_limit: u32) -> (u32, u32) {
     let original_tokens = fast_estimate_tokens(request);
     let budget = (target_token_limit as f64 * TOKEN_BUDGET_SAFETY_FACTOR) as u32;

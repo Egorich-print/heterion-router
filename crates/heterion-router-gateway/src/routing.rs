@@ -47,7 +47,20 @@ const ATTRIBUTION_SLOTS: usize = 256;
 /// model that answered is reported in the `x-router-model-used` header and in
 /// `call_logs`, while the body carries the name the client asked for.
 pub fn is_auto_model(model: &str) -> bool {
-    model == "heterion-router/auto" || model == "auto"
+    model == "heterion-router/auto"
+        || model == "auto"
+        || model.starts_with("auto/")
+        || model.starts_with("heterion-router/auto/")
+}
+
+/// `auto/<class>` alias (e.g. `auto/review`, `auto/edit`): the client states the
+/// task class explicitly instead of letting the heuristic guess. The suffix must
+/// parse as a known TaskClass; anything else stays a plain (unknown) auto request.
+pub fn auto_class_override(model: &str) -> Option<crate::task_class::TaskClass> {
+    let rest = model
+        .strip_prefix("heterion-router/auto/")
+        .or_else(|| model.strip_prefix("auto/"))?;
+    crate::task_class::TaskClass::parse_hint(rest)
 }
 
 /// Whether a base URL points at this machine.
@@ -480,6 +493,10 @@ pub struct RoutingBackend {
     /// Operator override that opens Auto to all live providers except the
     /// configured exclusions; disabled unless set in the environment.
     auto_provider_override: AutoProviderOverride,
+    /// Escalation switch: `HETERION_ROUTER_AUTO_ESCALATION` set to `0`, `false`,
+    /// `no` or `off` turns the rule router off; the ladder keeps its
+    /// default head. Default on.
+    auto_escalation: bool,
     /// The no-charge admission for `auto` (ADR-035).
     ///
     /// `None` until the running gateway attaches it: synthetic test backends
@@ -1280,6 +1297,7 @@ impl RoutingBackend {
             catalog: Arc::new(crate::catalog::CatalogState::new()),
             pool_cache: Default::default(),
             auto_provider_override: AutoProviderOverride::from_env(),
+            auto_escalation: crate::escalation::enabled_from_env(),
             free_gate: None,
             intelligence: Arc::new(Mutex::new(Arc::default())),
             intelligence_routing: auto_intelligence::Config::from_env(),
@@ -1353,6 +1371,12 @@ impl RoutingBackend {
                 .map(|provider| provider.to_ascii_lowercase())
                 .collect(),
         };
+        self
+    }
+
+    #[cfg(test)]
+    fn with_auto_escalation(mut self, enabled: bool) -> Self {
+        self.auto_escalation = enabled;
         self
     }
 
@@ -1615,7 +1639,21 @@ impl RoutingBackend {
     /// typo that does not exist.
     fn resolve(&self, model: &str, request: &ChatCompletionRequest) -> Result<Plan, GatewayError> {
         if is_auto_model(model) {
-            let (rows, sticky) = self.auto_selection(request, Instant::now());
+            let class_hint = auto_class_override(model).map(|class| class.as_str().to_owned());
+            let (rows, sticky, escalation) =
+                self.auto_selection_hinted(request, Instant::now(), class_hint.as_deref());
+            if let Some(row) = rows.first().filter(|row| row.excluded.is_empty()) {
+                self.log_auto_decision(
+                    row.intelligence
+                        .as_ref()
+                        .map_or("auto", |detail| detail.task_class.as_str()),
+                    &row.provider,
+                    &row.model,
+                    escalation.step,
+                    &escalation.reasons,
+                    crate::backend::request_token(request).as_deref(),
+                );
+            }
             // Selected rows come first. If none survived, confirm the
             // approximate context filter against the largest actual window.
             if rows.first().is_some_and(|row| !row.excluded.is_empty())
@@ -1788,12 +1826,12 @@ impl RoutingBackend {
         sticky: Option<&crate::sticky::StickyTicket>,
         now_unix: u64,
     ) -> Vec<usize> {
-        let Some(demand) = demand else {
+        if demand.is_none() && class != TaskClass::General {
             for row in rows.iter_mut().filter(|row| row.item.excluded.is_empty()) {
                 row.item.excluded = "task_demand_unavailable".into();
             }
             return Vec::new();
-        };
+        }
         let ids: Vec<_> = rows
             .iter()
             .map(|r| (r.item.provider.as_str(), r.item.model.as_str()))
@@ -1806,11 +1844,15 @@ impl RoutingBackend {
             enabled: true,
             class,
             required_scores: demand
-                .scores
-                .iter()
-                .map(|(name, &minimum)| (name.clone(), minimum))
-                .collect(),
-            primary_dimension: demand.primary_dimension.as_deref(),
+                .map(|demand| {
+                    demand
+                        .scores
+                        .iter()
+                        .map(|(name, &minimum)| (name.clone(), minimum))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            primary_dimension: demand.and_then(|demand| demand.primary_dimension.as_deref()),
             band_thresholds: &[0.0, 20.0, 25.0, 30.0, 45.0, 55.0, 65.0],
             sticky_id: sticky_id.as_deref(),
         };
@@ -1823,29 +1865,52 @@ impl RoutingBackend {
                 .as_mut()
                 .expect("enabled Auto attaches diagnostics");
             let mut seconds = None;
-            debug.dimensions.reserve(demand.scores.len());
-            for (dimension, &minimum) in &demand.scores {
-                let observation = row.observations.and_then(|dims| dims.get(dimension));
-                let freshness = observation.map_or(crate::intelligence::Freshness::Unknown, |o| {
-                    o.freshness(now_unix)
-                });
-                if demand.primary_dimension.as_ref() == Some(dimension)
-                    && freshness == crate::intelligence::Freshness::Fresh
-                {
-                    seconds = observation
-                        .and_then(|o| o.time_per_task_min)
-                        .map(|minutes| minutes * 60.0)
-                        .filter(|s| s.is_finite() && *s >= 0.0);
+            match demand {
+                Some(demand) => {
+                    debug.dimensions.reserve(demand.scores.len());
+                    for (dimension, &minimum) in &demand.scores {
+                        let observation = row.observations.and_then(|dims| dims.get(dimension));
+                        let freshness = observation
+                            .map_or(crate::intelligence::Freshness::Unknown, |o| {
+                                o.freshness(now_unix)
+                            });
+                        if demand.primary_dimension.as_ref() == Some(dimension)
+                            && freshness == crate::intelligence::Freshness::Fresh
+                        {
+                            seconds = observation
+                                .and_then(|o| o.time_per_task_min)
+                                .map(|minutes| minutes * 60.0)
+                                .filter(|s| s.is_finite() && *s >= 0.0);
+                        }
+                        debug.dimensions.push(PlanDimension {
+                            dimension: dimension.clone(),
+                            minimum,
+                            score: observation.and_then(|o| o.score),
+                            freshness,
+                            source: observation.map(|o| o.source.clone()),
+                            source_url: observation.map(|o| o.source_url.clone()),
+                            as_of: observation.map(|o| o.as_of.clone()),
+                        });
+                    }
                 }
-                debug.dimensions.push(PlanDimension {
-                    dimension: dimension.clone(),
-                    minimum,
-                    score: observation.and_then(|o| o.score),
-                    freshness,
-                    source: observation.map(|o| o.source.clone()),
-                    source_url: observation.map(|o| o.source_url.clone()),
-                    as_of: observation.map(|o| o.as_of.clone()),
-                });
+                // Without a class demand (non-General is guarded above), attach
+                // all measured dimensions for diagnostics only.
+                None => {
+                    if let Some(dims) = row.observations {
+                        debug.dimensions.reserve(dims.len());
+                        for (dimension, observation) in dims {
+                            debug.dimensions.push(PlanDimension {
+                                dimension: dimension.clone(),
+                                minimum: 0.0,
+                                score: observation.score,
+                                freshness: observation.freshness(now_unix),
+                                source: Some(observation.source.clone()),
+                                source_url: Some(observation.source_url.clone()),
+                                as_of: Some(observation.as_of.clone()),
+                            });
+                        }
+                    }
+                }
             }
             let candidate = auto_intelligence::Candidate {
                 id: &ids[i],
@@ -1877,7 +1942,11 @@ impl RoutingBackend {
             if !item.excluded.is_empty() {
                 continue;
             }
-            if let Some(reason) = candidate.exclusion(&ranking) {
+            // Demanded dimensions (including General's minimum) must be fresh
+            // and meet their minimum; excluded rows fall after the valid head.
+            if demand.is_some()
+                && let Some(reason) = candidate.exclusion(&ranking)
+            {
                 item.excluded = reason.into();
                 continue;
             }
@@ -2046,6 +2115,11 @@ impl RoutingBackend {
                 .cmp(&b.provider)
                 .then_with(|| a.model.cmp(&b.model))
         });
+        // Volunteer compute (aihorde) never joins the auto pool: code from
+        // private repositories would reach unknown third-party machines.
+        const AUTO_POOL_EXCLUDED_PROVIDERS: &[&str] = &["aihorde"];
+        pool.retain(|c| !AUTO_POOL_EXCLUDED_PROVIDERS.contains(&c.provider.as_str()));
+        tail.retain(|c| !AUTO_POOL_EXCLUDED_PROVIDERS.contains(&c.provider.as_str()));
         pool.extend(tail);
         pool
     }
@@ -2500,16 +2574,110 @@ impl RoutingBackend {
         }
     }
 
+    /// Promote the first eligible candidate with a known, strictly higher band.
+    /// Unknown bands cannot establish an upgrade. Preserve all fallback rows.
+    fn escalate_rows(mut rows: Vec<PlanCandidate>, step: u32) -> Vec<PlanCandidate> {
+        if step == 0 {
+            return rows;
+        }
+        let band = |row: &PlanCandidate| row.intelligence.as_ref().and_then(|i| i.band);
+        let Some(current) = rows
+            .first()
+            .filter(|row| row.excluded.is_empty())
+            .and_then(band)
+        else {
+            return rows;
+        };
+        if let Some(index) = rows.iter().position(|row| {
+            row.excluded.is_empty() && band(row).is_some_and(|level| level > current)
+        }) {
+            let selected = rows.remove(index);
+            rows.insert(0, selected);
+        }
+        rows
+    }
+
     fn auto_selection(
         &self,
         request: &ChatCompletionRequest,
         now: Instant,
     ) -> (Vec<PlanCandidate>, Option<crate::sticky::StickyTicket>) {
-        let (rows, sticky, comparison) = self.auto_selection_with_hint_at(request, None, now);
+        let (rows, sticky, _) = self.auto_selection_hinted(request, now, None);
+        (rows, sticky)
+    }
+
+    /// Like [`Self::auto_selection`], but with an explicit task-class hint from the
+    /// `auto/<class>` alias. The client header stays authoritative for classification.
+    fn auto_selection_hinted(
+        &self,
+        request: &ChatCompletionRequest,
+        now: Instant,
+        class_hint: Option<&str>,
+    ) -> (
+        Vec<PlanCandidate>,
+        Option<crate::sticky::StickyTicket>,
+        crate::escalation::Escalation,
+    ) {
+        let (rows, sticky, comparison) =
+            self.auto_selection_with_hints_at(request, None, class_hint, now);
         if let Some(comparison) = comparison {
             tracing::debug!(?comparison, "Auto B0/B1 comparison");
         }
-        (rows, sticky)
+        let escalation = if self.auto_escalation {
+            crate::escalation::detect(&request.messages)
+        } else {
+            crate::escalation::Escalation::default()
+        };
+        let rows = Self::escalate_rows(rows, escalation.step);
+        (rows, sticky, escalation)
+    }
+
+    /// W3 decision log: class, chosen provider/model, escalation step and
+    /// reasons. `request_id` is the attribution token stamped on the request; the
+    /// same token lands on the `call_logs.request_id` rows of the attempts, so a
+    /// decision joins the calls it produced on one id instead of on timestamps.
+    /// Outcome (success/latency/tokens) stays in `call_logs`.
+    fn log_auto_decision(
+        &self,
+        class: &str,
+        provider: &str,
+        model: &str,
+        escalation: u32,
+        reasons: &[&'static str],
+        request_id: Option<&str>,
+    ) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!(
+            "auto-{nanos}-{}",
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
+        let factors = serde_json::json!({ "escalation": escalation, "reasons": reasons });
+        let guard = db.connection();
+        let insert = |id: Option<&str>| {
+            guard.execute(
+            "INSERT INTO routing_decisions(id, request_id, task_type, combo_id, provider_selected, model_selected, score, factors_json, fallbacks_triggered, success, latency_ms, cost, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL, NULL, NULL, 'auto', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            rusqlite::params![id, request_id, class, AUTO_COMBO_NAME, provider, model, factors.to_string(), escalation as i64],
+        )
+        };
+        let result = match insert(Some(&id)) {
+            // Legacy INTEGER PRIMARY KEY requires SQLite to assign its own ID.
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::TypeMismatch =>
+            {
+                insert(None)
+            }
+            result => result,
+        };
+        if let Err(error) = result {
+            tracing::warn!("routing decision log failed: {error}");
+        }
     }
 
     /// Local stand entry point; pass the original header (including malformed
@@ -2526,14 +2694,52 @@ impl RoutingBackend {
         Option<crate::sticky::StickyTicket>,
         Option<AutoSelectionComparison>,
     ) {
+        self.auto_selection_with_hints_at(request, header, None, now)
+    }
+
+    fn auto_selection_with_hints_at(
+        &self,
+        request: &ChatCompletionRequest,
+        header: Option<&str>,
+        class_hint: Option<&str>,
+        now: Instant,
+    ) -> (
+        Vec<PlanCandidate>,
+        Option<crate::sticky::StickyTicket>,
+        Option<AutoSelectionComparison>,
+    ) {
         let inspection = crate::inspector::inspect_request(request);
         let now_unix = crate::sticky::unix_now();
-        let class = self
-            .intelligence_routing
-            .enabled
-            .then(|| Self::auto_task_class(request, &inspection));
-        let specific_class = class.filter(|class| *class != TaskClass::General);
-        let demand = specific_class.and_then(Self::auto_task_demand);
+        let class_hint =
+            class_hint.or_else(|| auto_class_override(&request.model).map(TaskClass::as_str));
+        let class = self.intelligence_routing.enabled.then(|| {
+            header
+                .map(|h| TaskClass::parse_hint(h).unwrap_or(TaskClass::General))
+                .or_else(|| task_class::request_task_class(request))
+                .or_else(|| {
+                    request.metadata.as_ref()?.get("task_class").map(|hint| {
+                        hint.as_str()
+                            .and_then(TaskClass::parse_hint)
+                            .unwrap_or(TaskClass::General)
+                    })
+                })
+                .or_else(|| class_hint.and_then(TaskClass::parse_hint))
+                .unwrap_or_else(|| Self::auto_task_class(request, &inspection))
+        });
+        let general_demand = TaskDemand {
+            primary_dimension: Some("general".into()),
+            scores: [("general".into(), 25.0)].into(),
+            reasoning: false,
+            tools: false,
+            vision: false,
+        };
+        let demand = class.and_then(|class| {
+            if class == TaskClass::General {
+                Some(&general_demand)
+            } else {
+                Self::auto_task_demand(class)
+            }
+        });
         let admission = self.free_admission();
         let sticky = self
             .sticky
@@ -2548,13 +2754,14 @@ impl RoutingBackend {
                 Some(evidence.as_ref())
             }
         };
-        let ratings =
-            (class.is_none() || specific_class.is_some() || evidence.is_some()).then(|| {
-                self.intelligence
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .snapshot()
-            });
+        // Legacy mode uses the rating floor; intelligence routing qualifies
+        // each candidate against the requested dimensions.
+        let ratings = Some(
+            self.intelligence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot(),
+        );
         let (availability, hidden_providers): (
             HashMap<(String, String), heterion_router_db::repos::ModelAvailabilityRow>,
             HashSet<String>,
@@ -2618,7 +2825,7 @@ impl RoutingBackend {
             Some(EvaluatedCandidate {
                 observations: ratings
                     .as_deref()
-                    .filter(|_| specific_class.is_some() || evidence.is_some())
+                    .filter(|_| class.is_some() || evidence.is_some())
                     .and_then(|s| s.dimensions(&item.provider, &item.model)),
                 item,
                 spec,
@@ -2667,7 +2874,7 @@ impl RoutingBackend {
                 .into();
             }
         }
-        let mut order = if let Some(class) = specific_class {
+        let mut order = if let Some(class) = class {
             self.rank_auto_rows(&mut rows, class, demand, sticky.as_ref(), now_unix)
         } else {
             let valid = rows
@@ -2720,9 +2927,19 @@ impl RoutingBackend {
         let comparison = evidence
             .filter(|_| is_auto_model(&request.model))
             .map(|evidence| {
+                let b1_hint = header.or_else(|| {
+                    (!request.extra.contains_key(task_class::TASK_CLASS_FIELD)
+                        && request
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.get("task_class"))
+                            .is_none())
+                    .then_some(class_hint)
+                    .flatten()
+                });
                 let comparison = self.compare_auto_orders(
                     request,
-                    header,
+                    b1_hint,
                     &inspection,
                     &rows,
                     &order,
@@ -4044,6 +4261,204 @@ mod latency;
 mod tests {
     use super::*;
     use crate::backend::EchoBackend;
+
+    fn plan_candidate(model: &str, excluded: &str) -> PlanCandidate {
+        PlanCandidate {
+            provider: "fixture".into(),
+            model: model.into(),
+            base_priority: 100.0,
+            quality_score: 1.0,
+            availability: 1.0,
+            soft_cooldown: 1.0,
+            effective: 100.0,
+            excluded: excluded.into(),
+            intelligence: None,
+            selection_cost: None,
+        }
+    }
+
+    #[test]
+    fn escalation_skips_same_and_lower_bands() {
+        let with_band = |name: &str, band| {
+            let mut row = plan_candidate(name, "");
+            row.intelligence = Some(PlanIntelligence {
+                task_class: TaskClass::General,
+                primary_dimension: None,
+                dimensions: vec![],
+                band: Some(band),
+                cost_class: CostClass::Free,
+                cost_estimate: None,
+            });
+            row
+        };
+        let rows = vec![
+            with_band("current", 2),
+            with_band("same", 2),
+            with_band("lower", 1),
+            with_band("higher", 3),
+        ];
+        let rows = RoutingBackend::escalate_rows(rows, 1);
+        assert_eq!(rows[0].model, "higher");
+        assert!(rows.iter().any(|row| row.model == "current"));
+    }
+
+    #[test]
+    fn escalation_does_not_promote_excluded_or_unknown_levels() {
+        let with_band = |name: &str, band, excluded: &str| {
+            let mut row = plan_candidate(name, excluded);
+            row.intelligence = Some(PlanIntelligence {
+                task_class: TaskClass::General,
+                primary_dimension: None,
+                dimensions: vec![],
+                band,
+                cost_class: CostClass::Free,
+                cost_estimate: None,
+            });
+            row
+        };
+        let rows = vec![
+            with_band("current", Some(2), ""),
+            with_band("unknown", None, ""),
+            with_band("same", Some(2), ""),
+            with_band("higher_cooled", Some(3), "cooldown"),
+        ];
+        let order: Vec<_> = RoutingBackend::escalate_rows(rows, 1)
+            .into_iter()
+            .map(|row| row.model)
+            .collect();
+        assert_eq!(order, ["current", "unknown", "same", "higher_cooled"]);
+    }
+
+    #[test]
+    fn escalation_with_unknown_bands_stays_on_current_model() {
+        let rows = vec![
+            plan_candidate("1", ""),
+            plan_candidate("2", ""),
+            plan_candidate("3", "cooldown"),
+        ];
+        let order: Vec<_> = RoutingBackend::escalate_rows(rows, 1)
+            .into_iter()
+            .map(|r| r.model)
+            .collect();
+        assert_eq!(order, ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn escalation_never_empties_a_single_eligible_plan() {
+        // One eligible candidate and an excluded tail: nowhere higher to go,
+        // the plan stays and never empties.
+        let rows = vec![
+            plan_candidate("1", ""),
+            plan_candidate("2", "cooldown"),
+            plan_candidate("3", "breaker"),
+        ];
+        let stepped = RoutingBackend::escalate_rows(rows, 2);
+        assert_eq!(stepped.len(), 3);
+        assert_eq!(stepped[0].model, "1");
+    }
+
+    #[test]
+    fn escalation_step_past_the_last_eligible_stays() {
+        let rows = vec![
+            plan_candidate("1", ""),
+            plan_candidate("2", ""),
+            plan_candidate("3", "cooldown"),
+        ];
+        let stepped = RoutingBackend::escalate_rows(rows, 3);
+        let order: Vec<_> = stepped.iter().map(|r| r.model.as_str()).collect();
+        assert_eq!(order, ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn escalation_flag_gates_the_ladder_rotation() {
+        let build = |escalation: bool| {
+            let db = memory_db();
+            db.connection().execute_batch("INSERT INTO model_intelligence (provider,model_id,dimension,score,as_of,source,source_url) VALUES
+                ('agentrouter','m1','general',10,date('now'),'fixture','https://example.test/1'),
+                ('agentrouter','m2','general',30,date('now'),'fixture','https://example.test/2'),
+                ('agentrouter','m3','general',60,date('now'),'fixture','https://example.test/3')").unwrap();
+            let state = Arc::new(crate::catalog::CatalogState::new());
+            let router = routing_with_db(&db, &["agentrouter"])
+                .with_catalog_state(state.clone())
+                .with_auto_provider_override(true, &[])
+                .with_intelligence_routing(true)
+                .with_rotation(false)
+                .with_auto_escalation(escalation);
+            router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(&db)));
+            state.publish(HashMap::from([(
+                "agentrouter".into(),
+                vec!["m1".into(), "m2".into(), "m3".into()],
+            )]));
+            router
+        };
+        let head = |router: &RoutingBackend, messages: Vec<ChatMessage>| {
+            let mut request = request("auto");
+            request.messages = messages;
+            request
+                .extra
+                .insert(task_class::TASK_CLASS_FIELD.into(), json!("mechanical"));
+            router
+                .resolve("auto", &request)
+                .unwrap()
+                .steps
+                .first()
+                .cloned()
+        };
+        let call = || ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            reasoning_content: None,
+            tool_calls: Some(serde_json::json!([
+                {"function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}}
+            ])),
+            tool_call_id: None,
+            name: None,
+        };
+        let result = || ChatMessage {
+            role: "tool".into(),
+            content: Some(json!({"exit_code": 1})),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some("c1".into()),
+            name: None,
+        };
+        let clean = vec![ChatMessage::plain("user".to_string(), "hello".to_string())];
+        let failing = vec![
+            ChatMessage::plain("user".to_string(), "fix".to_string()),
+            call(),
+            result(),
+            call(),
+            result(),
+        ];
+        for enabled in [false, true] {
+            let router = build(enabled);
+            let mut req = request("auto/mechanical");
+            req.messages = failing.clone();
+            let resolved = router.resolve(&req.model, &req).unwrap().steps;
+            let planned = router.auto_plan(&req).steps;
+            let debug: Vec<_> = router
+                .auto_plan_debug(&req)
+                .into_iter()
+                .filter(|row| row.excluded.is_empty())
+                .map(|row| (row.provider, row.model))
+                .collect();
+            assert_eq!(planned, resolved, "flag={enabled}");
+            assert_eq!(debug, resolved, "flag={enabled}");
+            assert!(resolved.len() >= 2);
+        }
+        let plain_head = head(&build(false), clean);
+        assert!(plain_head.is_some(), "the fixture must build a plan");
+        assert_eq!(
+            head(&build(false), failing.clone()),
+            plain_head,
+            "flag off: the ladder keeps its head"
+        );
+        assert_ne!(
+            head(&build(true), failing),
+            plain_head,
+            "flag on: the rule router promotes an eligible higher level"
+        );
+    }
     use futures::StreamExt;
     use heterion_router_core::ChatMessage;
     use heterion_router_providers::ProviderRegistry;
@@ -4251,7 +4666,8 @@ mod tests {
              (provider,model_id,dimension,score,as_of,source,source_url) VALUES
              ('fixture','a','general',56,date('now'),'fixture','https://fixture.test'),
              ('fixture','b','general',56,date('now'),'fixture','https://fixture.test'),
-             ('fixture','weak','general',23,date('now'),'fixture','https://fixture.test')",
+             ('fixture','weak','general',23,date('now'),'fixture','https://fixture.test'),
+             ('heterion-local','default','general',56,date('now'),'fixture','https://fixture.test')",
             )
             .unwrap();
         let caps: Vec<_> = ["a", "b", "weak"]
@@ -4449,6 +4865,26 @@ mod tests {
             now,
         );
         assert_eq!(ambiguous.unwrap().assessment.class_for_routing(), None);
+        // A stamped client General beats the design alias in both B0 and B1;
+        // B1 must not reorder using its otherwise active design policy.
+        let mut alias = req.clone();
+        alias.model = "auto/design".into();
+        alias.metadata = Some(json!({"task_class": "general"}));
+        task_class::stamp_task_class(&mut alias, &Default::default());
+        assert_eq!(
+            apply.resolve(&alias.model, &alias).unwrap().steps,
+            router.resolve(&alias.model, &alias).unwrap().steps
+        );
+        let (_, _, comparison) =
+            apply.auto_selection_with_hints_at(&alias, None, Some("design"), now);
+        assert!(
+            comparison
+                .unwrap()
+                .ranking
+                .reasons
+                .iter()
+                .all(|r| *r == B1Reason::Baseline)
+        );
         req.reasoning_effort = Some("high".into());
         assert_eq!(selected(&apply, &req), selected(&router, &req));
         assert_eq!(
@@ -4634,9 +5070,11 @@ mod tests {
     fn auto_intelligence_scope_requires_a_ready_codex_and_never_admits_metered() {
         use auto_intelligence::CostScope;
         let db = memory_db();
+        db.connection().execute_batch("INSERT INTO model_intelligence (provider,model_id,dimension,score,as_of,source,source_url) VALUES ('opencode-free','beam-free','general',30,date('now'),'fixture','https://example.test/free'), ('codex','gpt-6.3-astra','general',30,date('now'),'fixture','https://example.test/codex')").unwrap();
         let mut router = routing_with_db(&db, &["opencode-free", "codex", "agentrouter"])
             .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
             .with_intelligence_routing(true);
+        router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(&db)));
         let req = request("auto");
         let has = |router: &RoutingBackend, provider: &str| {
             router
@@ -5007,11 +5445,172 @@ mod tests {
     }
 
     #[test]
+    fn decision_log_supports_integer_and_text_primary_keys() {
+        for schema in [
+            "INTEGER PRIMARY KEY AUTOINCREMENT",
+            "TEXT PRIMARY KEY NOT NULL",
+        ] {
+            let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+            {
+                let guard = db.connection();
+                guard
+                    .execute_batch(&format!(
+                        "CREATE TABLE routing_decisions (
+                    id {schema}, request_id TEXT, task_type TEXT, combo_id TEXT,
+                    provider_selected TEXT, model_selected TEXT, score REAL, factors_json TEXT,
+                    fallbacks_triggered INTEGER, success INTEGER, latency_ms INTEGER, cost REAL,
+                    source TEXT, created_at TEXT
+                );"
+                    ))
+                    .unwrap();
+                if schema.starts_with("INTEGER") {
+                    guard.execute("INSERT INTO routing_decisions (id, request_id) VALUES (42, 'old-request')", []).unwrap();
+                } else {
+                    guard.execute("INSERT INTO routing_decisions (id, request_id) VALUES ('old-id', 'old-request')", []).unwrap();
+                }
+            }
+            db.migrate().unwrap();
+            db.migrate().unwrap();
+            let router = routing_with_db(&db, &[]);
+            router.log_auto_decision("edit", "provider", "model", 0, &[], Some("new-request"));
+            let guard = db.connection();
+            let count: i64 = guard
+                .query_row("SELECT count(*) FROM routing_decisions", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 2, "schema {schema}");
+            let old: String = guard.query_row("SELECT CAST(id AS TEXT) FROM routing_decisions WHERE request_id = 'old-request'", [], |r| r.get(0)).unwrap();
+            assert_eq!(
+                old,
+                if schema.starts_with("INTEGER") {
+                    "42"
+                } else {
+                    "old-id"
+                }
+            );
+            let new: String = guard.query_row("SELECT CAST(id AS TEXT) FROM routing_decisions WHERE request_id = 'new-request'", [], |r| r.get(0)).unwrap();
+            if schema.starts_with("INTEGER") {
+                assert_eq!(new, "43");
+            } else {
+                assert!(new.starts_with("auto-"));
+            }
+        }
+    }
+
+    #[test]
+    fn decision_log_respects_existing_constraints() {
+        let db = memory_db();
+        db.connection().execute_batch("DROP TABLE routing_decisions; CREATE TABLE routing_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, task_type TEXT CHECK (task_type = 'allowed'), request_id TEXT);").unwrap();
+        db.migrate().unwrap();
+        let router = routing_with_db(&db, &[]);
+        router.log_auto_decision("rejected", "provider", "model", 0, &[], Some("request"));
+        let count: i64 = db
+            .connection()
+            .query_row("SELECT count(*) FROM routing_decisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        router.log_auto_decision("allowed", "provider", "model", 0, &[], Some("request"));
+        let request: String = db
+            .connection()
+            .query_row("SELECT request_id FROM routing_decisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(request, "request");
+    }
+
+    #[test]
+    fn decision_log_records_selected_class_not_alias() {
+        let db = memory_db();
+        db.connection().execute_batch("INSERT INTO model_intelligence (provider,model_id,dimension,score,as_of,source,source_url) VALUES ('opencode-free','beam-free','general',30,date('now'),'fixture','https://example.test/1'),('opencode-free','beam-free','coding',30,date('now'),'fixture','https://example.test/2')").unwrap();
+        let router = routing_with_db(&db, &["opencode-free"])
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
+            .with_intelligence_routing(true)
+            .with_rotation(false);
+        router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(&db)));
+        let mut req = stamped("auto/general", "decision-request-id");
+        req.metadata = Some(json!({"task_class": "general"}));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(task_class::TASK_CLASS_HEADER, "edit".parse().unwrap());
+        task_class::stamp_task_class(&mut req, &headers);
+        let _ = router.auto_plan(&req);
+        let _ = router.auto_plan_debug(&req);
+        assert_eq!(
+            db.connection()
+                .query_row("SELECT count(*) FROM routing_decisions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let plan = router.resolve(&req.model, &req).unwrap();
+        assert_eq!(plan.steps[0].1, "beam-free");
+        let (count, class): (i64, String) = db
+            .connection()
+            .query_row(
+                "SELECT count(*), task_type FROM routing_decisions",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(class, "edit");
+        let request_id: String = db
+            .connection()
+            .query_row("SELECT request_id FROM routing_decisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(request_id, "decision-request-id");
+        let legacy = router.clone().with_intelligence_routing(false);
+        legacy.resolve(&req.model, &req).unwrap();
+        let class: String = db.connection().query_row("SELECT task_type FROM routing_decisions WHERE rowid = (SELECT max(rowid) FROM routing_decisions)", [], |r| r.get(0)).unwrap();
+        assert_eq!(class, "auto");
+    }
+
+    #[test]
+    fn auto_alias_resolve_plan_and_debug_agree_on_class_and_client_hints() {
+        let db = memory_db();
+        db.connection().execute_batch("INSERT INTO model_intelligence (provider,model_id,dimension,score,as_of,source,source_url) VALUES ('opencode-free','beam-free','general',25,date('now'),'fixture','https://example.test/1'),('opencode-free','beam-free','coding',24,date('now'),'fixture','https://example.test/2'),('opencode-free','big-pickle','general',24,date('now'),'fixture','https://example.test/3'),('opencode-free','big-pickle','coding',25,date('now'),'fixture','https://example.test/4')").unwrap();
+        let router = routing_with_db(&db, &["opencode-free"])
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
+            .with_intelligence_routing(true)
+            .with_rotation(false)
+            .with_auto_escalation(false);
+        router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(&db)));
+        let check = |req: &ChatCompletionRequest, expected: &str| {
+            let resolved = router.resolve(&req.model, req).unwrap().steps;
+            let planned = router.auto_plan(req).steps;
+            let debug: Vec<_> = router
+                .auto_plan_debug(req)
+                .into_iter()
+                .filter(|row| row.excluded.is_empty())
+                .map(|row| (row.provider, row.model))
+                .collect();
+            assert_eq!(resolved, [("opencode-free".into(), expected.into())]);
+            assert_eq!(planned, resolved, "plan: {}", req.model);
+            assert_eq!(debug, resolved, "debug: {}", req.model);
+        };
+        let mut req = request("auto/general");
+        check(&req, "beam-free");
+        req.model = "auto/edit".into();
+        check(&req, "big-pickle");
+        req.metadata = Some(json!({"task_class": "general"}));
+        task_class::stamp_task_class(&mut req, &Default::default());
+        check(&req, "beam-free");
+        req.model = "auto/general".into();
+        req.metadata = Some(json!({"task_class": "general"}));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(task_class::TASK_CLASS_HEADER, "edit".parse().unwrap());
+        task_class::stamp_task_class(&mut req, &headers);
+        check(&req, "big-pickle");
+        req.model = "heterion-router/auto/edit".into();
+        req.extra.remove(task_class::TASK_CLASS_FIELD);
+        check(&req, "big-pickle");
+    }
+
+    #[test]
     fn auto_intelligence_explicit_general_wins_over_the_heuristic() {
         let db = memory_db();
+        db.connection().execute_batch("INSERT INTO model_intelligence (provider,model_id,dimension,score,as_of,source,source_url) VALUES ('opencode-free','beam-free','general',30,date('now'),'fixture','https://example.test/general')").unwrap();
         let router = routing_with_db(&db, &["opencode-free"])
             .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
             .with_intelligence_routing(true);
+        router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(&db)));
         let mut req = request("auto");
         req.messages
             .insert(0, ChatMessage::plain("system", "design"));
@@ -5787,7 +6386,8 @@ mod w2_auto_replay {
         let mut router = RoutingBackend::new(backends, Router::new(vec![], vec![]))
             .with_catalog_state(Arc::clone(&catalog))
             .with_auto_provider_override(true, &["fixture-denied"])
-            .with_intelligence_routing(true)
+            // This replay exercises legacy sticky ordering, without score evidence.
+            .with_intelligence_routing(false)
             .with_rotation(true)
             .with_sticky(Arc::clone(&sticky));
         // Only provider metadata (including the local reserve marker) is needed.

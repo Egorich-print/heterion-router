@@ -673,6 +673,7 @@ fn has_json_error_field(lower: &str) -> bool {
     false
 }
 
+#[allow(clippy::needless_bool)]
 fn has_nonzero_exit_code(lower: &str) -> bool {
     let prefixes = [
         "exit code",
@@ -800,6 +801,7 @@ fn has_test_failures(lower: &str) -> bool {
     false
 }
 
+#[allow(clippy::needless_bool)]
 fn has_compiler_or_runtime_error(lower: &str) -> bool {
     if lower.contains("error[")
         || lower.contains("error: aborting due to")
@@ -850,6 +852,7 @@ fn has_compiler_or_runtime_error(lower: &str) -> bool {
     false
 }
 
+#[allow(clippy::needless_bool)]
 fn has_panic_error(lower: &str) -> bool {
     if lower.contains("panicked at")
         || (lower.contains("thread '") && lower.contains("' panicked"))

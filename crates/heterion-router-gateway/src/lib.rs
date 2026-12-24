@@ -11,6 +11,7 @@ pub mod antigravity;
 pub mod apikeys;
 pub mod auth;
 pub mod auto_intelligence;
+pub mod auto_replay;
 pub mod backend;
 pub mod budgets;
 pub mod cache;
@@ -28,6 +29,7 @@ pub mod cors;
 pub mod credentials;
 pub mod developer_role;
 pub mod embeddings;
+pub mod escalation;
 pub mod exa;
 pub mod free_routes;
 pub mod gemini;
@@ -1221,6 +1223,9 @@ fn prepare_completion_usage(
         // complaint finds the row itself. No second identifier is invented:
         // it is the same `ids::call_id()` the attribution token is minted from.
         correlation_id: Some(id),
+        // The attribution token: the same id `routing_decisions.request_id`
+        // carries for `auto` plans, so a decision joins the calls it produced.
+        request_id: Some(token.to_string()),
         finish_reason: finish_reason.map(str::to_string),
         tool_called,
         had_tools: Some(had_tools),

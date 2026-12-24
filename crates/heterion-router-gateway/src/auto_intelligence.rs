@@ -155,10 +155,37 @@ impl Candidate<'_> {
 
 /// Sort candidates that the caller has already authorized and qualified.
 /// Metered eligibility requires explicit trusted budget evidence upstream;
-/// client headers are not evidence. General/off retains the old input order.
+/// client headers are not evidence. Disabled keeps the old input order;
+/// General requires the requested score and orders by comparable request cost;
+/// unknown costs follow known costs and the local reserve remains last.
 pub fn rank_candidates(candidates: &[Candidate<'_>], request: Request<'_>) -> Vec<usize> {
-    if !request.enabled || request.class == TaskClass::General {
+    if !request.enabled {
         return (0..candidates.len()).collect();
+    }
+    if request.class == TaskClass::General {
+        let mut ranked: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, candidate)| candidate.exclusion(&request).is_none().then_some(i))
+            .collect();
+        let cost = |candidate: &Candidate<'_>| {
+            candidate
+                .request_cost
+                .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        };
+        ranked.sort_by(|&a, &b| {
+            candidates[a]
+                .reserve
+                .cmp(&candidates[b].reserve)
+                .then_with(|| match (cost(&candidates[a]), cost(&candidates[b])) {
+                    (Some(x), Some(y)) => x.total_cmp(&y),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                })
+                .then_with(|| a.cmp(&b))
+        });
+        return ranked;
     }
     let mut ranked: Vec<usize> = candidates
         .iter()
@@ -348,7 +375,7 @@ fn quality_reason<'a>(
 fn same_b0_group(a: AdmittedCandidate<'_>, b: AdmittedCandidate<'_>) -> bool {
     let same_metric = |a: Option<f64>, b| a == b && a.is_none_or(|v| v.is_finite() && v >= 0.0);
     (a.reserve, a.band, a.cost_class) == (b.reserve, b.band, b.cost_class)
-        && (a.cost_class != CostClass::Metered || same_metric(a.request_cost, b.request_cost))
+        && same_metric(a.request_cost, b.request_cost)
         && same_metric(a.seconds_per_task, b.seconds_per_task)
 }
 
@@ -456,15 +483,50 @@ mod tests {
         }
     }
     #[test]
+    fn general_selects_lowest_price_above_manual_minimum() {
+        let mut expensive = c("expensive", Some(80.0), CostClass::Metered);
+        expensive.request_cost = Some(0.10);
+        let mut cheap = c("cheap", Some(40.0), CostClass::Metered);
+        cheap.request_cost = Some(0.01);
+        let mut below = c("below", Some(10.0), CostClass::Metered);
+        below.request_cost = Some(0.001);
+        let ranked = rank_candidates(&[expensive, cheap, below], r(TaskClass::General, 30.0));
+        assert_eq!(ranked, [1, 0]);
+    }
+
+    #[test]
+    fn general_requires_fresh_score_and_sorts_unknown_prices_last() {
+        let mut unknown_cost = c("subscription", Some(80.0), CostClass::Subscription);
+        unknown_cost.request_cost = None;
+        let mut cheap = c("cheap", Some(25.0), CostClass::Free);
+        cheap.request_cost = Some(0.0);
+        let mut stale = c("stale", Some(90.0), CostClass::Free);
+        stale.stale = true;
+        let below = c("below", Some(24.9), CostClass::Free);
+        let unknown = c("unknown", None, CostClass::Free);
+        let cs = [unknown_cost, stale, below, unknown, cheap];
+        assert_eq!(rank_candidates(&cs, r(TaskClass::General, 25.0)), [4, 0]);
+        assert!(rank_candidates(&cs[1..4], r(TaskClass::General, 25.0)).is_empty());
+    }
+
+    #[test]
     fn off_and_general_keep_order() {
         let cs = [
-            c("b", Some(80.0), CostClass::Metered),
             c("a", Some(20.0), CostClass::Free),
+            c("b", Some(80.0), CostClass::Metered),
         ];
+        // Equal known prices retain input order after both meet the minimum.
         assert_eq!(rank_candidates(&cs, r(TaskClass::General, 0.0)), [0, 1]);
         let mut req = r(TaskClass::Design, 55.0);
         req.enabled = false;
         assert_eq!(rank_candidates(&cs, req), [0, 1]);
+    }
+    #[test]
+    fn general_keeps_local_reserve_at_the_tail() {
+        let mut reserve = c("reserve", Some(90.0), CostClass::Free);
+        reserve.reserve = true;
+        let cs = [reserve, c("frontier", Some(50.0), CostClass::Free)];
+        assert_eq!(rank_candidates(&cs, r(TaskClass::General, 0.0)), [1, 0]);
     }
     #[test]
     fn nearest_band_then_cost_and_deterministic_keys() {
@@ -804,6 +866,19 @@ mod tests {
         );
         assert_eq!(result.order, [0, 1, 2]);
         assert_eq!(result.reasons[1], B1Reason::UnknownVariant);
+    }
+
+    #[test]
+    fn b1_does_not_group_distinct_subscription_prices() {
+        let mut cheap = admitted("cheap");
+        let mut expensive = admitted("expensive");
+        cheap.cost_class = CostClass::Subscription;
+        expensive.cost_class = CostClass::Subscription;
+        cheap.request_cost = Some(0.01);
+        expensive.request_cost = Some(0.10);
+        assert!(!same_b0_group(cheap, expensive));
+        expensive.request_cost = None;
+        assert!(!same_b0_group(cheap, expensive));
     }
 
     #[test]

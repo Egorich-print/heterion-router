@@ -422,6 +422,7 @@ fn test_repeated_pruning_idempotency_10_passes() {
     }
 }
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn test_breakdown_profiler() {
     let template = build_turn_session(46, 15_000, 4, 1_000);
 
@@ -489,6 +490,7 @@ fn test_measure_is_tool_error() {
     );
 }
 #[test]
+#[allow(clippy::needless_range_loop)]
 fn test_measure_prune_request_internal_breakdown() {
     let template = build_turn_session(46, 15_000, 4, 1_000);
 

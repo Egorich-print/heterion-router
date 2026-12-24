@@ -65,6 +65,10 @@ const DEFAULT_IN_FLIGHT: usize = 2;
 const AUTH_COOLDOWN_SECS: u64 = 15 * 60;
 /// Default cooldown for a 429 without a usable Retry-After.
 const DEFAULT_LIMIT_COOLDOWN_SECS: u64 = 60;
+/// Cooldown for a 5xx from an account with no quota reading at all: long
+/// enough to rotate the pool away, short enough to let it back in when a
+/// reading arrives.
+const UNKNOWN_QUOTA_COOLDOWN_SECS: u64 = 300;
 /// Refresh this long before expiry.
 const REFRESH_SKEW_SECS: i64 = 60;
 const SHORT_RESERVE_PCT: f64 = 5.0;
@@ -1067,6 +1071,28 @@ impl CodexBackend {
                         }
                     }
                     _ => {
+                        // A 5xx from an account with no quota reading at all is an
+                        // exhausted pool refusing to say so: cool the account down so
+                        // the ladder moves on instead of looping on it (measured
+                        // 2026-12-24: 19/20 codex accounts weekly-exhausted, the single
+                        // unknown account took every request and answered 502
+                        // without quota headers). A 5xx from an account with a known
+                        // healthy quota stays a genuine upstream fault: Fatal.
+                        let unknown_quota = self.quota_windows(index).weekly.is_none()
+                            && self.quota_windows(index).short.is_none();
+                        if status >= 500 && unknown_quota {
+                            self.mark_cooldown(index, UNKNOWN_QUOTA_COOLDOWN_SECS);
+                            tracing::warn!(
+                                account = %account,
+                                status,
+                                cooldown_secs = UNKNOWN_QUOTA_COOLDOWN_SECS,
+                                "codex account with unknown quota answered 5xx; cooling down so the pool moves on"
+                            );
+                            return Failure::Next {
+                                error: refusal(),
+                                retry_after: None,
+                            };
+                        }
                         tracing::warn!(
                             account = %account,
                             status,
@@ -3167,6 +3193,39 @@ mod tests {
                 .put("conn-acct-a", fresh(Some(week), Some(short)));
             assert_eq!(backend.pick(&HashSet::new()), Some(1));
         }
+    }
+
+    /// A 5xx from an account with no quota reading at all is an exhausted pool
+    /// refusing to say so: the account must cool down so the ladder moves on,
+    /// instead of the pool looping on it forever (measured 2026-12-24).
+    #[tokio::test]
+    async fn upstream_5xx_from_unknown_quota_account_cools_it_down() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(502).set_body_string("upstream request failed"))
+            .mount(&server)
+            .await;
+        let mut backend = CodexBackend::with_credentials(
+            format!("{}/codex/responses", server.uri()),
+            vec![credential("a"), credential("b")],
+        )
+        .unwrap();
+        // Account a: weekly exhausted -> blocked. Account b: no reading -> unknown.
+        backend
+            .quota_cache
+            .put("conn-a", fresh(Some(0.0), Some(70.0)));
+        backend.rotation = Rotation::QuotaFailover;
+
+        let result = backend.complete(request()).await;
+        assert!(
+            result.is_err(),
+            "an exhausted pool must surface an error, not loop"
+        );
+        assert_eq!(
+            backend.pick(&HashSet::new()),
+            None,
+            "the 5xx account must be cooling down so pick() finds nobody"
+        );
     }
 
     /// Equal readings are stable: without an active preference the pool order
