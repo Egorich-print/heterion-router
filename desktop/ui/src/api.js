@@ -59,6 +59,7 @@ async function request(path, key, init = {}) {
   if (key) headers.authorization = `Bearer ${key}`;
   const res = await fetch(`${apiBase()}${path}`, { ...init, headers });
   if (!res.ok) {
+    if (res.status === 401 && key && typeof window !== "undefined") window.dispatchEvent(new CustomEvent("heterion-session-expired", { detail: key }));
     let detail = "";
     try {
       detail = await res.text();
@@ -70,7 +71,7 @@ async function request(path, key, init = {}) {
   return res.json();
 }
 
-export const getJson = (path, key) => request(path, key);
+export const getJson = (path, key, signal) => request(path, key, signal ? { signal } : {});
 
 export const postJson = (path, key, body) =>
   request(path, key, {

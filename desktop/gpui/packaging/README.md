@@ -12,9 +12,11 @@ desktop/gpui/packaging/
 ```
 
 The icon set is **generated**, not hand-drawn: `icon-src/icon.svg` is the
-macOS master (a squircle plate plus the mark) and `icon-src/icon-mark.svg` is
-the mark alone on a transparent background (the Windows assets). Re-render
-every format from them with:
+macOS master (a black squircle plate with the white dot-matrix H mark),
+`icon-src/icon-small.svg` is the simplified master used for macOS sizes up to
+64 px (the same mark without the dither field, so small sizes stay readable),
+and `icon-src/icon-mark.svg` is the mark alone on a transparent background
+(the Windows assets). Re-render every format from them with:
 
 ```sh
 desktop/gpui/packaging/icon-src/make-icons.sh
@@ -25,10 +27,8 @@ That writes `icons/icon.png`, `icons/icon.icns`, `icons/icon.ico`,
 `icons/Square<nn>x<nn>Logo.png` / `icons/StoreLogo.png` set. Editing the PNGs
 by hand is a mistake — the next render overwrites them.
 
-The palette comes from the application itself (`desktop/gpui/src/theme.rs`):
-background `#0d1117`, panel `#161b22`, accent `#4f8cff`, success `#3fb950`.
-The mark is the router itself: two blue upstreams converge into a single green
-destination.
+The icon is monochrome: a black plate and a white dot-matrix H mark, with the
+dither field dissolving into dots towards the right and bottom edges.
 
 ## How the icon looks on macOS 26 and later
 
@@ -41,7 +41,7 @@ the same way, while the same `.icns` files load in full color through the
 normal image path (`NSImage`, Preview, older macOS).
 
 The icon asset itself is correct — `icon.png`, `icon.icns` and the PNG set all
-carry the blue/green artwork. If a full-color icon is needed on macOS 26+, the
+carry the black-and-white artwork. If a full-color icon is needed on macOS 26+, the
 app has to ship an Icon Composer asset (`.icon` bundle plus `CFBundleIconName`);
 Icon Composer ships as a GUI-only app inside Xcode, so that is a separate piece
 of work, not a re-render of this set.

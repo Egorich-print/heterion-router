@@ -1,5 +1,14 @@
 # AGENTS.md — Heterion Router
 
+<!-- netac-cargo:begin -->
+## Локальная сборка на Netac
+
+На этом Mac для локальных команд Rust с Cargo ≥ 1.91 используй `netac-cargo` вместо `cargo` (например, `netac-cargo check`, `netac-cargo test`). Сохраняй закреплённый toolchain, флаги, профиль и рабочий каталог. Промежуточные файлы идут в `~/Library/Caches/netac-cargo`, результаты остаются в штатном target. Если команды нет в PATH, проверь `~/.local/bin/netac-cargo`. При её отсутствии, со старым Cargo или при зависимости от внутренней структуры target используй обычный Cargo. Штатные скрипты, CI и сборку других стеков не меняй.
+
+[План проверки и следующие шаги](../../Workplans/2026-12-12/heterion-router.md) · 12.12.2026. Сверяй с текущим состоянием проекта.
+<!-- netac-cargo:end -->
+
+
 > Rust-шлюз к LLM-провайдерам. Sibling of Heterion, successor of OmniRoute-Rust.
 > Вырос из OmniRoute: **не аффилирован** с ним и его авторами (они не ведут этот
 > репозиторий и не одобряют его), почти весь код переписан заново — Rust-шлюз и
@@ -27,6 +36,28 @@
   workstreams, milestones, роли субагентов, тестовые пороги и stop/go.
   Принцип миссии: **сначала красный тест, потом фикс**; mission-правки **не**
   проверяются на живом launchd-инстансе `20128`.
+
+## Модели MCode и режимы бюджета
+
+Агенты здесь работают через собственный провайдер `chatgpt-router` (не `openai`):
+модель указывается как `chatgpt-router/<id>`, например
+`chatgpt-router/codex/gpt-6.3-astra`. Режим бюджета задаёт владелец в заголовке
+задачи — `ECONOMY`, `NORMAL` (по умолчанию) или `FULL`.
+
+- Остаток квоты агент не видит и не угадывает: квота общая, окно 5 часов плюс
+  недельный лимит, смена модели его не обходит.
+- Роутер сам ставит аккаунт на паузу при ~95 % пятичасового окна (soft-stop):
+  не повторять запрос в цикле и не искать обход — сообщить владельцу и ждать.
+- Модель и effort суб-агента задаются явно при запуске; родительская не наследуется.
+- Рабочие ключи (провайдер `chatgpt-router`), других не изобретать и не перебирать:
+  `chatgpt-router/codex/gpt-6.3-astra`, `chatgpt-router/codex/gpt-6.2-astra`,
+  `chatgpt-router/codex/gpt-6.2-sol`, `chatgpt-router/codex/gpt-6.1-terra`,
+  `chatgpt-router/codex/gpt-6.1-sol`, `chatgpt-router/codex/gpt-6-astra`,
+  `chatgpt-router/codex/gpt-6-sol`, `chatgpt-router/codex/gpt-6-luna`,
+  `chatgpt-router/codex/gpt-5.6-luna`.
+- Контекст: 6.2-sol, 6.1-sol и 6.1-terra — 500k, остальные шесть — 272k; output 32768.
+  Effort у всех low…max, по умолчанию у Astra и Terra — medium, у Sol и Luna — high.
+- Полная политика выбора моделей и effort — `docs/OPENAI-MODEL-ROUTING.md`.
 
 ## Gates (перед каждым коммитом)
 

@@ -196,6 +196,8 @@ fn live_404_does_not_evict_provider() {
         free_only: false,
         quota: None,
         error: Some("catalogue answered HTTP 404".to_string()),
+        measured_unix: 0,
+        generation: 0,
     };
     heterion_router_gateway::provider_sync::store_outcome(&db, &outcome);
     assert_eq!(
@@ -324,7 +326,13 @@ async fn manual_sync_updates_auto_without_restart() {
     }
     // The provider is outside the registry on purpose: only the measured
     // catalogue can put it into the plan.
-    observe(&db, "stand-sync", "conn-sync", 100, &[("sync-model", true)]);
+    observe(
+        &db,
+        "stand-sync",
+        "conn-sync",
+        heterion_router_gateway::provider_sync::unix_now() as i64,
+        &[("sync-model", true)],
+    );
 
     let state = Arc::new(CatalogState::new());
     let mut backends: HashMap<String, Arc<dyn ChatBackend>> = HashMap::new();

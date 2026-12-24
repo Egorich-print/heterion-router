@@ -17,6 +17,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="$HERE/../icons"
 MAC_MASTER="$HERE/icon.svg"
+# Up to 64 px the dither field turns into noise, so those sizes use the bare mark.
+SMALL_MASTER="$HERE/icon-small.svg"
 MARK_MASTER="$HERE/icon-mark.svg"
 
 die() {
@@ -33,13 +35,18 @@ need iconutil
 need magick
 
 [ -f "$MAC_MASTER" ] || die "missing master: $MAC_MASTER"
+[ -f "$SMALL_MASTER" ] || die "missing master: $SMALL_MASTER"
 [ -f "$MARK_MASTER" ] || die "missing master: $MARK_MASTER"
 
 mkdir -p "$OUT"
 
 # render <svg> <size> <destination>
 render() {
-	rsvg-convert -w "$2" -h "$2" "$1" -o "$3"
+	local src="$1"
+	if [ "$src" = "$MAC_MASTER" ] && [ "$2" -le 64 ]; then
+		src="$SMALL_MASTER"
+	fi
+	rsvg-convert -w "$2" -h "$2" "$src" -o "$3"
 }
 
 echo "== macOS assets (squircle plate) =="
@@ -67,9 +74,11 @@ render "$MAC_MASTER" 1024 "$ICONSET/icon_512x512@2x.png"
 iconutil -c icns "$ICONSET" -o "$OUT/icon.icns"
 
 echo "== ico (Windows, multi-resolution) =="
-magick "$OUT/icon.png" \
-	-define icon:auto-resize=256,128,64,48,32,16 \
-	"$OUT/icon.ico"
+# Each size is rendered from its own master; downscaling icon.png would bring the noise back.
+for size in 256 128 64 48 32 16; do
+	render "$MAC_MASTER" "$size" "$ICONSET_ROOT/ico-$size.png"
+done
+magick "$ICONSET_ROOT"/ico-{256,128,64,48,32,16}.png "$OUT/icon.ico"
 
 echo "== Windows assets (mark only, transparent) =="
 for size in 30 44 71 89 107 142 150 284 310; do

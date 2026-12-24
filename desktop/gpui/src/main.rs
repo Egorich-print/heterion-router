@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<()> {
 
     // Release builds carry their own gateway. Debug builds talk to the
     // gateway the operator already runs.
-    let _sidecar = match sidecar::spawn_if_owned() {
+    let mut sidecar = match sidecar::spawn_if_owned() {
         Ok(sidecar) => sidecar,
         Err(error) => {
             tracing::warn!(%error, "could not start the bundled gateway");
@@ -46,7 +46,17 @@ fn main() -> anyhow::Result<()> {
     let base = sidecar::target_base_url();
 
     Application::new().run(move |cx: &mut App| {
-        cx.set_global(api::Session::new(base.clone()));
+        let mut session = api::Session::new(base.clone());
+        // Never send a launchd restart from a bundled shell, even after a
+        // failed spawn. The registered job can be a different gateway.
+        session.bundled = sidecar::owns_gateway();
+        cx.set_global(session);
+        cx.on_app_quit(move |_| {
+            // Release the port before macOS reopens the bundle.
+            drop(sidecar.take());
+            std::future::ready(())
+        })
+        .detach();
 
         let bounds = app::default_bounds(cx);
         cx.open_window(

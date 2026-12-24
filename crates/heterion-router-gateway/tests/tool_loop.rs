@@ -43,14 +43,27 @@ fn body(pairs: usize, result_for: impl Fn(usize) -> String) -> Value {
 }
 
 async fn send(payload: Value) -> (StatusCode, Value) {
+    send_to(payload, "/v1/chat/completions").await
+}
+
+async fn send_to(payload: Value, uri: &str) -> (StatusCode, Value) {
+    send_mode(payload, uri, heterion_router_gateway::LoopMode::Apply).await
+}
+
+async fn send_mode(
+    payload: Value,
+    uri: &str,
+    mode: heterion_router_gateway::LoopMode,
+) -> (StatusCode, Value) {
     let db = Arc::new(Db::open_in_memory().unwrap());
     db.migrate().unwrap();
-    let app = build_router_with_state(AppState::with_db(Arc::new(EchoBackend), db));
+    let app =
+        build_router_with_state(AppState::with_db(Arc::new(EchoBackend), db).with_loop_mode(mode));
     let response = app
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/chat/completions")
+                .uri(uri)
                 .header("content-type", "application/json")
                 .body(Body::from(payload.to_string()))
                 .unwrap(),
@@ -86,4 +99,32 @@ async fn four_repeats_still_dispatch() {
 async fn different_results_are_not_a_loop() {
     let (status, body) = send(body(5, |index| format!("run {index} output"))).await;
     assert_eq!(status, StatusCode::OK, "got {body}");
+}
+
+#[tokio::test]
+async fn native_loop_stops_before_streaming_or_completion() {
+    let mut input = vec![json!({"role":"user","content":"test"})];
+    for i in 0..5 {
+        input.push(json!({"type":"function_call","call_id":format!("c{i}"),"name":"lookup","arguments":"{}"}));
+        input
+            .push(json!({"type":"function_call_output","call_id":format!("c{i}"),"output":"same"}));
+    }
+    for stream in [false, true] {
+        let (status, error) = send_to(
+            json!({"model":"echo", "input":input,"stream":stream}),
+            "/v1/responses",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["error"]["code"], "tool_loop_detected");
+    }
+}
+
+#[tokio::test]
+async fn non_enforcing_modes_do_not_block() {
+    use heterion_router_gateway::LoopMode;
+    for mode in [LoopMode::Off, LoopMode::Observe] {
+        let (status, _) = send_mode(body(5, |_| "same".into()), "/v1/chat/completions", mode).await;
+        assert_eq!(status, StatusCode::OK);
+    }
 }

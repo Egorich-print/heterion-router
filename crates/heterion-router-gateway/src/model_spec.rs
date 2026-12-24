@@ -157,6 +157,51 @@ pub fn model_spec(model: &str) -> ModelSpec {
     }
 }
 
+/// Provider-aware spec.
+///
+/// The same slug behind two platforms is two different models: the Codex
+/// surface publishes windows the generic table does not know (measured by its
+/// own catalogue, 2026-12-11). Keeping this separate leaves the AgentRouter
+/// windows (for the same slugs) untouched.
+pub fn model_spec_for(provider: &str, model: &str) -> ModelSpec {
+    if provider.eq_ignore_ascii_case("codex") {
+        return codex_model_spec(model);
+    }
+    model_spec(model)
+}
+
+/// Windows the Codex catalogue reported for the ChatGPT surface.
+fn codex_model_spec(model: &str) -> ModelSpec {
+    let lower = model.to_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    let (context_window, tier) = if bare == "gpt-6.3-astra" {
+        // 699,698 input tokens accepted on 2026-12-13; not a measured maximum.
+        (700_000, ModelTier::FrontierReasoning)
+    } else if bare.starts_with("gpt-6.2-sol")
+        || bare.starts_with("gpt-6.1-sol")
+        || bare.starts_with("gpt-6.1-terra")
+    {
+        (500_000, ModelTier::FrontierReasoning)
+    } else if bare.starts_with("gpt-6.2-astra")
+        || bare.starts_with("gpt-6-astra")
+        || bare.starts_with("gpt-6-sol")
+        || bare.starts_with("gpt-6-luna")
+        || bare.starts_with("gpt-5.6-luna")
+    {
+        (272_000, ModelTier::FrontierReasoning)
+    } else {
+        // A slug the Codex catalogue did not name: keep the generic table's
+        // answer rather than inventing a window.
+        return model_spec(model);
+    };
+    ModelSpec {
+        context_window,
+        supports_vision: false,
+        tool_support: ToolSupport::Native,
+        tier,
+    }
+}
+
 /// Checks whether a provider or model emits unstructured XML pseudo-tools (`<tool_call>`)
 /// instead of standard OpenAI structured `tool_calls`.
 ///
@@ -172,6 +217,47 @@ pub fn is_pseudo_tool_model(provider: &str, model: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Codex surface publishes its own windows (discovery 2026-12-11);
+    /// the generic table must not decide them, and the same slug on another
+    /// platform keeps its own window.
+    #[test]
+    fn codex_windows_follow_the_platforms_own_catalogue() {
+        let registry = heterion_router_providers::ProviderRegistry::load();
+        assert!(
+            registry
+                .get("codex")
+                .unwrap()
+                .models
+                .iter()
+                .any(|m| m.id == "gpt-6.3-astra")
+        );
+        assert_eq!(
+            model_spec_for("codex", "gpt-6.3-astra").context_window,
+            700_000
+        );
+        assert_eq!(
+            model_spec_for("codex", "gpt-6.2-sol").context_window,
+            500_000
+        );
+        assert_eq!(
+            model_spec_for("codex", "gpt-6.2-astra").context_window,
+            272_000
+        );
+        assert_eq!(
+            model_spec_for("codex", "gpt-6-astra").context_window,
+            272_000
+        );
+        assert_eq!(
+            model_spec_for("codex", "gpt-6.1-terra").context_window,
+            500_000
+        );
+        assert_eq!(
+            model_spec_for("agentrouter", "gpt-6-astra").context_window,
+            512_000,
+            "the AgentRouter window must stay untouched"
+        );
+    }
 
     /// Classifier-level check: which providers/models emit unstructured XML
     /// pseudo-tools instead of native `tool_calls`.

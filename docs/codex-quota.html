@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>Codex quota — Heterion Router</title>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --border: #1c2430; --line: #2a3341;
+    --text: #e6edf3; --muted: #8b98a9; --accent: #4f8cff;
+    --ok: #3fb950; --warn: #d29922; --bad: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 32px clamp(16px, 4vw, 48px) 48px; background: var(--bg);
+         color: var(--text); font: 14px/1.5 -apple-system, "SF Pro Text", system-ui, sans-serif; }
+  h1 { margin: 0 0 4px; font-size: 22px; font-weight: 650; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 24px; font-size: 13px; }
+  .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+             gap: 12px; margin-bottom: 24px; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+          padding: 14px 16px; display: flex; flex-direction: column; gap: 2px; }
+  .stat span { font-size: 20px; font-weight: 650; }
+  .stat small { color: var(--muted); font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+          padding: 16px 18px; }
+  .card header { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+  .card h2 { margin: 0; font-size: 15px; font-weight: 600; flex: 1; }
+  .badge { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+           padding: 2px 7px; border-radius: 999px; border: 1px solid transparent; }
+  .badge.ok { color: var(--ok); background: rgba(63,185,80,.12); }
+  .badge.warn { color: var(--warn); background: rgba(210,153,34,.14); }
+  .badge.bad { color: var(--bad); background: rgba(248,81,73,.14); }
+  .badge.muted { color: var(--muted); background: rgba(139,152,169,.12); }
+  .row { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+  .label { width: 52px; color: var(--muted); font-size: 12px; }
+  .bar { flex: 1; height: 8px; background: var(--line); border-radius: 999px; overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 999px; }
+  .bar i.ok { background: var(--ok); } .bar i.warn { background: var(--warn); }
+  .bar i.bad { background: var(--bad); } .bar i.muted { background: var(--muted); }
+  .value { width: 44px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .value.ok { color: var(--ok); } .value.warn { color: var(--warn); }
+  .value.bad { color: var(--bad); } .value.muted { color: var(--muted); }
+  .note { margin: 4px 0 2px 62px; color: var(--muted); font-size: 12px; }
+  footer { margin-top: 28px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+  code { background: var(--card); border: 1px solid var(--border); border-radius: 6px;
+         padding: 1px 6px; color: var(--text); font: 12px/1.5 "SF Mono", Menlo, monospace; }
+</style>
+</head>
+<body>
+<h1>Квота Codex-аккаунтов</h1>
+<p class="sub">Снимок на 12.12.2026 01:23:18 · остаток считается как 100 − использовано; источник — chatgpt.com/backend-api/wham/usage</p>
+<section class="summary"><div class="stat"><span>10</span><small>аккаунтов</small></div><div class="stat"><span>5</span><small>доступны сейчас</small></div><div class="stat"><span>397%</span><small>остаток 5-часовых окон</small></div><div class="stat"><span>782%</span><small>остаток недельных окон</small></div><div class="stat"><span>12.12 01:51 (через 28 мин)</span><small>ближайший сброс 5 ч</small></div></section>
+<main class="grid">
+<article class="card"><header><h2>chatgpt-1</h2><span class="badge bad">PLUS</span><span class="badge warn">soft-stop</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="bad" style="width:0%"></i></div><span class="value bad">0%</span></div><p class="note">сброс 12.12 02:12 (через 49 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:54%"></i></div><span class="value ok">54%</span></div><p class="note">сброс 17.12 16:12 (через 5 д 14 ч)</p></article>
+<article class="card"><header><h2>chatgpt-10</h2><span class="badge ok">PLUS</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="ok" style="width:100%"></i></div><span class="value ok">100%</span></div><p class="note">сброс 12.12 06:23 (через 4 ч 59 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:100%"></i></div><span class="value ok">100%</span></div><p class="note">сброс 18.12 16:32 (через 6 д 15 ч)</p></article>
+<article class="card"><header><h2>chatgpt-2</h2><span class="badge bad">PLUS</span><span class="badge warn">soft-stop</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="bad" style="width:1%"></i></div><span class="value bad">1%</span></div><p class="note">сброс 12.12 02:18 (через 55 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:54%"></i></div><span class="value ok">54%</span></div><p class="note">сброс 17.12 16:13 (через 5 д 14 ч)</p></article>
+<article class="card"><header><h2>chatgpt-3</h2><span class="badge bad">PLUS</span><span class="badge bad">лимит</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="bad" style="width:0%"></i></div><span class="value bad">0%</span></div><p class="note">сброс 12.12 04:37 (через 3 ч 14 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:53%"></i></div><span class="value ok">53%</span></div><p class="note">сброс 17.12 16:13 (через 5 д 14 ч)</p></article>
+<article class="card"><header><h2>chatgpt-4</h2><span class="badge bad">PLUS</span><span class="badge bad">лимит</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="bad" style="width:0%"></i></div><span class="value bad">0%</span></div><p class="note">сброс 12.12 02:25 (через 1 ч 02 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:54%"></i></div><span class="value ok">54%</span></div><p class="note">сброс 17.12 21:00 (через 5 д 19 ч)</p></article>
+<article class="card"><header><h2>chatgpt-5</h2><span class="badge bad">PLUS</span><span class="badge bad">лимит</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="bad" style="width:0%"></i></div><span class="value bad">0%</span></div><p class="note">сброс 12.12 01:51 (через 28 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:83%"></i></div><span class="value ok">83%</span></div><p class="note">сброс 17.12 20:53 (через 5 д 19 ч)</p></article>
+<article class="card"><header><h2>chatgpt-6</h2><span class="badge ok">PLUS</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="ok" style="width:100%"></i></div><span class="value ok">100%</span></div><p class="note">сброс 12.12 06:23 (через 4 ч 59 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:100%"></i></div><span class="value ok">100%</span></div><p class="note">сброс 18.12 16:35 (через 6 д 15 ч)</p></article>
+<article class="card"><header><h2>chatgpt-7</h2><span class="badge ok">PLUS</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="ok" style="width:100%"></i></div><span class="value ok">100%</span></div><p class="note">сброс 12.12 06:23 (через 4 ч 59 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:100%"></i></div><span class="value ok">100%</span></div><p class="note">сброс 18.12 16:30 (через 6 д 15 ч)</p></article>
+<article class="card"><header><h2>chatgpt-8</h2><span class="badge warn">PLUS</span><span class="badge warn">soft-stop</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="warn" style="width:4%"></i></div><span class="value warn">4%</span></div><p class="note">сброс 12.12 06:02 (через 4 ч 39 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:85%"></i></div><span class="value ok">85%</span></div><p class="note">сброс 18.12 16:33 (через 6 д 15 ч)</p></article>
+<article class="card"><header><h2>chatgpt-9</h2><span class="badge ok">PLUS</span></header><div class="row"><span class="label">5 ч</span><div class="bar"><i class="ok" style="width:92%"></i></div><span class="value ok">92%</span></div><p class="note">сброс 12.12 06:18 (через 4 ч 55 мин)</p><div class="row"><span class="label">неделя</span><div class="bar"><i class="ok" style="width:99%"></i></div><span class="value ok">99%</span></div><p class="note">сброс 18.12 16:30 (через 6 д 15 ч)</p></article>
+</main>
+<footer>
+  Обновить: <code>python3 scripts/ops/codex_quota.py</code> ·
+  следить в цикле: <code>python3 scripts/ops/codex_quota.py --watch 300</code><br>
+  Роутер ставит аккаунт на паузу при 95 % пятичасового окна, поэтому «soft-stop» — это его собственный предохранитель, а не отказ OpenAI.
+</footer>
+</body>
+</html>

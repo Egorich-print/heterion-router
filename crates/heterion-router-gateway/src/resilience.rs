@@ -216,6 +216,35 @@ impl ProviderCooldownSet {
     pub fn is_in_cooldown_at(&self, provider: &str, model: Option<&str>, now: Instant) -> bool {
         let guard = self.cooldowns.read().unwrap_or_else(|p| p.into_inner());
 
+        Self::cooling(&guard, provider, model, now)
+    }
+
+    /// Check the admitted rows under one read lock, released before the breaker pass.
+    pub(crate) fn apply_cooldowns<'a>(
+        &self,
+        rows: impl Iterator<Item = (&'a str, &'a str, &'a mut f64)>,
+        now: Instant,
+    ) {
+        let guard = self.cooldowns.read().unwrap_or_else(|p| p.into_inner());
+        if guard.is_empty() {
+            return;
+        }
+        for (provider, model, availability) in rows {
+            if Self::cooling(&guard, provider, Some(model), now) {
+                *availability = 0.0;
+            }
+        }
+    }
+
+    fn cooling(
+        guard: &HashMap<CooldownKey, CooldownEntry>,
+        provider: &str,
+        model: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        if guard.is_empty() {
+            return false;
+        }
         // Check provider-wide cooldown
         if let Some(entry) = guard.get(&CooldownKey::Provider(provider.to_string()))
             && now < entry.until

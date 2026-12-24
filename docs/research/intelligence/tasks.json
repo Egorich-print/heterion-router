@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "tasks": {
+    "mechanical": {
+      "scores": {
+        "general": 0
+      },
+      "reasoning": false,
+      "tools": false,
+      "vision": false,
+      "primary_dimension": "general"
+    },
+    "io": {
+      "scores": {
+        "general": 20
+      },
+      "reasoning": false,
+      "tools": true,
+      "vision": false,
+      "primary_dimension": "general"
+    },
+    "edit": {
+      "scores": {
+        "coding": 25
+      },
+      "reasoning": false,
+      "tools": true,
+      "vision": false,
+      "primary_dimension": "coding"
+    },
+    "test": {
+      "scores": {
+        "coding": 30,
+        "agentic": 25
+      },
+      "reasoning": false,
+      "tools": true,
+      "vision": false,
+      "primary_dimension": "coding"
+    },
+    "debug": {
+      "scores": {
+        "coding": 45,
+        "agentic": 40
+      },
+      "reasoning": true,
+      "tools": true,
+      "vision": false,
+      "primary_dimension": "coding"
+    },
+    "design": {
+      "scores": {
+        "general": 55
+      },
+      "reasoning": true,
+      "tools": false,
+      "vision": false,
+      "primary_dimension": "general"
+    },
+    "review": {
+      "scores": {
+        "general": 45
+      },
+      "reasoning": true,
+      "tools": false,
+      "vision": false,
+      "primary_dimension": "general"
+    },
+    "vision": {
+      "scores": {
+        "general": 20
+      },
+      "reasoning": false,
+      "tools": false,
+      "vision": true,
+      "primary_dimension": "general"
+    },
+    "general": {
+      "scores": {},
+      "reasoning": false,
+      "tools": false,
+      "vision": false,
+      "primary_dimension": null
+    }
+  }
+}

@@ -97,7 +97,7 @@ pub enum Converted {
     Emit(Value),
     /// The event carries nothing for an OpenAI client.
     Ignore,
-    /// The upstream failed; carries the human-readable message.
+    /// The upstream failed; carries only a generic message and safe metadata.
     Fail(String),
 }
 
@@ -332,7 +332,7 @@ pub fn convert_event(state: &mut ResponsesState, event_type: &str, data: &Value)
         }
         "response.failed" | "error" => {
             state.finish_sent = true;
-            Converted::Fail(error_message(data))
+            Converted::Fail(safe_error_summary(data))
         }
         // response.created / in_progress, output_item.*, content_part.* and
         // anything else carry nothing for a Chat client on their own.
@@ -471,13 +471,63 @@ fn extract_usage(data: &Value) -> Option<TranslatedUsage> {
     })
 }
 
-fn error_message(data: &Value) -> String {
-    data.get("error")
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .or_else(|| data.get("message").and_then(Value::as_str))
-        .unwrap_or("upstream error")
-        .to_string()
+fn safe_error_summary(data: &Value) -> String {
+    // The local decoder emits this fixed error frame on oversized events.
+    const DECODER_LIMIT: &str = "upstream sse event exceeded the decoder limit";
+    if data.pointer("/error/message").and_then(Value::as_str) == Some(DECODER_LIMIT)
+        && data.pointer("/error/code").is_none()
+    {
+        return DECODER_LIMIT.to_owned();
+    }
+    let response = data.get("response");
+    let fields = [
+        data.pointer("/response/error"),
+        data.get("error"),
+        Some(data),
+        response,
+    ];
+    let code = fields
+        .iter()
+        .flatten()
+        .find_map(|value| value.get("code").and_then(Value::as_str))
+        .filter(|code| {
+            matches!(
+                *code,
+                "context_length_exceeded"
+                    | "invalid_request_error"
+                    | "invalid_request_message_order"
+                    | "rate_limit_exceeded"
+                    | "server_error"
+            )
+        });
+    let status = fields.iter().flatten().find_map(|value| {
+        let status = value.get("status")?;
+        let number = status.as_u64().or_else(|| {
+            let text = status.as_str()?;
+            if text.len() == 3 && text.bytes().all(|byte| byte.is_ascii_digit()) {
+                text.parse().ok()
+            } else {
+                None
+            }
+        });
+        number.filter(|n| (400..=599).contains(n))
+    });
+
+    let mut summary = String::from("upstream error");
+    if let Some(code) = code {
+        summary.push_str(" code=");
+        summary.push_str(code);
+    }
+    if let Some(status) = status {
+        summary.push_str(&format!(" status={status}"));
+    } else if fields
+        .iter()
+        .flatten()
+        .any(|value| value["status"] == "failed")
+    {
+        summary.push_str(" status=failed");
+    }
+    summary
 }
 
 #[cfg(test)]
@@ -543,16 +593,38 @@ mod tests {
     }
 
     #[test]
-    fn failed_event_reports_message() {
+    fn failed_event_never_reports_raw_message() {
         let mut state = state();
         assert_eq!(
             convert_event(
                 &mut state,
                 "response.failed",
-                &json!({"error": {"message": "boom"}}),
+                &json!({"error": {"message": "context_length_exceeded", "code": "unknown", "status": 200}}),
             ),
-            Converted::Fail("boom".to_string())
+            Converted::Fail("upstream error".to_string())
         );
+    }
+
+    #[test]
+    fn failed_event_keeps_allowlisted_metadata() {
+        let mut state = state();
+        for (event, data, expected) in [
+            (
+                "error",
+                json!({"error": {"code": "invalid_request_message_order", "status": "400"}}),
+                "upstream error code=invalid_request_message_order status=400",
+            ),
+            (
+                "response.failed",
+                json!({"response": {"status": "failed", "error": {"code": "context_length_exceeded"}}}),
+                "upstream error code=context_length_exceeded status=failed",
+            ),
+        ] {
+            assert_eq!(
+                convert_event(&mut state, event, &data),
+                Converted::Fail(expected.to_string())
+            );
+        }
     }
 
     /// The upstream stopped on the token cap and said so with
@@ -583,5 +655,60 @@ mod tests {
             }
             other => panic!("expected a terminal chunk, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod w0_sse_tests {
+    use super::{Converted, ResponsesState, convert_event};
+    use serde_json::{Value, json};
+
+    const CODE: &str = "context_length_exceeded";
+
+    fn w0_assert_failure_code(state: &mut ResponsesState, event: &str, data: &Value) {
+        let Converted::Fail(error) = convert_event(state, event, data) else {
+            panic!("{event} must be a stream failure");
+        };
+        assert!(
+            error
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|token| token == CODE),
+            "{event} lost the safe upstream code {CODE}"
+        );
+    }
+
+    #[test]
+    fn w0_error_keeps_safe_code_before_first_delta() {
+        let mut state = ResponsesState::new("chatcmpl-w0".into(), 0, "w0".into());
+        assert!(!state.role_sent);
+        w0_assert_failure_code(
+            &mut state,
+            "error",
+            &json!({"type": "error", "code": CODE, "message": "Request rejected"}),
+        );
+    }
+
+    #[test]
+    fn w0_response_failed_keeps_nested_safe_code_after_first_delta() {
+        let mut state = ResponsesState::new("chatcmpl-w0".into(), 0, "w0".into());
+        assert!(matches!(
+            convert_event(
+                &mut state,
+                "response.output_text.delta",
+                &json!({"delta": "x"})
+            ),
+            Converted::Emit(_)
+        ));
+        w0_assert_failure_code(
+            &mut state,
+            "response.failed",
+            &json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {"code": CODE, "message": "Request rejected"}
+                }
+            }),
+        );
     }
 }

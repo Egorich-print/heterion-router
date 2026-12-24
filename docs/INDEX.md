@@ -1,9 +1,11 @@
 # Карта документации — heterion-router
 
-> Обновлено: 2026-12-11. Сгенерировано `Tools/project-scaffold.py`.
+> Обновлено: 2026-12-17. Сгенерировано `Tools/project-scaffold.py`.
 > Правило: новый документ появляется здесь в тот же день.
 
 ## Вход в проект
+
+**План 17.12:** [Heterion Auto — FULL, M1–M10](PLAN-2026-12-AUTO-INTELLIGENCE.md) · [Протокол P0–P2](../.minimax/evals/auto-intelligence-full.md)
 
 | Документ | Заголовок | Размер | Когда читать |
 |---|---|---|---|

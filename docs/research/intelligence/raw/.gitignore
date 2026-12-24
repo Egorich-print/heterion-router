@@ -1,0 +1,4 @@
+# Raw captures stay local: they are audit material, not repo content.
+# The sha256 of each capture is recorded in the snapshot row (raw_ref/raw_sha256).
+*
+!.gitignore
