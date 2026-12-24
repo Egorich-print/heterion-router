@@ -271,6 +271,105 @@ fn mix_request(class: &str, tools: bool) -> (ChatCompletionRequest, String) {
     (request, token)
 }
 
+#[test]
+fn resolve_auto_class_suffix_obeys_thresholds_and_client_hints() {
+    let (router, _) = build_router(0, true, CostScope::Free, false);
+    let db = router.db.as_ref().unwrap();
+    db.connection().execute_batch("UPDATE model_intelligence SET score = NULL; UPDATE model_intelligence SET score = CASE WHEN model_id = 'beam-free' AND dimension = 'general' THEN 25 WHEN model_id = 'beam-free' AND dimension = 'coding' THEN 24 WHEN model_id = 'big-pickle' AND dimension = 'general' THEN 24 WHEN model_id = 'big-pickle' AND dimension = 'coding' THEN 25 ELSE NULL END WHERE provider = 'opencode-free'").unwrap();
+    router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(db)));
+    let (mut req, _) = mix_request("general", false);
+    req.extra.remove(task_class::TASK_CLASS_FIELD);
+    let pick = |router: &RoutingBackend, req: &ChatCompletionRequest| {
+        router
+            .resolve(&req.model, req)
+            .unwrap()
+            .steps
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect::<Vec<_>>()
+    };
+    for (model, expected) in [
+        ("auto/general", "beam-free"),
+        ("auto/edit", "big-pickle"),
+        ("heterion-router/auto/edit", "big-pickle"),
+    ] {
+        req.model = model.into();
+        assert_eq!(pick(&router, &req), [expected], "{model}");
+    }
+    req.model = "auto/edit".into();
+    req.metadata = Some(json!({"task_class":"general"}));
+    task_class::stamp_task_class(&mut req, &Default::default());
+    assert_eq!(pick(&router, &req), ["beam-free"]);
+    req.model = "auto/general".into();
+    req.metadata = Some(json!({"task_class":"general"}));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(task_class::TASK_CLASS_HEADER, "edit".parse().unwrap());
+    task_class::stamp_task_class(&mut req, &headers);
+    assert_eq!(pick(&router, &req), ["big-pickle"]);
+    headers.insert(task_class::TASK_CLASS_HEADER, "invalid".parse().unwrap());
+    req.metadata = Some(json!({"task_class":"edit"}));
+    req.model = "auto/edit".into();
+    task_class::stamp_task_class(&mut req, &headers);
+    assert_eq!(pick(&router, &req), ["beam-free"]);
+    let evidence = Arc::new(AutoSelectionEvidence {
+        policies: Default::default(),
+        variants: |_, _, _| None,
+        profiles: Default::default(),
+    });
+    for mode in [
+        AutoSelectionMode::Shadow(Arc::clone(&evidence)),
+        AutoSelectionMode::Apply(Arc::clone(&evidence)),
+    ] {
+        let router = router.clone().with_auto_selection(mode);
+        assert_eq!(pick(&router, &req), ["beam-free"]);
+        req.extra.remove(task_class::TASK_CLASS_FIELD);
+        assert_eq!(pick(&router, &req), ["big-pickle"]);
+        req.extra
+            .insert(task_class::TASK_CLASS_FIELD.into(), json!("general"));
+    }
+}
+
+#[test]
+fn general_plan_requires_fresh_general_and_escalates_by_band() {
+    let (router, _) = build_router(0, true, CostScope::FreeAndSubscription, false);
+    let db = router.db.as_ref().unwrap();
+    db.connection().execute_batch("UPDATE model_intelligence SET score = CASE model_id WHEN 'beam-free' THEN 25 WHEN 'big-pickle' THEN 60 WHEN 'deepseek-v4.1-flash-free' THEN 24 ELSE NULL END WHERE provider = 'opencode-free' AND dimension = 'general'; UPDATE model_intelligence SET as_of = '2000-01-01' WHERE provider = 'opencode-free' AND model_id = 'flint-40b-free' AND dimension = 'general';").unwrap();
+    router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(db)));
+    let (request, _) = mix_request("general", false);
+    let rows = router.auto_plan_debug(&request);
+    let get = |model: &str| {
+        rows.iter()
+            .find(|r| r.provider == "opencode-free" && r.model == model)
+            .unwrap()
+    };
+    assert_eq!(
+        get("deepseek-v4.1-flash-free").excluded,
+        "below_intelligence_minimum"
+    );
+    assert_eq!(get("flint-40b-free").excluded, "stale_intelligence");
+    assert_eq!(get("hy4-flash-free").excluded, "unknown_intelligence");
+    assert_eq!(
+        get("beam-free").intelligence.as_ref().unwrap().band,
+        Some(3)
+    );
+    assert_eq!(
+        get("big-pickle").intelligence.as_ref().unwrap().band,
+        Some(6)
+    );
+    let promoted = RoutingBackend::escalate_rows(rows.clone(), 1);
+    assert_eq!(promoted[0].model, "big-pickle");
+    assert!(
+        promoted
+            .iter()
+            .any(|r| r.model == "beam-free" && r.excluded.is_empty())
+    );
+    db.connection()
+        .execute_batch("UPDATE model_intelligence SET score = NULL WHERE dimension = 'general'")
+        .unwrap();
+    router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(db)));
+    assert!(router.auto_plan(&request).steps.is_empty());
+}
+
 /// RED for the unjustified dominance defect: with intelligence routing on,
 /// scope free_and_subscription and the general class, the plan must still order
 /// free routes before subscription routes (ADR-038 1.1) and serve the free

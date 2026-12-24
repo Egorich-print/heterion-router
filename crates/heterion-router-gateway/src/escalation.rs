@@ -4,9 +4,8 @@
 //! a repeat of the same tool call, or tests failing after an edit raise
 //! the tier by one step (capped at MAX_STEP). Only results after the
 //! last user message count as fresh evidence, a successful test resets
-//! the failure state, and the head of a tool output — not its whole body —
-//! is judged for error markers: a marker deeper inside is usually file
-//! content the tool happened to read. Pure function, no IO.
+//! the failure state. Tool failures require structured evidence; test results
+//! must belong to a test command. Pure function, no IO.
 
 use heterion_router_core::chat::ChatMessage;
 use serde_json::Value;
@@ -18,43 +17,6 @@ pub const MAX_STEP: u32 = 2;
 /// any of `0`, `false`, `no`, `off` (case-insensitive, trimmed) disables
 /// it; every other value keeps the default-on behaviour.
 pub const ESCALATION_ENV: &str = "HETERION_ROUTER_AUTO_ESCALATION";
-
-/// How many characters at the head of a tool output are judged for error
-/// markers. A file read returns code; the word `error` may live anywhere
-/// inside it, but a real tool failure announces itself at the start.
-const ERROR_HEAD_CHARS: usize = 240;
-
-const ERROR_MARKERS: [&str; 9] = [
-    "error",
-    "failed",
-    "exception",
-    "traceback",
-    "panicked",
-    "not found",
-    "invalid",
-    "denied",
-    "timeout",
-];
-
-/// Strong markers that say a tool output is a test result. A bare
-/// `assertion` also appears in source code a file reader returns, so it
-/// counts only next to `failed`.
-const TEST_FAILURE_MARKERS: [&str; 7] = [
-    "test result: failed",
-    "build failed",
-    "compile error",
-    "tests failed",
-    "panicked at",
-    "error[",
-    "traceback",
-];
-
-const TEST_SUCCESS_MARKERS: [&str; 4] = [
-    "test result: ok",
-    "all tests passed",
-    "tests passed",
-    "0 failed",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Escalation {
@@ -85,48 +47,125 @@ pub fn enabled_from_env() -> bool {
     enabled_from_value(std::env::var(ESCALATION_ENV).ok().as_deref())
 }
 
-fn content_text(msg: &ChatMessage) -> String {
-    match &msg.content {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => String::new(),
+fn structured_result(msg: &ChatMessage) -> Option<Value> {
+    match msg.content.as_ref()? {
+        Value::Object(_) => msg.content.clone(),
+        Value::String(s) => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(Value::is_object),
+        _ => None,
     }
 }
 
-fn is_error_text(text: &str) -> bool {
-    // Only the head of the output counts: a marker deeper inside is
-    // usually the content of a file the tool read, not the tool's failure.
-    let head: String = text
-        .to_ascii_lowercase()
-        .chars()
-        .take(ERROR_HEAD_CHARS)
+fn tool_error(result: &Value) -> bool {
+    result
+        .get("exit_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+        || result.get("is_error").and_then(Value::as_bool) == Some(true)
+        || result
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| {
+                matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "error" | "failed" | "failure"
+                )
+            })
+}
+
+fn test_result(msg: &ChatMessage) -> Option<bool> {
+    let structured = structured_result(msg);
+    if let Some(code) = structured
+        .as_ref()
+        .and_then(|v| v.get("exit_code"))
+        .and_then(Value::as_i64)
+    {
+        return Some(code != 0);
+    }
+    let text = if let Some(v) = structured.as_ref() {
+        v.get("stdout")
+            .or_else(|| v.get("output"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        msg.text()
+    };
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
         .collect();
-    ERROR_MARKERS.iter().any(|marker| head.contains(marker))
+    let counts: Vec<_> = words
+        .windows(2)
+        .filter_map(|pair| {
+            (pair[1] == "failed")
+                .then(|| pair[0].parse::<u64>().ok())
+                .flatten()
+        })
+        .collect();
+    (!counts.is_empty()).then(|| counts.iter().any(|&count| count != 0))
 }
 
-fn is_test_failure(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    TEST_FAILURE_MARKERS
+fn is_test_call(call: &Value) -> bool {
+    let Some(name) = call.pointer("/function/name").and_then(Value::as_str) else {
+        return false;
+    };
+    let args = call
+        .pointer("/function/arguments")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let command = serde_json::from_str::<Value>(args)
+        .ok()
+        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_else(|| args.to_owned());
+    let words: Vec<_> = command.split_whitespace().collect();
+    matches!(name, "bash" | "shell" | "exec" | "terminal" | "run_command")
+        && words.iter().enumerate().any(|(i, word)| {
+            let rest = &words[i + 1..];
+            match *word {
+                "cargo" | "netac-cargo" => {
+                    let rest = if rest.first().is_some_and(|s| s.starts_with('+')) {
+                        &rest[1..]
+                    } else {
+                        rest
+                    };
+                    rest.first() == Some(&"test") || rest.starts_with(&["nextest", "run"])
+                }
+                "npm" | "pnpm" | "yarn" => {
+                    rest.first() == Some(&"test")
+                        || (rest.len() >= 3 && rest[0] == "--prefix" && rest[2] == "test")
+                }
+                "pytest" | "nextest" => true,
+                _ => false,
+            }
+        })
+}
+
+fn result_is_from_test(window: &[ChatMessage], index: usize) -> bool {
+    let id = window[index].tool_call_id.as_deref();
+    for msg in window[..index]
         .iter()
-        .any(|marker| lower.contains(marker))
-        || (lower.contains("assertion") && lower.contains("failed"))
-}
-
-fn is_test_success(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    TEST_SUCCESS_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-}
-
-/// A tool output that reads as a failure and is not a test result the
-/// success rule already accounts for.
-fn looks_like_tool_error(text: &str) -> bool {
-    !is_test_success(text) && is_error_text(text)
+        .rev()
+        .filter(|m| m.role == "assistant")
+    {
+        let Some(calls) = msg.tool_calls.as_ref().and_then(Value::as_array) else {
+            continue;
+        };
+        if let Some(id) = id {
+            if let Some(call) = calls
+                .iter()
+                .find(|call| call.get("id").and_then(Value::as_str) == Some(id))
+            {
+                return is_test_call(call);
+            }
+        } else {
+            // Without a result ID only the nearest, single ID-less call is safe.
+            return calls.len() == 1 && calls[0].get("id").is_none() && is_test_call(&calls[0]);
+        }
+    }
+    false
 }
 
 /// Identity of a tool call: function name + raw arguments.
@@ -159,11 +198,16 @@ pub fn detect(messages: &[ChatMessage]) -> Escalation {
     }
     let tool_outputs: Vec<&ChatMessage> = window.iter().filter(|m| m.role == "tool").collect();
 
-    // Rule 1: the last two tool outputs in the window are both errors.
+    // Rule 1: only object-valued content is treated as a structured status.
+    // ChatMessage has no separate status: JSON text may be a file, and even an
+    // object may be payload rather than an envelope. The transport must tag
+    // status separately to resolve that ambiguity; never infer it from strings.
     if tool_outputs.len() >= 2
-        && tool_outputs[tool_outputs.len() - 2..]
-            .iter()
-            .all(|m| looks_like_tool_error(&content_text(m)))
+        && tool_outputs[tool_outputs.len() - 2..].iter().all(|m| {
+            m.content
+                .as_ref()
+                .is_some_and(|v| v.is_object() && tool_error(v))
+        })
     {
         reasons.push("consecutive_tool_errors");
     }
@@ -175,7 +219,29 @@ pub fn detect(messages: &[ChatMessage]) -> Escalation {
         .filter(|m| m.role == "assistant")
         .take(2)
         .collect();
-    if assistants.len() == 2
+    // A completed successful retry is not evidence of a stuck test loop.
+    let last_retry_succeeded = window
+        .iter()
+        .rposition(|m| m.role == "assistant")
+        .is_some_and(|i| {
+            let Some(calls) = window[i].tool_calls.as_ref().and_then(Value::as_array) else {
+                return false;
+            };
+            let [call] = calls.as_slice() else {
+                return false;
+            };
+            if !is_test_call(call) {
+                return false;
+            }
+            let call_id = call.get("id").and_then(Value::as_str);
+            window[i + 1..]
+                .iter()
+                .rev()
+                .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == call_id)
+                .is_some_and(|m| test_result(m) == Some(false))
+        });
+    if !last_retry_succeeded
+        && assistants.len() == 2
         && let (Some(prev), Some(last)) =
             (tool_signature(assistants[0]), tool_signature(assistants[1]))
         && prev == last
@@ -187,16 +253,18 @@ pub fn detect(messages: &[ChatMessage]) -> Escalation {
     // after a failure resets the state; a failure that was fixed since
     // does not escalate. Counts only when an assistant turn in the same
     // window asked for tools.
-    let last_test = tool_outputs.iter().rev().find(|m| {
-        let text = content_text(m);
-        is_test_failure(&text) || is_test_success(&text)
-    });
-    if let Some(m) = last_test
-        && is_test_failure(&content_text(m))
-        && window
-            .iter()
-            .any(|m| m.role == "assistant" && m.tool_calls.is_some())
-    {
+    // A test result must be tied to the command that produced it.
+    let last_test = window
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == "tool")
+        .find_map(|(i, m)| {
+            result_is_from_test(window, i)
+                .then(|| test_result(m))
+                .flatten()
+        });
+    if last_test == Some(true) {
         reasons.push("tests_failing_after_edit");
     }
 
@@ -223,7 +291,7 @@ mod tests {
             content: Some(Value::String(text.into())),
             reasoning_content: None,
             tool_calls: None,
-            tool_call_id: Some("call_1".into()),
+            tool_call_id: None,
             name: None,
         }
     }
@@ -242,6 +310,230 @@ mod tests {
     }
 
     #[test]
+    fn regression_mismatched_id_never_uses_legacy_fallback() {
+        let mut output = tool("10 failed");
+        output.tool_call_id = Some("unmatched".into());
+        let history = [user("fix"), assistant_call("bash:cargo test"), output];
+        assert!(
+            !detect(&history)
+                .reasons
+                .contains(&"tests_failing_after_edit")
+        );
+    }
+
+    #[test]
+    fn regression_no_id_stops_at_ambiguous_nearest_call() {
+        let mut ambiguous = assistant_call("bash:cargo test");
+        ambiguous.tool_calls = Some(serde_json::json!([
+            {"function":{"name":"read", "arguments":"src/lib.rs"}},
+            {"function":{"name":"bash", "arguments":"cargo test"}}
+        ]));
+        let mut output = tool("10 failed");
+        output.tool_call_id = None;
+        let history = [
+            user("fix"),
+            assistant_call("bash:cargo test"),
+            ambiguous,
+            output,
+        ];
+        assert!(
+            !detect(&history)
+                .reasons
+                .contains(&"tests_failing_after_edit")
+        );
+    }
+
+    #[test]
+    fn regression_project_test_command_variants_use_exit_code() {
+        for command in [
+            "cargo +1.100.1 test --workspace",
+            "netac-cargo test --workspace",
+            "cargo nextest run",
+            "npm --prefix desktop/ui test",
+        ] {
+            let mut output = tool("");
+            output.tool_call_id = None;
+            output.content = Some(serde_json::json!({"exit_code": 1, "stdout": "0 failed"}));
+            let history = [
+                user("fix"),
+                assistant_call(&format!("bash:{command}")),
+                output,
+            ];
+            assert!(
+                detect(&history)
+                    .reasons
+                    .contains(&"tests_failing_after_edit"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn regression_json_file_content_is_not_a_structured_tool_error() {
+        let history = [
+            user("read files"),
+            assistant_call("read:first.json"),
+            tool(r#"{"status":"failed"}"#),
+            assistant_call("read:second.json"),
+            tool(r#"{"status":"failed"}"#),
+        ];
+        assert!(
+            !detect(&history)
+                .reasons
+                .contains(&"consecutive_tool_errors")
+        );
+
+        let mut failure = tool("");
+        failure.content = Some(serde_json::json!({"status":"failed"}));
+        let history = [
+            user("read files"),
+            assistant_call("read:first.json"),
+            failure.clone(),
+            assistant_call("read:second.json"),
+            failure,
+        ];
+        assert!(
+            detect(&history)
+                .reasons
+                .contains(&"consecutive_tool_errors")
+        );
+    }
+
+    #[test]
+    fn regression_structured_errors_only() {
+        let msgs = vec![tool("error: a source line"), tool("failed: another line")];
+        assert_eq!(detect(&msgs).step, 0);
+        let mut a = tool("");
+        a.content = Some(serde_json::json!({"status":"failed"}));
+        let mut b = tool("");
+        b.content = Some(serde_json::json!({"exit_code":1}));
+        assert!(detect(&[a, b]).reasons.contains(&"consecutive_tool_errors"));
+    }
+
+    #[test]
+    fn regression_test_results_require_test_call_and_numeric_count() {
+        let msgs = vec![
+            user("fix"),
+            assistant_call("bash:cargo test"),
+            tool("10 failed"),
+        ];
+        assert!(detect(&msgs).reasons.contains(&"tests_failing_after_edit"));
+        let msgs = vec![
+            user("read"),
+            assistant_call("read:src/lib.rs"),
+            tool("test result: FAILED. 10 failed"),
+        ];
+        assert_eq!(detect(&msgs).step, 0);
+    }
+
+    #[test]
+    fn regression_repeated_test_success_resets_without_hiding_errors() {
+        let mut failure = tool("");
+        failure.content = Some(serde_json::json!({"exit_code": 1}));
+        let mut success = tool("");
+        success.content = Some(serde_json::json!({"exit_code": 0}));
+        let mut history = vec![
+            user("fix"),
+            assistant_call("bash:cargo test"),
+            failure.clone(),
+            assistant_call("bash:cargo test"),
+        ];
+        assert!(detect(&history).reasons.contains(&"repeated_tool_call"));
+        history.push(success);
+        assert_eq!(detect(&history), Escalation::default());
+        *history.last_mut().unwrap() = failure;
+        let escalation = detect(&history);
+        assert!(escalation.reasons.contains(&"consecutive_tool_errors"));
+        assert!(escalation.reasons.contains(&"tests_failing_after_edit"));
+        assert!(escalation.reasons.contains(&"repeated_tool_call"));
+    }
+
+    #[test]
+    fn regression_successful_test_does_not_hide_later_tool_errors() {
+        let mut failure = tool("");
+        failure.content = Some(serde_json::json!({"exit_code": 1}));
+        let mut success = tool("");
+        success.tool_call_id = Some("test2".into());
+        success.content = Some(serde_json::json!({"exit_code": 0}));
+        let mut call = assistant_call("bash:cargo test");
+        call.tool_calls.as_mut().unwrap()[0]["id"] = Value::String("test2".into());
+        let mut other_error = failure.clone();
+        other_error.tool_call_id = Some("other".into());
+        let history = [
+            user("fix"),
+            assistant_call("bash:cargo test"),
+            failure,
+            call,
+            success,
+            other_error.clone(),
+            other_error,
+        ];
+        let escalation = detect(&history);
+        assert!(escalation.reasons.contains(&"consecutive_tool_errors"));
+        assert!(!escalation.reasons.contains(&"repeated_tool_call"));
+        assert!(!escalation.reasons.contains(&"tests_failing_after_edit"));
+    }
+
+    #[test]
+    fn regression_unrelated_success_does_not_clear_repeated_test_call() {
+        let mut output = tool("");
+        output.tool_call_id = Some("other".into());
+        output.content = Some(serde_json::json!({"exit_code": 0}));
+        let history = [
+            user("fix"),
+            assistant_call("bash:cargo test"),
+            tool("1 failed"),
+            assistant_call("bash:cargo test"),
+            output,
+        ];
+        assert!(detect(&history).reasons.contains(&"repeated_tool_call"));
+    }
+
+    #[test]
+    fn regression_test_exit_code_precedes_output_and_success_resets() {
+        let mut fail = tool("");
+        fail.content = Some(serde_json::json!({"exit_code": 1, "stdout": "0 failed"}));
+        let mut pass = tool("");
+        pass.content = Some(serde_json::json!({"exit_code": 0, "stdout": "10 failed"}));
+        let msgs = vec![user("fix"), assistant_call("bash:cargo test"), fail.clone()];
+        assert!(detect(&msgs).reasons.contains(&"tests_failing_after_edit"));
+        let msgs = vec![
+            user("fix"),
+            assistant_call("bash:cargo test"),
+            fail,
+            assistant_call("bash:cargo test"),
+            pass,
+        ];
+        assert!(!detect(&msgs).reasons.contains(&"tests_failing_after_edit"));
+    }
+
+    #[test]
+    fn regression_call_ids_and_numeric_success() {
+        let mut calls = assistant_call("bash:cargo test");
+        calls.tool_calls = Some(serde_json::json!([
+            {"id":"test", "function":{"name":"bash", "arguments":"cargo test"}},
+            {"id":"read", "function":{"name":"read", "arguments":"src/lib.rs"}}
+        ]));
+        let mut read = tool("10 failed");
+        read.tool_call_id = Some("read".into());
+        let mut failed = tool("10 failed");
+        failed.tool_call_id = Some("test".into());
+        let mut passed = tool("0 failed");
+        passed.tool_call_id = Some("test".into());
+        assert_eq!(detect(&[user("fix"), calls.clone(), read]).step, 0);
+        assert!(
+            detect(&[user("fix"), calls.clone(), failed.clone()])
+                .reasons
+                .contains(&"tests_failing_after_edit")
+        );
+        assert!(
+            !detect(&[user("fix"), calls, failed, passed])
+                .reasons
+                .contains(&"tests_failing_after_edit")
+        );
+    }
+
+    #[test]
     fn clean_history_does_not_escalate() {
         let msgs = vec![
             user("fix"),
@@ -253,7 +545,11 @@ mod tests {
 
     #[test]
     fn two_consecutive_tool_errors_escalate() {
-        let msgs = vec![tool("error: no such file"), tool("error: command failed")];
+        let mut a = tool("");
+        a.content = Some(serde_json::json!({"status": "error"}));
+        let mut b = tool("");
+        b.content = Some(serde_json::json!({"exit_code": 1}));
+        let msgs = vec![a, b];
         let esc = detect(&msgs);
         assert_eq!(esc.step, 1);
         assert!(esc.reasons.contains(&"consecutive_tool_errors"));
@@ -275,7 +571,7 @@ mod tests {
     fn test_failure_after_edit_escalates() {
         let msgs = vec![
             user("fix"),
-            assistant_call("edit:src/lib.rs"),
+            assistant_call("bash:cargo test"),
             tool("test result: FAILED. 3 passed; 1 failed"),
         ];
         let esc = detect(&msgs);

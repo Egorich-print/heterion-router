@@ -676,7 +676,47 @@ pub fn migrate(conn: &mut Connection) -> Result<Vec<String>> {
     ensure_usage_history_provenance_columns(conn)?;
     ensure_model_intelligence_schema(conn)?;
     ensure_model_availability_table(conn)?;
+    ensure_routing_decisions_table(conn)?;
     Ok(newly_applied)
+}
+
+/// Create the decision journal and add missing columns without disturbing old rows.
+fn ensure_routing_decisions_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS routing_decisions (
+        id TEXT PRIMARY KEY, request_id TEXT, task_type TEXT, combo_id TEXT,
+        provider_selected TEXT, model_selected TEXT, score REAL, factors_json TEXT,
+        fallbacks_triggered INTEGER, success INTEGER, latency_ms INTEGER, cost REAL,
+        source TEXT, created_at TEXT
+    );",
+    )?;
+    let mut statement = conn.prepare("PRAGMA table_info(routing_decisions)")?;
+    let present: HashSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (column, ddl) in [
+        ("id", "TEXT"),
+        ("request_id", "TEXT"),
+        ("task_type", "TEXT"),
+        ("combo_id", "TEXT"),
+        ("provider_selected", "TEXT"),
+        ("model_selected", "TEXT"),
+        ("score", "REAL"),
+        ("factors_json", "TEXT"),
+        ("fallbacks_triggered", "INTEGER"),
+        ("success", "INTEGER"),
+        ("latency_ms", "INTEGER"),
+        ("cost", "REAL"),
+        ("source", "TEXT"),
+        ("created_at", "TEXT"),
+    ] {
+        if !present.contains(column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE routing_decisions ADD COLUMN {column} {ddl}"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 /// Per-model availability and measured benchmark calibration.
@@ -706,6 +746,54 @@ fn ensure_model_availability_table(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db::Db;
+
+    fn insert_routing_decision(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO routing_decisions(id, request_id, task_type, combo_id, provider_selected, model_selected, score, factors_json, fallbacks_triggered, success, latency_ms, cost, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL, NULL, NULL, 'auto', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            rusqlite::params![id, "request", "edit", "auto", "provider", "model", "{}", 0],
+        ).unwrap();
+    }
+
+    #[test]
+    fn routing_decisions_accepts_gateway_insert() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        insert_routing_decision(&db.connection(), "new");
+        db.migrate().unwrap();
+        let count: i64 = db
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM routing_decisions WHERE id = 'new'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn routing_decisions_existing_rows_and_missing_columns_survive() {
+        let db = Db::open_in_memory().unwrap();
+        db.connection().execute_batch("CREATE TABLE routing_decisions (id TEXT PRIMARY KEY, task_type TEXT); INSERT INTO routing_decisions VALUES ('old', 'legacy');").unwrap();
+        db.migrate().unwrap();
+        insert_routing_decision(&db.connection(), "new");
+        db.migrate().unwrap();
+        let guard = db.connection();
+        let old: String = guard
+            .query_row(
+                "SELECT task_type FROM routing_decisions WHERE id = 'old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, "legacy");
+        let count: i64 = guard
+            .query_row("SELECT count(*) FROM routing_decisions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+    }
 
     #[test]
     fn fresh_db_applies_001_002_and_is_idempotent() {
@@ -739,8 +827,8 @@ mod tests {
             .unwrap();
         // 17 base tables + the three capability tables + the probe table +
         // the catalogue table + model_intelligence + task_demand + its
-        // requirement table + model_availability + the ledger.
-        assert_eq!(tables, 27);
+        // requirement table + model_availability + routing_decisions + the ledger.
+        assert_eq!(tables, 28);
     }
 
     /// The exact schema a database created before ADR-015 has: ledger says
