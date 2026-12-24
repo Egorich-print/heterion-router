@@ -8,8 +8,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use heterion_router_db::{Db, repos};
 use reqwest::header::HeaderMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// How long a reading stays fresh, in seconds.
@@ -39,57 +40,177 @@ impl Reading {
     /// A reading checked at t is fresh from t through t+659 and stale from
     /// t+660, matching the gateway's other freshness checks.
     pub fn fresh(&self, now: u64) -> bool {
-        now.saturating_sub(self.checked_at) < FRESH_TTL_SECS
+        now.checked_sub(self.checked_at)
+            .is_some_and(|age| age < FRESH_TTL_SECS)
+            && self.weekly_reset_at.is_none_or(|reset| reset > now)
+            && self.short_reset_at.is_none_or(|reset| reset > now)
     }
 }
 
-/// Thread-safe, cheaply cloneable cache of quota readings keyed by connection id.
-#[derive(Clone, Debug, Default)]
+const STORAGE_NAMESPACE: &str = "codex_account_quota";
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub(crate) struct Window {
+    pub(crate) remaining_pct: f64,
+    pub(crate) reset_at: Option<u64>,
+    pub(crate) checked_at: u64,
+}
+
+impl Window {
+    pub(crate) fn fresh(self, now: u64) -> bool {
+        now.checked_sub(self.checked_at)
+            .is_some_and(|age| age < FRESH_TTL_SECS)
+            && self.reset_at.is_none_or(|reset| reset > now)
+    }
+
+    fn blocks(self, now: u64, reserve: f64) -> bool {
+        self.remaining_pct <= reserve
+            && (self.fresh(now)
+                || (self.checked_at <= now && self.reset_at.is_some_and(|reset| reset > now)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub(crate) struct Windows {
+    pub(crate) weekly: Option<Window>,
+    pub(crate) short: Option<Window>,
+}
+
+impl Windows {
+    fn from_reading(reading: Reading) -> Self {
+        let window = |remaining_pct: Option<f64>, reset_at| {
+            remaining_pct
+                .filter(|pct| pct.is_finite())
+                .map(|remaining_pct| Window {
+                    remaining_pct,
+                    reset_at,
+                    checked_at: reading.checked_at,
+                })
+        };
+        Self {
+            weekly: window(reading.weekly_remaining_pct, reading.weekly_reset_at),
+            short: window(reading.short_remaining_pct, reading.short_reset_at),
+        }
+    }
+
+    pub(crate) fn reading(self) -> Reading {
+        Reading {
+            weekly_remaining_pct: self.weekly.map(|w| w.remaining_pct),
+            short_remaining_pct: self.short.map(|w| w.remaining_pct),
+            weekly_reset_at: self.weekly.and_then(|w| w.reset_at),
+            short_reset_at: self.short.and_then(|w| w.reset_at),
+            // Legacy consumers see a conservative timestamp for the pair.
+            checked_at: [self.weekly, self.short]
+                .into_iter()
+                .flatten()
+                .map(|w| w.checked_at)
+                .min()
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn blocks(self, now: u64, short_reserve: f64) -> bool {
+        self.weekly.is_some_and(|w| w.blocks(now, 0.0))
+            || self.short.is_some_and(|w| w.blocks(now, short_reserve))
+    }
+}
+
+/// Shared last successful quota measurements, optionally backed by the existing KV table.
+#[derive(Clone, Default)]
 pub struct QuotaCache {
-    entries: Arc<Mutex<HashMap<String, Reading>>>,
+    entries: Arc<Mutex<HashMap<String, Windows>>>,
+    db: Option<Arc<Db>>,
+}
+
+impl std::fmt::Debug for QuotaCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("QuotaCache").finish_non_exhaustive()
+    }
 }
 
 impl QuotaCache {
-    /// Store or replace the reading for id.
+    /// Restore the original measurement clocks, never the time the gateway started.
+    pub fn from_db(db: Arc<Db>) -> Self {
+        let entries = {
+            let guard = db.connection();
+            repos::list_connections(&guard)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| row.provider == "codex")
+                .filter_map(|row| {
+                    let value = repos::kv_get(&guard, STORAGE_NAMESPACE, &row.id).ok()??;
+                    let windows = serde_json::from_str(&value).ok()?;
+                    Some((row.id, windows))
+                })
+                .collect()
+        };
+        Self {
+            entries: Arc::new(Mutex::new(entries)),
+            db: Some(db),
+        }
+    }
+
+    /// Merge windows without overwriting a newer observation or re-dating an absent one.
     pub fn put(&self, id: &str, reading: Reading) {
+        self.merge(id, None, Windows::from_reading(reading));
+    }
+
+    /// Late polls cannot replace windows published while they were waiting on I/O,
+    /// even when the timestamps match. Independently updated windows can still merge.
+    pub(crate) fn put_if_unchanged(&self, id: &str, previous: Windows, reading: Reading) {
+        self.merge(id, Some(previous), Windows::from_reading(reading));
+    }
+
+    fn merge(&self, id: &str, previous: Option<Windows>, incoming: Windows) {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The watcher and response headers can publish in either order.
-        if entries
-            .get(id)
-            .is_some_and(|current| current.checked_at > reading.checked_at)
-        {
+        let mut current = entries.get(id).copied().unwrap_or_default();
+        let old = current;
+        let update = |slot: &mut Option<Window>, expected, new: Option<Window>| {
+            if let Some(new) = new
+                && previous.is_none_or(|_| *slot == expected)
+                && slot.is_none_or(|slot| slot.checked_at <= new.checked_at)
+            {
+                *slot = Some(new);
+            }
+        };
+        update(
+            &mut current.weekly,
+            previous.and_then(|w| w.weekly),
+            incoming.weekly,
+        );
+        update(
+            &mut current.short,
+            previous.and_then(|w| w.short),
+            incoming.short,
+        );
+        if old == current {
             return;
         }
-        entries.insert(id.to_owned(), reading);
-    }
-
-    /// A background poll must not replace a reading published while it was
-    /// waiting on I/O, even when both observations have the same timestamp.
-    pub(crate) fn put_if_unchanged(&self, id: &str, previous: Option<&Reading>, reading: Reading) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if entries.get(id) == previous
-            && previous.is_none_or(|old| old.checked_at <= reading.checked_at)
+        entries.insert(id.to_owned(), current);
+        // Serialize publication and persistence so two writers cannot leave an older
+        // value on disk. Readers must not take the DB lock before the cache lock.
+        if let Some(db) = &self.db
+            && let Ok(value) = serde_json::to_string(&current)
+            && let Err(error) = repos::kv_set(&db.connection(), STORAGE_NAMESPACE, id, &value)
         {
-            entries.insert(id.to_owned(), reading);
+            tracing::warn!(%error, "codex quota measurement was not persisted");
         }
     }
 
-    /// Return a copy of the stored reading for id, fresh or stale.
-    ///
-    /// Freshness is deliberately not filtered here: callers decide with
-    /// Reading::fresh, so a stale reading can still be reported as stale.
-    pub fn get(&self, id: &str) -> Option<Reading> {
-        let entries = self
-            .entries
+    pub(crate) fn windows(&self, id: &str) -> Option<Windows> {
+        self.entries
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.get(id).cloned()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .copied()
+    }
+
+    /// Return the last reading, including stale windows.
+    pub fn get(&self, id: &str) -> Option<Reading> {
+        self.windows(id).map(Windows::reading)
     }
 }
 
@@ -297,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_round_trip_overwrite_and_shared_clone() {
+    fn cache_round_trip_merge_and_shared_clone() {
         let cache = QuotaCache::default();
         assert_eq!(cache.get("conn-a"), None);
 
@@ -319,9 +440,80 @@ mod tests {
         assert_eq!(cache.get("conn-b"), Some(second.clone()));
 
         cache.put("conn-a", second.clone());
-        assert_eq!(shared.get("conn-a"), Some(second));
+        let merged = shared.get("conn-a").unwrap();
+        assert_eq!(merged.weekly_remaining_pct, second.weekly_remaining_pct);
+        assert_eq!(merged.short_remaining_pct, Some(50.0));
         assert_eq!(cache.get("missing"), None);
         assert!(format!("{cache:?}").starts_with("QuotaCache"));
+    }
+
+    #[test]
+    fn quota_rotation_keeps_last_successful_window_with_its_original_time() {
+        let cache = QuotaCache::default();
+        let mut reading = parse_headers(
+            &header_map(&[("x-codex-secondary-used-percent", "20")]),
+            NOW,
+        )
+        .unwrap();
+        cache.put("conn-a", reading.clone());
+        reading = parse_headers(
+            &header_map(&[("x-codex-primary-used-percent", "90")]),
+            NOW + 660,
+        )
+        .unwrap();
+        cache.put("conn-a", reading);
+        let last = cache.get("conn-a").unwrap();
+        assert_eq!(last.weekly_remaining_pct, Some(80.0));
+        assert_eq!(last.short_remaining_pct, Some(10.0));
+        assert!(!last.fresh(NOW + 660), "the older window cannot look fresh");
+    }
+
+    #[test]
+    fn quota_rotation_restores_window_timestamps_from_existing_kv_storage() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        db.connection()
+            .execute_batch(
+                "INSERT INTO provider_connections (id, provider, auth_type, is_active, created_at, updated_at)
+                 VALUES ('conn-a', 'codex', 'oauth', 1, datetime('now'), datetime('now'));",
+            )
+            .unwrap();
+        let cache = QuotaCache::from_db(db.clone());
+        cache.put(
+            "conn-a",
+            parse_headers(
+                &header_map(&[("x-codex-secondary-used-percent", "20")]),
+                NOW,
+            )
+            .unwrap(),
+        );
+        cache.put(
+            "conn-a",
+            parse_headers(
+                &header_map(&[
+                    ("x-codex-primary-used-percent", "96"),
+                    ("x-codex-primary-reset-at", "1700002000"),
+                ]),
+                NOW + 660,
+            )
+            .unwrap(),
+        );
+        drop(cache);
+
+        let restored = QuotaCache::from_db(db).windows("conn-a").unwrap();
+        let (weekly, short) = (restored.weekly.unwrap(), restored.short.unwrap());
+        assert_eq!((weekly.remaining_pct, weekly.checked_at), (80.0, NOW));
+        assert_eq!((short.remaining_pct, short.checked_at), (4.0, NOW + 660));
+        assert!(!weekly.fresh(NOW + 660));
+        assert!(short.fresh(NOW + 660));
+        assert!(
+            restored.blocks(NOW + 1320, 5.0),
+            "reserve lasts until reset, not TTL"
+        );
+        assert!(
+            !restored.blocks(NOW + 2000, 5.0),
+            "an elapsed window does not block"
+        );
     }
 
     #[test]
@@ -359,10 +551,7 @@ mod tests {
         assert!(reading.fresh(1_659));
         assert!(!reading.fresh(1_660));
         assert!(!reading.fresh(1_661));
-        assert!(
-            reading.fresh(999),
-            "a timestamp from slightly ahead is not expired"
-        );
+        assert!(!reading.fresh(999), "a future timestamp is not usable");
     }
 
     #[test]

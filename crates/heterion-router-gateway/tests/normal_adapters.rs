@@ -39,6 +39,7 @@ fn prepare_fixture_env() {
         "HETERION_ROUTER_CLOUDFLARE_ACCOUNT_ID",
         "HETERION_ROUTER_CODEX_REQUIRE_PROXY",
         "HETERION_ROUTER_CODEX_ORIGINATOR",
+        "HETERION_LOCAL_BASE_URL",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -100,13 +101,13 @@ fn upsert_connection(db: &Db, row: &repos::ConnectionRow) {
     repos::upsert_connection(&guard, row).unwrap();
 }
 
-fn seed_probe(db: &Db, provider: &str, reason: ProviderReason) {
+fn seed_probe(db: &Db, provider: &str, reason: ProviderReason, url: String) {
     let guard = db.connection();
     repos::upsert_provider_probe(
         &guard,
         &repos::ProviderProbeRow {
             provider: provider.to_string(),
-            url: "http://127.0.0.1:9/v1/chat/completions".to_string(),
+            url,
             status: Some(if reason == ProviderReason::Served {
                 200
             } else {
@@ -173,7 +174,18 @@ fn synthetic_db(registry: &ProviderRegistry) -> Db {
                 "g4f-pollinations" => ProviderReason::Unknown,
                 _ => ProviderReason::Served,
             };
-            seed_probe(&db, &entry.id, reason);
+            // Local admission binds the synthetic verdict to the registry chat URL.
+            let url = if entry.id == "heterion-local" {
+                probe_url(
+                    entry.format.as_deref(),
+                    entry.base_url.as_deref().unwrap(),
+                    None,
+                )
+                .expect("heterion-local has a probeable chat URL")
+            } else {
+                "http://127.0.0.1:9/v1/chat/completions".to_string()
+            };
+            seed_probe(&db, &entry.id, reason, url);
             continue;
         }
         match entry.id.as_str() {
@@ -561,6 +573,12 @@ async fn measure_target_on_stub(
                 1,
                 "target {provider} must make exactly one models GET"
             );
+            let mut expected_get = expected_get;
+            if target.format == "gemini" {
+                expected_get
+                    .query_pairs_mut()
+                    .append_pair("pageSize", "1000");
+            }
             assert_request_matches(gets[0], &expected_get, target, stub, "GET");
             if let Some(quota_url) = expected_quota.as_deref() {
                 let expected_post = reqwest::Url::parse(quota_url)

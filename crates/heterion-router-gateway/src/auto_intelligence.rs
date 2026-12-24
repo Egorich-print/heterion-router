@@ -217,6 +217,204 @@ pub fn rank_candidates(candidates: &[Candidate<'_>], request: Request<'_>) -> Ve
     ranked
 }
 
+/// W1 measurement identity. All fields are the actual, resolved values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VariantKey<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub version: &'a str,
+    pub effort: &'a str,
+    pub context_band: &'a str,
+    pub protocol: &'a str,
+}
+
+/// One exact W1 slice: never pool across variants, categories, suites or sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProfileKey<'a> {
+    pub variant: VariantKey<'a>,
+    pub category: &'a str,
+    pub suite: &'a str,
+    pub source: &'a str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BinaryEvidence {
+    pub successes: u32,
+    /// Valid pass/fail attempts only; quota and transport failures are not quality signals.
+    pub valid: u32,
+    pub distinct_tasks: u32,
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SkillWeight<'a> {
+    pub weight: f64,
+    pub suite: &'a str,
+    pub source: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct B1Policy<'a> {
+    /// One positive weight per required TaskDemand skill, summing to one.
+    pub weights: std::collections::BTreeMap<&'a str, SkillWeight<'a>>,
+    pub min_distinct_tasks: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AdmittedCandidate<'a> {
+    /// None when the actual variant cannot be established; do not infer it from an alias.
+    pub variant: Option<VariantKey<'a>>,
+    pub reserve: bool,
+    pub band: Option<usize>,
+    pub cost_class: CostClass,
+    pub request_cost: Option<f64>,
+    pub seconds_per_task: Option<f64>,
+    /// Binding already selected by B0, not a new sticky ticket.
+    pub sticky: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case", tag = "reason")]
+pub enum B1Reason {
+    Baseline,
+    InvalidWeights,
+    Sticky,
+    UnknownVariant,
+    MissingProfile,
+    StaleProfile,
+    InvalidEvidence,
+    InsufficientEvidence,
+    Scored { quality: f64 },
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct B1Ranking {
+    /// Permutation of indices into the input B0 order.
+    pub order: Vec<usize>,
+    /// Indexed by input candidate (not by output position).
+    pub reasons: Vec<B1Reason>,
+    /// Number of candidates with at least one peer eligible for a quality comparison.
+    pub comparable_candidates: usize,
+}
+
+fn quality_reason<'a>(
+    candidate: AdmittedCandidate<'a>,
+    policy: &B1Policy<'a>,
+    profiles: &std::collections::BTreeMap<ProfileKey<'a>, BinaryEvidence>,
+) -> B1Reason {
+    if candidate.sticky {
+        return B1Reason::Sticky;
+    }
+    let Some(variant) = candidate.variant.filter(|v| {
+        [
+            v.provider,
+            v.model,
+            v.version,
+            v.effort,
+            v.context_band,
+            v.protocol,
+        ]
+        .iter()
+        .all(|part| !part.trim().is_empty())
+    }) else {
+        return B1Reason::UnknownVariant;
+    };
+    let mut quality = 0.0;
+    // BTreeMap order defines both the sum and the first reported failing skill.
+    for (&category, skill) in &policy.weights {
+        let key = ProfileKey {
+            variant,
+            category,
+            suite: skill.suite,
+            source: skill.source,
+        };
+        let Some(ev) = profiles.get(&key) else {
+            return B1Reason::MissingProfile;
+        };
+        if ev.stale {
+            return B1Reason::StaleProfile;
+        }
+        if ev.successes > ev.valid || ev.distinct_tasks > ev.valid {
+            return B1Reason::InvalidEvidence;
+        }
+        if ev.distinct_tasks < policy.min_distinct_tasks.max(2) {
+            return B1Reason::InsufficientEvidence;
+        }
+        quality += skill.weight * (f64::from(ev.successes) + 1.0) / (f64::from(ev.valid) + 2.0);
+    }
+    B1Reason::Scored { quality }
+}
+
+fn same_b0_group(a: AdmittedCandidate<'_>, b: AdmittedCandidate<'_>) -> bool {
+    let same_metric = |a: Option<f64>, b| a == b && a.is_none_or(|v| v.is_finite() && v >= 0.0);
+    (a.reserve, a.band, a.cost_class) == (b.reserve, b.band, b.cost_class)
+        && (a.cost_class != CostClass::Metered || same_metric(a.request_cost, b.request_cost))
+        && same_metric(a.seconds_per_task, b.seconds_per_task)
+}
+
+/// Re-rank one pre-Plan snapshot in B0 order. The caller has already checked
+/// authorization, privacy, cost, compatibility and TaskDemand sufficiency.
+/// None selects B0 (e.g. low classification confidence or explicit user choice).
+/// Sticky and unusable evidence anchor B0 positions; only contiguous scored runs
+/// with the same protected B0 keys can move. Ties keep the B0 order.
+pub fn rank_candidates_b1<'a>(
+    candidates: &[AdmittedCandidate<'a>],
+    demand: &crate::task_class::TaskDemand,
+    policy: Option<&B1Policy<'a>>,
+    profiles: &std::collections::BTreeMap<ProfileKey<'a>, BinaryEvidence>,
+) -> B1Ranking {
+    let mut ranking = B1Ranking {
+        order: (0..candidates.len()).collect(),
+        reasons: vec![B1Reason::Baseline; candidates.len()],
+        comparable_candidates: 0,
+    };
+    let Some(policy) = policy else { return ranking };
+    let weights = &policy.weights;
+    if weights.is_empty()
+        || weights.len() != demand.scores.len()
+        || demand
+            .scores
+            .keys()
+            .any(|skill| !weights.contains_key(skill.as_str()))
+        || weights
+            .values()
+            .any(|skill| !skill.weight.is_finite() || !(0.0 < skill.weight && skill.weight <= 1.0))
+        || (weights.values().map(|skill| skill.weight).sum::<f64>() - 1.0).abs() > 1e-12
+    {
+        ranking.reasons.fill(B1Reason::InvalidWeights);
+        return ranking;
+    }
+    for (reason, &candidate) in ranking.reasons.iter_mut().zip(candidates) {
+        *reason = quality_reason(candidate, policy, profiles);
+    }
+    let quality = |index: usize| match ranking.reasons[index] {
+        B1Reason::Scored { quality } => Some(quality),
+        _ => None,
+    };
+    let mut start = 0;
+    while start < candidates.len() {
+        let mut end = start + 1;
+        if quality(start).is_some() {
+            while end < candidates.len()
+                && quality(end).is_some()
+                && same_b0_group(candidates[start], candidates[end])
+            {
+                end += 1;
+            }
+        }
+        if end - start > 1 {
+            ranking.comparable_candidates += end - start;
+            ranking.order[start..end].sort_by(|&a, &b| {
+                quality(b)
+                    .partial_cmp(&quality(a))
+                    .unwrap_or(Ordering::Equal)
+            });
+        }
+        start = end;
+    }
+    ranking
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +556,286 @@ mod tests {
         let mut req = r(TaskClass::Design, 55.0);
         req.sticky_id = Some("reserve");
         assert_eq!(rank_candidates(&cs, req), [1, 0]);
+    }
+
+    fn variant(model: &str) -> VariantKey<'_> {
+        VariantKey {
+            provider: "mock",
+            model,
+            version: "v1",
+            effort: "low",
+            context_band: "8k",
+            protocol: "chat",
+        }
+    }
+
+    fn admitted(model: &str) -> AdmittedCandidate<'_> {
+        AdmittedCandidate {
+            variant: Some(variant(model)),
+            reserve: false,
+            band: Some(2),
+            cost_class: CostClass::Metered,
+            request_cost: Some(0.01),
+            seconds_per_task: Some(1.0),
+            sticky: false,
+        }
+    }
+
+    fn b1_policy() -> B1Policy<'static> {
+        let weight = |weight| SkillWeight {
+            weight,
+            suite: "bench-v1",
+            source: "synthetic",
+        };
+        B1Policy {
+            weights: [("coding", weight(0.25)), ("general", weight(0.75))].into(),
+            min_distinct_tasks: 2,
+        }
+    }
+
+    fn b1_demand() -> crate::task_class::TaskDemand {
+        crate::task_class::TaskDemand {
+            primary_dimension: Some("general".into()),
+            scores: [("coding".into(), 25.0), ("general".into(), 30.0)].into(),
+            reasoning: true,
+            tools: false,
+            vision: false,
+        }
+    }
+
+    fn profile_key<'a>(model: &'a str, category: &'a str) -> ProfileKey<'a> {
+        ProfileKey {
+            variant: variant(model),
+            category,
+            suite: "bench-v1",
+            source: "synthetic",
+        }
+    }
+
+    fn evidence(successes: u32, valid: u32) -> BinaryEvidence {
+        BinaryEvidence {
+            successes,
+            valid,
+            distinct_tasks: valid,
+            stale: false,
+        }
+    }
+
+    fn b1_profiles() -> std::collections::BTreeMap<ProfileKey<'static>, BinaryEvidence> {
+        [
+            (profile_key("a", "general"), evidence(2, 2)),
+            (profile_key("a", "coding"), evidence(0, 8)),
+            (profile_key("b", "general"), evidence(7, 8)),
+            (profile_key("b", "coding"), evidence(0, 2)),
+        ]
+        .into()
+    }
+
+    #[test]
+    fn b1_weighted_smoothed_quality_precedes_general_priority() {
+        let rows = [admitted("a"), admitted("b")];
+        let profiles = b1_profiles();
+        let policy = b1_policy();
+        let demand = b1_demand();
+        let result = rank_candidates_b1(&rows, &demand, Some(&policy), &profiles);
+        assert_eq!(result.order, [1, 0]);
+        assert_eq!(result.comparable_candidates, 2);
+        for (reason, expected) in result.reasons.iter().zip([0.5875, 0.6625]) {
+            assert!(
+                matches!(reason, B1Reason::Scored { quality } if (quality - expected).abs() < 1e-12)
+            );
+        }
+        assert_eq!(
+            result,
+            rank_candidates_b1(&rows, &demand, Some(&policy), &profiles)
+        );
+        assert_eq!(
+            rank_candidates_b1(
+                &rows,
+                &demand,
+                Some(&policy),
+                &std::collections::BTreeMap::new()
+            )
+            .order,
+            [0, 1]
+        );
+    }
+
+    #[test]
+    fn b1_requires_exact_variant_and_slice_for_every_skill() {
+        let rows = [admitted("a"), admitted("b")];
+        let key = profile_key("b", "coding");
+        let v = key.variant;
+        for mismatch in [
+            ProfileKey {
+                variant: VariantKey {
+                    provider: "other",
+                    ..v
+                },
+                ..key
+            },
+            ProfileKey {
+                variant: VariantKey {
+                    model: "other",
+                    ..v
+                },
+                ..key
+            },
+            ProfileKey {
+                variant: VariantKey { version: "v2", ..v },
+                ..key
+            },
+            ProfileKey {
+                variant: VariantKey {
+                    effort: "high",
+                    ..v
+                },
+                ..key
+            },
+            ProfileKey {
+                variant: VariantKey {
+                    context_band: "32k",
+                    ..v
+                },
+                ..key
+            },
+            ProfileKey {
+                variant: VariantKey {
+                    protocol: "responses",
+                    ..v
+                },
+                ..key
+            },
+            ProfileKey {
+                category: "agentic",
+                ..key
+            },
+            ProfileKey {
+                suite: "bench-v2",
+                ..key
+            },
+            ProfileKey {
+                source: "w1-measured",
+                ..key
+            },
+        ] {
+            let mut profiles = b1_profiles();
+            profiles.remove(&key);
+            profiles.insert(mismatch, evidence(50, 50));
+            let result = rank_candidates_b1(&rows, &b1_demand(), Some(&b1_policy()), &profiles);
+            assert_eq!(result.order, [0, 1], "{mismatch:?}");
+            assert_eq!(result.reasons[1], B1Reason::MissingProfile, "{mismatch:?}");
+            assert_eq!(result.comparable_candidates, 0);
+        }
+    }
+
+    #[test]
+    fn b1_preserves_protected_keys_and_sticky() {
+        let a = admitted("a");
+        let b = admitted("b");
+        let profiles = b1_profiles();
+        let policy = b1_policy();
+        let demand = b1_demand();
+        for protected in [
+            AdmittedCandidate { reserve: true, ..b },
+            AdmittedCandidate { band: Some(3), ..b },
+            AdmittedCandidate {
+                cost_class: CostClass::Unknown,
+                ..b
+            },
+            AdmittedCandidate {
+                request_cost: Some(0.02),
+                ..b
+            },
+            AdmittedCandidate {
+                seconds_per_task: Some(2.0),
+                ..b
+            },
+        ] {
+            let result = rank_candidates_b1(&[a, protected], &demand, Some(&policy), &profiles);
+            assert_eq!(result.order, [0, 1]);
+            assert_eq!(result.comparable_candidates, 0);
+        }
+        let sticky = AdmittedCandidate { sticky: true, ..a };
+        let result = rank_candidates_b1(&[sticky, b], &demand, Some(&policy), &profiles);
+        assert_eq!(result.order, [0, 1]);
+        assert_eq!(result.reasons[0], B1Reason::Sticky);
+    }
+
+    #[test]
+    fn b1_insufficient_invalid_and_stale_evidence_leave_b0_positions() {
+        let rows = [admitted("a"), admitted("b")];
+        let profiles = b1_profiles();
+        let policy = b1_policy();
+        let demand = b1_demand();
+        for (ev, reason) in [
+            (evidence(1, 1), B1Reason::InsufficientEvidence),
+            (
+                BinaryEvidence {
+                    distinct_tasks: 1,
+                    ..evidence(40, 50)
+                },
+                B1Reason::InsufficientEvidence,
+            ),
+            (evidence(3, 2), B1Reason::InvalidEvidence),
+            (
+                BinaryEvidence {
+                    stale: true,
+                    ..evidence(50, 50)
+                },
+                B1Reason::StaleProfile,
+            ),
+        ] {
+            let mut profiles = profiles.clone();
+            profiles.insert(profile_key("b", "coding"), ev);
+            let result = rank_candidates_b1(&rows, &demand, Some(&policy), &profiles);
+            assert_eq!(result.order, [0, 1]);
+            assert_eq!(result.reasons[1], reason);
+        }
+        let unknown = AdmittedCandidate {
+            variant: None,
+            ..admitted("b")
+        };
+        let result = rank_candidates_b1(
+            &[rows[0], unknown, rows[1]],
+            &demand,
+            Some(&policy),
+            &profiles,
+        );
+        assert_eq!(result.order, [0, 1, 2]);
+        assert_eq!(result.reasons[1], B1Reason::UnknownVariant);
+    }
+
+    #[test]
+    fn b1_unavailable_or_invalid_policy_keeps_b0_and_ties_are_stable() {
+        let rows = [admitted("a"), admitted("b")];
+        let mut policy = b1_policy();
+        let mut profiles = b1_profiles();
+        let demand = b1_demand();
+        let result = rank_candidates_b1(&rows, &demand, None, &profiles);
+        assert_eq!(result.order, [0, 1]);
+        assert_eq!(result.reasons, [B1Reason::Baseline; 2]);
+
+        for weight in [0.0, -0.75, f64::NAN, f64::INFINITY, 0.5] {
+            policy.weights.get_mut("general").unwrap().weight = weight;
+            let result = rank_candidates_b1(&rows, &demand, Some(&policy), &profiles);
+            assert_eq!(result.order, [0, 1]);
+            assert_eq!(result.reasons, [B1Reason::InvalidWeights; 2]);
+        }
+        policy = b1_policy();
+        let skill = policy.weights.remove("coding").unwrap();
+        policy.weights.insert("agentic", skill);
+        let result = rank_candidates_b1(&rows, &demand, Some(&policy), &profiles);
+        assert_eq!(result.reasons, [B1Reason::InvalidWeights; 2]);
+
+        for dim in ["general", "coding"] {
+            let ev = profiles[&profile_key("a", dim)];
+            profiles.insert(profile_key("b", dim), ev);
+        }
+        let result = rank_candidates_b1(&rows, &demand, Some(&b1_policy()), &profiles);
+        assert_eq!(result.order, [0, 1]);
+        assert_eq!(result.comparable_candidates, 2);
+        assert_eq!(result.reasons[0], result.reasons[1]);
     }
 
     #[test]

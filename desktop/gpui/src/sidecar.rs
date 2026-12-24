@@ -344,9 +344,16 @@ fn gateway_build_ids(path: &Path) -> Option<Vec<String>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+// Do not spawn dwarfdump while the port tests hold a temporary listener.
+// A child can briefly retain the socket between fork and exec.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn gateway_build_ids_distinguish_binaries_without_running_them() {
+    let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let a = gateway_build_ids(Path::new("/usr/bin/true")).unwrap();
     assert_ne!(a, gateway_build_ids(Path::new("/usr/bin/false")).unwrap());
 }

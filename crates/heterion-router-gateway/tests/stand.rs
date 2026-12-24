@@ -302,6 +302,11 @@ async fn the_stand_measures_text_tools_vision_and_cache_read() {
         .unwrap();
     let text_latency_ms = started.elapsed().as_millis();
     assert_eq!(text.status(), StatusCode::OK);
+    let bytes = text.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["choices"][0]["message"]["content"],
+        "pong"
+    );
     // The client body keeps the OpenAI-shaped totals; the cache-read is
     // booked in the journal, where an operator can audit it.
     let (provider, served, cache_read): (Option<String>, Option<String>, i64) = {
@@ -327,6 +332,7 @@ async fn the_stand_measures_text_tools_vision_and_cache_read() {
         .await
         .unwrap();
     assert_eq!(tools.status(), StatusCode::OK);
+    tools.into_body().collect().await.unwrap();
 
     let before_vision = calls(&stand).await;
     let vision = stand

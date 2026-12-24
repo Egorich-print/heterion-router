@@ -55,3 +55,6 @@ desktop/gpui/tools/*.pid
 # Python (scripts/subagent/ helpers)
 __pycache__/
 *.py[cod]
+
+# Graphify knowledge graph (derived artifact, see graphify:graphify skill)
+graphify-out/

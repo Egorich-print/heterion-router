@@ -7,7 +7,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::Result;
 
@@ -901,6 +901,13 @@ pub fn record_catalog_observation(
     }
 }
 
+// AgentRouter's list is scoped to the credential. Retain observations for
+// diagnostics, but never borrow a list from a disabled or deleted account.
+const ACCOUNT_CATALOG_FILTER: &str = "(pc.provider <> 'agentrouter' OR EXISTS (
+    SELECT 1 FROM provider_connections c
+     WHERE c.id = pc.connection_id AND c.provider = pc.provider AND c.is_active = 1
+))";
+
 /// The immutable snapshot `auto` publishes: fresh, admitted models only.
 ///
 /// Aggregated across every valid connection of a provider: a model that one
@@ -934,10 +941,10 @@ pub fn catalog_snapshot_evicted(
         return catalog_snapshot_all(conn);
     }
     let cutoff = now_unix.saturating_sub(CATALOG_TAIL_TTL_SECS);
-    let Ok(mut statement) = conn.prepare(
+    let Ok(mut statement) = conn.prepare(&format!(
         "SELECT DISTINCT pc.provider, pc.model_id
            FROM provider_catalog pc
-          WHERE pc.stale_at IS NULL AND pc.admitted = 1
+          WHERE {ACCOUNT_CATALOG_FILTER} AND pc.stale_at IS NULL AND pc.admitted = 1
             AND (
               pc.first_seen_unix = 0
               OR pc.first_seen_unix >= ?1
@@ -949,8 +956,8 @@ pub fn catalog_snapshot_evicted(
                    AND cl.timestamp >= datetime('now', '-7 days')
               )
             )
-          ORDER BY pc.provider, pc.model_id",
-    ) else {
+          ORDER BY pc.provider, pc.model_id"
+    )) else {
         return catalog_snapshot_all(conn);
     };
     let rows = statement.query_map(params![cutoff], |row| {
@@ -971,11 +978,11 @@ pub fn catalog_snapshot_evicted(
 fn catalog_snapshot_all(conn: &Connection) -> std::collections::HashMap<String, Vec<String>> {
     let mut snapshot: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
-    let Ok(mut statement) = conn.prepare(
-        "SELECT DISTINCT provider, model_id FROM provider_catalog
-          WHERE stale_at IS NULL AND admitted = 1
-          ORDER BY provider, model_id",
-    ) else {
+    let Ok(mut statement) = conn.prepare(&format!(
+        "SELECT DISTINCT provider, model_id FROM provider_catalog pc
+          WHERE {ACCOUNT_CATALOG_FILTER} AND stale_at IS NULL AND admitted = 1
+          ORDER BY provider, model_id"
+    )) else {
         return snapshot;
     };
     let rows = statement.query_map([], |row| {
@@ -990,13 +997,94 @@ fn catalog_snapshot_all(conn: &Connection) -> std::collections::HashMap<String, 
 }
 
 /// Read the whole catalogue.
+/// One row of the per-model availability / benchmark calibration table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelAvailabilityRow {
+    pub provider: String,
+    pub model_id: String,
+    pub available: bool,
+    pub status: Option<i64>,
+    pub reason: String,
+    pub checked_at: String,
+    pub benchmark_score: Option<f64>,
+    pub benchmark_attempts: i64,
+}
+
+/// Read every recorded model availability row, keyed by (provider, model_id).
+pub fn model_availability(
+    conn: &Connection,
+) -> Result<HashMap<(String, String), ModelAvailabilityRow>> {
+    let mut statement = conn.prepare(
+        "SELECT provider, model_id, available, status, reason, checked_at,
+                benchmark_score, benchmark_attempts
+         FROM model_availability",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(ModelAvailabilityRow {
+            provider: row.get(0)?,
+            model_id: row.get(1)?,
+            available: row.get::<_, i64>(2)? != 0,
+            status: row.get(3)?,
+            reason: row.get(4)?,
+            checked_at: row.get(5)?,
+            benchmark_score: row.get(6)?,
+            benchmark_attempts: row.get(7)?,
+        })
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let row = row?;
+        out.insert((row.provider.clone(), row.model_id.clone()), row);
+    }
+    Ok(out)
+}
+
+/// Providers whose every measured model is unavailable: a provider-level
+/// failure (revoked key, exhausted credits) hides even its unprobed models.
+pub fn unavailable_providers(conn: &Connection) -> Result<HashSet<String>> {
+    let mut statement = conn.prepare(
+        "SELECT provider FROM model_availability GROUP BY provider HAVING MAX(available) = 0",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect::<std::result::Result<HashSet<_>, _>>()
+        .map_err(Into::into)
+}
+
+/// Insert or replace one model availability row.
+pub fn upsert_model_availability(conn: &Connection, row: &ModelAvailabilityRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO model_availability
+            (provider, model_id, available, status, reason, checked_at, benchmark_score, benchmark_attempts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(provider, model_id) DO UPDATE SET
+            available = excluded.available,
+            status = excluded.status,
+            reason = excluded.reason,
+            checked_at = excluded.checked_at,
+            benchmark_score = excluded.benchmark_score,
+            benchmark_attempts = excluded.benchmark_attempts",
+        params![
+            row.provider,
+            row.model_id,
+            if row.available { 1 } else { 0 },
+            row.status,
+            row.reason,
+            row.checked_at,
+            row.benchmark_score,
+            row.benchmark_attempts,
+        ],
+    )?;
+    Ok(())
+}
+
 pub fn list_provider_catalog(conn: &Connection) -> Vec<ProviderCatalogRow> {
-    let mut statement = match conn.prepare(
+    let mut statement = match conn.prepare(&format!(
         "SELECT provider, connection_id, model_id, context_length, fetched_at,
                 misses, stale_at, admitted, observed_unix, first_seen_unix
-         FROM provider_catalog
-         ORDER BY provider, model_id",
-    ) {
+         FROM provider_catalog pc
+         WHERE {ACCOUNT_CATALOG_FILTER}
+         ORDER BY provider, model_id"
+    )) {
         Ok(statement) => statement,
         Err(_) => return Vec::new(),
     };
@@ -2262,6 +2350,26 @@ mod tests {
         assert!(summary.has_proxy);
         assert!(summary.proxy_enabled);
         assert!(summary.provider_specific_data.is_none());
+    }
+
+    #[test]
+    fn agentrouter_inactive_key_cannot_supply_models_to_the_active_account() {
+        let db = migrated();
+        let guard = db.connection();
+        for (id, active) in [("current", true), ("old", false)] {
+            let mut row = sample_connection(id);
+            row.provider = "agentrouter".to_owned();
+            row.is_active = active;
+            upsert_connection(&guard, &row).unwrap();
+            replace_provider_catalog(&guard, "agentrouter", id, &[(id.to_owned(), None)]).unwrap();
+        }
+        for evict in [false, true] {
+            assert_eq!(
+                catalog_snapshot_evicted(&guard, evict, 1)["agentrouter"],
+                ["current"]
+            );
+        }
+        assert_eq!(list_provider_catalog(&guard).len(), 1);
     }
 
     #[test]

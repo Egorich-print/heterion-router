@@ -64,13 +64,13 @@ fn the_registry_names_the_models_the_platform_actually_serves() {
     assert_eq!(
         entry.base_url.as_deref(),
         Some("https://agentrouter.org/v1/responses"),
-        "the responses endpoint is the only one the platform serves"
+        "the configured transport uses Responses"
     );
     let models: Vec<&str> = entry.models.iter().map(|model| model.id.as_str()).collect();
     assert_eq!(
         models,
-        vec!["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol"],
-        "the platform's own model list is the contract — retired Claude ids must not linger"
+        vec!["deepseek-v4.1-flash"],
+        "AgentRouter bootstrap mirrors the measured API listing"
     );
 }
 
@@ -126,4 +126,31 @@ async fn other_providers_keep_their_own_headers() {
         !sent[0].headers.contains_key(ORIGINATOR),
         "the Codex fingerprint is agentrouter's, not every provider's"
     );
+}
+
+#[tokio::test]
+async fn the_listing_uses_the_provider_profile_and_filters_other_transports() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header(ORIGINATOR, CODEX))
+        .and(header("authorization", "Bearer fixture"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[
+            {"id":"deepseek-v4.1-flash","supported_endpoint_types":["openai","anthropic"]},
+            {"id":"gemini-4-neon","supported_endpoint_types":["generate_content"]}
+        ]})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let models = heterion_router_gateway::provider_sync::fetch_catalog(
+        &reqwest::Client::new(),
+        "agentrouter",
+        Some("openai-responses"),
+        &format!("{}/v1/responses", server.uri()),
+        "fixture",
+    )
+    .await
+    .unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "deepseek-v4.1-flash");
 }

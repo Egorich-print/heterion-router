@@ -707,15 +707,46 @@ impl ProviderOpenAiBackend {
         chat_url: String,
         tokens: Vec<String>,
     ) -> Result<Self, heterion_router_http::client::HttpError> {
-        Ok(Self {
-            http: HttpClient::new(600)?,
+        Ok(Self::with_http(
+            HttpClient::new(600)?,
+            provider,
+            chat_url,
+            tokens,
+        ))
+    }
+
+    /// Build the anonymous local backend without system proxies or redirects.
+    pub fn new_local_keyless(base_url: &str) -> Result<Self, GatewayError> {
+        if !crate::provider_sync::is_local_keyless_url(base_url) {
+            return Err(GatewayError::InvalidRequest(
+                "invalid local keyless URL".into(),
+            ));
+        }
+        let http = HttpClient::new_loopback(600)
+            .map_err(|error| GatewayError::Upstream(error.to_string()))?;
+        Ok(Self::with_http(
+            http,
+            "heterion-local".to_string(),
+            resolve_chat_url(base_url),
+            Vec::new(),
+        ))
+    }
+
+    fn with_http(
+        http: HttpClient,
+        provider: String,
+        chat_url: String,
+        tokens: Vec<String>,
+    ) -> Self {
+        Self {
+            http,
             provider,
             chat_url,
             tokens,
             next: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             responses: None,
             responses_models: HashSet::new(),
-        })
+        }
     }
 
     pub fn with_responses_backend(

@@ -66,12 +66,21 @@ fn upsert_connection(db: &Db, row: &repos::ConnectionRow) {
 }
 
 fn seed_probe(db: &Db, provider: &str, reason: ProviderReason) {
+    seed_probe_at(
+        db,
+        provider,
+        reason,
+        "http://127.0.0.1:9/v1/chat/completions",
+    );
+}
+
+fn seed_probe_at(db: &Db, provider: &str, reason: ProviderReason, url: &str) {
     let guard = db.connection();
     repos::upsert_provider_probe(
         &guard,
         &repos::ProviderProbeRow {
             provider: provider.to_string(),
-            url: "http://127.0.0.1:9/v1/chat/completions".to_string(),
+            url: url.to_string(),
             status: Some(if reason == ProviderReason::Served {
                 200
             } else {
@@ -311,13 +320,30 @@ fn sync_targets_skips_disabled_unknown_and_unserved_providers() {
     assert_all_targets_loopback(&targets);
 }
 
+#[test]
+fn sync_targets_rejects_a_served_probe_for_another_local_port() {
+    let db = database();
+    let registry = ProviderRegistry::load();
+    assert_eq!(
+        registry.base_url("heterion-local"),
+        Some("http://127.0.0.1:8080/v1")
+    );
+    seed_probe(&db, "heterion-local", ProviderReason::Served);
+    assert!(sync_targets(&db, &registry, None).is_empty());
+}
+
 /// A served keyless provider without a connection becomes one anonymous
 /// target with no credential at all.
 #[test]
 fn sync_targets_adds_a_served_keyless_provider_anonymously() {
     let db = database();
     let registry = ProviderRegistry::load();
-    seed_probe(&db, "heterion-local", ProviderReason::Served);
+    seed_probe_at(
+        &db,
+        "heterion-local",
+        ProviderReason::Served,
+        "http://127.0.0.1:8080/v1/chat/completions",
+    );
 
     let targets = sync_targets(&db, &registry, None);
     assert_eq!(

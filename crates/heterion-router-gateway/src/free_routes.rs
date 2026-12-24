@@ -6,7 +6,7 @@
 //! candidate and for every borrowed upstream (the vision relay included).
 //! Direct `provider/model` calls and explicit combos do not.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use heterion_router_db::Db;
@@ -128,10 +128,19 @@ impl FreeAdmission {
     }
 }
 
+// Keep short allowlists allocation-free while avoiding repeated long scans.
+const ONLY_INDEX_MIN_LEN: usize = 32;
+
+#[derive(Debug, Clone)]
+struct IndexedEvidence {
+    proof: FreeEvidence,
+    only_models: Option<HashSet<&'static str>>,
+}
+
 /// The admission gate: evidence plus the date it is judged on.
 #[derive(Debug, Clone)]
 pub struct FreeGate {
-    evidence: Vec<FreeEvidence>,
+    evidence: Vec<IndexedEvidence>,
     now_unix: u64,
 }
 
@@ -143,6 +152,18 @@ impl FreeGate {
 
     /// A gate with an explicit evidence set (tests, staged rollouts).
     pub fn with_evidence(evidence: Vec<FreeEvidence>) -> Self {
+        let evidence = evidence
+            .into_iter()
+            .map(|proof| IndexedEvidence {
+                only_models: match proof.models {
+                    ModelScope::Only(ids) if ids.len() >= ONLY_INDEX_MIN_LEN => {
+                        Some(ids.iter().copied().collect())
+                    }
+                    _ => None,
+                },
+                proof,
+            })
+            .collect();
         Self {
             evidence,
             now_unix: SystemTime::now()
@@ -166,9 +187,14 @@ impl FreeGate {
         registry: Option<&ProviderRegistry>,
         connections: &[String],
     ) -> Result<(), FreeRefusal> {
-        let Some(evidence) = self.evidence.iter().find(|row| row.provider == provider) else {
+        let Some(row) = self
+            .evidence
+            .iter()
+            .find(|row| row.proof.provider == provider)
+        else {
             return Err(FreeRefusal::NoEvidence);
         };
+        let evidence = &row.proof;
         if evidence
             .expires_unix
             .is_some_and(|expiry| self.now_unix >= expiry)
@@ -177,7 +203,10 @@ impl FreeGate {
         }
         let registry_entry = registry.and_then(|registry| registry.get(provider));
         let model_covered = match evidence.models {
-            ModelScope::Only(ids) => ids.contains(&model),
+            ModelScope::Only(ids) => row
+                .only_models
+                .as_ref()
+                .map_or_else(|| ids.contains(&model), |index| index.contains(model)),
             ModelScope::AllRegistered => {
                 registry_entry.is_some_and(|entry| entry.models.iter().any(|row| row.id == model))
             }
@@ -236,6 +265,113 @@ mod tests {
         assert_eq!(
             gate.verdict("opencode-free", "big-pickle", Some(&registry()), &[]),
             Err(FreeRefusal::Expired)
+        );
+    }
+
+    const FIXTURE_IDS: &[&str] = &[
+        "model-z",
+        "model-a",
+        "model-02",
+        "model-03",
+        "model-04",
+        "model-05",
+        "model-06",
+        "model-07",
+        "model-08",
+        "model-09",
+        "model-10",
+        "model-11",
+        "model-12",
+        "model-13",
+        "model-14",
+        "model-15",
+        "model-16",
+        "model-17",
+        "model-18",
+        "model-19",
+        "model-20",
+        "model-21",
+        "model-22",
+        "model-23",
+        "model-24",
+        "model-25",
+        "model-26",
+        "model-27",
+        "model-28",
+        "model-29",
+        "model-30",
+        "model-a",
+        "model-late",
+        "later-proof-only",
+    ];
+
+    const FIXTURE_PROOF: FreeEvidence = FreeEvidence {
+        provider: "fixture",
+        models: ModelScope::Only(FIXTURE_IDS),
+        connections: ConnectionScope::Only(&["fixture-conn"]),
+        source: "unit test",
+        expires_unix: Some(100),
+    };
+
+    #[test]
+    fn only_matches_linear_membership_for_short_and_long_lists() {
+        for len in [0, 1, 31, 32, FIXTURE_IDS.len()] {
+            let ids = &FIXTURE_IDS[..len];
+            let gate = FreeGate::with_evidence(vec![FreeEvidence {
+                models: ModelScope::Only(ids),
+                ..FIXTURE_PROOF
+            }])
+            .at(99);
+            let gate = gate.clone();
+            for model in FIXTURE_IDS
+                .iter()
+                .copied()
+                .chain(["", "Model-a", "model-a ", "model", "model-99"])
+            {
+                let expected = if ids.contains(&model) {
+                    Ok(())
+                } else {
+                    Err(FreeRefusal::ModelNotCovered)
+                };
+                assert_eq!(
+                    gate.verdict(FIXTURE_PROOF.provider, model, None, &[]),
+                    expected,
+                    "len={len}, model={model:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_keeps_the_first_proof_and_refusal_precedence() {
+        let first = FreeEvidence {
+            models: ModelScope::Only(&FIXTURE_IDS[..FIXTURE_IDS.len() - 1]),
+            ..FIXTURE_PROOF
+        };
+        let later = FreeEvidence {
+            connections: ConnectionScope::FreePool,
+            expires_unix: None,
+            ..FIXTURE_PROOF
+        };
+        let gate = FreeGate::with_evidence(vec![first, later]).at(99);
+        let allowed = ["fixture-conn".into()];
+        let mixed = ["fixture-conn".into(), "other-conn".into()];
+        assert_eq!(
+            gate.verdict("fixture", "model-late", None, &allowed),
+            Ok(())
+        );
+        assert_eq!(
+            gate.verdict("fixture", "model-late", None, &mixed),
+            Err(FreeRefusal::MixedCredentialPool),
+        );
+        assert_eq!(
+            gate.verdict("fixture", "later-proof-only", None, &mixed),
+            Err(FreeRefusal::ModelNotCovered),
+        );
+        assert_eq!(
+            gate.at(100)
+                .verdict("fixture", "later-proof-only", None, &mixed),
+            Err(FreeRefusal::Expired),
         );
     }
 

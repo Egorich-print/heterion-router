@@ -8,7 +8,8 @@
 //! by the gateway's request token, so usage rows name a provider instead of
 //! `routing`.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -143,6 +144,8 @@ pub struct PlanCandidate {
     pub excluded: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intelligence: Option<PlanIntelligence>,
+    #[serde(skip)]
+    selection_cost: Option<CostClass>,
 }
 
 /// Decision inputs, from the same snapshot used to build the plan.
@@ -275,9 +278,15 @@ struct ServeRecord {
     last_fail: Instant,
 }
 
+struct PoolSnapshot {
+    catalog: Arc<crate::catalog::CatalogSnapshot>,
+    candidates: Arc<Vec<PoolCandidate>>,
+}
+
 /// One entry of the unified Switchyard pool.
 #[derive(Debug, Clone, PartialEq)]
 struct PoolCandidate {
+    curated: bool,
     /// Backend name (provider id) the candidate dispatches to.
     provider: String,
     /// Bare model id passed upstream.
@@ -287,6 +296,20 @@ struct PoolCandidate {
     /// Served by the web executor: a browser session that answers with page
     /// text and has no tool head at all.
     web_executor: bool,
+    capabilities: Option<ModelCapabilities>,
+}
+
+struct EvaluatedCandidate<'a> {
+    observations: Option<&'a crate::intelligence::Dimensions>,
+    item: PlanCandidate,
+    spec: ModelSpec,
+    capabilities: Option<ModelCapabilities>,
+}
+
+impl Borrow<PlanCandidate> for EvaluatedCandidate<'_> {
+    fn borrow(&self) -> &PlanCandidate {
+        &self.item
+    }
 }
 
 /// One scored candidate of the `auto` plan: the candidate plus the numbers
@@ -310,6 +333,85 @@ struct Scored<T> {
     /// The rotation demotes such a candidate, and the traffic must not go
     /// straight back to it.
     cooling: bool,
+}
+
+impl<T> Borrow<T> for Scored<T> {
+    fn borrow(&self) -> &T {
+        &self.item
+    }
+}
+
+/// Explicit operator override for `auto` provider admission.
+///
+/// Off by default, so ADR-035 free-only admission and ADR-038 cost scopes
+/// keep their contract. When `HETERION_ROUTER_AUTO_ALLOW_ALL_PROVIDERS` is
+/// truthy, `auto` admits every live provider except the comma-separated ids
+/// in `HETERION_ROUTER_AUTO_EXCLUDE_PROVIDERS`.
+#[derive(Debug, Clone, Default)]
+struct AutoProviderOverride {
+    allow_all: bool,
+    excluded: HashSet<String>,
+}
+
+impl AutoProviderOverride {
+    fn from_env() -> Self {
+        let allow_all =
+            std::env::var("HETERION_ROUTER_AUTO_ALLOW_ALL_PROVIDERS").is_ok_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        let excluded = std::env::var("HETERION_ROUTER_AUTO_EXCLUDE_PROVIDERS")
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(|item| item.trim().to_ascii_lowercase())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            allow_all,
+            excluded,
+        }
+    }
+
+    fn excludes(&self, provider: &str) -> bool {
+        self.excluded.contains(&provider.to_ascii_lowercase())
+    }
+}
+
+/// Explicit, local-stand configuration; independent of legacy intelligence routing.
+#[derive(Clone, Default)]
+pub enum AutoSelectionMode {
+    #[default]
+    Off,
+    Shadow(Arc<AutoSelectionEvidence>),
+    Apply(Arc<AutoSelectionEvidence>),
+}
+
+/// The stand resolves the exact dispatched variant from its frozen configuration.
+/// Return None if any part is unknown. This resolver must not perform I/O.
+pub type AutoVariantResolver =
+    fn(&ChatCompletionRequest, &str, &str) -> Option<auto_intelligence::VariantKey<'static>>;
+
+/// Trusted, preloaded W1 evidence, never read from a request or loaded per plan.
+pub struct AutoSelectionEvidence {
+    pub policies: BTreeMap<TaskClass, auto_intelligence::B1Policy<'static>>,
+    pub variants: AutoVariantResolver,
+    pub profiles:
+        BTreeMap<auto_intelligence::ProfileKey<'static>, auto_intelligence::BinaryEvidence>,
+}
+
+/// Both orders use the same admitted rows. Ranking indices are into baseline.
+#[derive(Debug)]
+pub struct AutoSelectionComparison {
+    pub assessment: task_class::TaskAssessment,
+    pub baseline: Vec<(String, String)>,
+    pub ranking: auto_intelligence::B1Ranking,
+    /// A candidate that cannot satisfy B1 stays at its B0 position.
+    pub insufficient: Vec<Option<&'static str>>,
 }
 
 /// Backend router with failover.
@@ -374,6 +476,10 @@ pub struct RoutingBackend {
     /// only as an unverified tail candidate, so a model that answers `404`
     /// cannot push a model we know works out of the head of the ladder.
     catalog: Arc<crate::catalog::CatalogState>,
+    pool_cache: Arc<std::sync::Mutex<Option<PoolSnapshot>>>,
+    /// Operator override that opens Auto to all live providers except the
+    /// configured exclusions; disabled unless set in the environment.
+    auto_provider_override: AutoProviderOverride,
     /// The no-charge admission for `auto` (ADR-035).
     ///
     /// `None` until the running gateway attaches it: synthetic test backends
@@ -384,6 +490,7 @@ pub struct RoutingBackend {
     intelligence: Arc<Mutex<Arc<crate::intelligence::IntelligenceStore>>>,
     /// Captured per-router so tests can inject the opt-in without mutating process env.
     intelligence_routing: auto_intelligence::Config,
+    auto_selection_mode: AutoSelectionMode,
     /// Conversation bindings (ADR-033); absent when the layer is off.
     sticky: Option<Arc<crate::sticky::StickyStore>>,
 }
@@ -409,11 +516,76 @@ const MIN_MODEL_WINDOW: u32 = 4096;
 /// One failure must not cost the relay: the next candidate gets the picture.
 const VISION_RELAY_DESCRIBERS: usize = 3;
 
-/// How many models one platform's measured catalogue may add to the ladder.
-///
-/// A platform that lists hundreds of models would otherwise bury the curated
-/// candidates; the tail is a fallback, not a catalogue.
-const CATALOG_TAIL_LIMIT: usize = 50;
+/// Utility endpoints in a platform catalogue (embeddings, speech, images,
+/// moderation, batch variants) are not chat candidates for `auto`. The
+/// catalogue at large is admitted: the curated ladder stays ahead through
+/// its priority, and the quality/trust layers demote models that fail.
+fn is_auto_catalog_utility(model: &str) -> bool {
+    let lower = if model.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(model.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(model)
+    };
+    if lower.ends_with(":batch") || lower.ends_with(":tee") {
+        return true;
+    }
+    const UTILITY_TOKENS: &[&str] = &[
+        "embed",
+        "whisper",
+        "tts",
+        "text-to-speech",
+        "speech",
+        "audio",
+        "transcri",
+        "rerank",
+        "moderation",
+        "image",
+        "dall-e",
+        "dalle",
+        "stable-diffusion",
+        "sdxl",
+        "flux",
+        "midjourney",
+        "video",
+        "sora",
+        "veo",
+        "kling",
+        "runway",
+        "ocr",
+        "bge-",
+        "e5-",
+        "gte-",
+        "clip",
+        "nomic",
+        "jina",
+        "voyage",
+        "guard",
+        "shield",
+        "classifier",
+        "safety",
+        "yolo",
+        "detect",
+        "segmentation",
+        "upscal",
+        "voice",
+        "music",
+        "suno",
+        "parakeet",
+        "canary",
+        "diariz",
+        "search",
+    ];
+    static FINDERS: std::sync::LazyLock<Vec<memchr::memmem::Finder<'static>>> =
+        std::sync::LazyLock::new(|| {
+            UTILITY_TOKENS
+                .iter()
+                .map(memchr::memmem::Finder::new)
+                .collect()
+        });
+    FINDERS
+        .iter()
+        .any(|finder| finder.find(lower.as_bytes()).is_some())
+}
 
 /// Whether a failure means the backend itself is unhealthy.
 ///
@@ -450,6 +622,50 @@ fn no_candidate(model: &str) -> GatewayError {
     GatewayError::UnknownModel(format!(
         "{model} (no backend can serve it; check the combo entries or provider credentials)"
     ))
+}
+
+fn context_request(
+    request: &ChatCompletionRequest,
+    native_responses: bool,
+) -> ChatCompletionRequest {
+    let mut candidate = request.clone();
+    // Chat and its translators send messages; only native Responses sends input.
+    if !native_responses {
+        candidate.responses_input = None;
+    }
+    candidate
+}
+
+fn prepare_candidate(
+    request: &ChatCompletionRequest,
+    limit: u32,
+    native_responses: bool,
+) -> Result<(ChatCompletionRequest, Option<u32>), &'static str> {
+    use crate::context_pruner::{fast_estimate_tokens, prepare_context};
+    let mut candidate = context_request(request, native_responses);
+    let before = fast_estimate_tokens(&candidate);
+    prepare_context(&mut candidate, limit)?;
+    let saved = before.saturating_sub(fast_estimate_tokens(&candidate));
+    Ok((candidate, (saved > 0).then_some(saved)))
+}
+
+const CONTEXT_BUDGET_EXCEEDED: &str = "context_budget_exceeded";
+
+fn context_preparation_error(
+    provider: &str,
+    model: &str,
+    limit: u32,
+    reason: &str,
+) -> GatewayError {
+    if reason == CONTEXT_BUDGET_EXCEEDED {
+        too_large_error(
+            provider,
+            model,
+            &format!("{reason} (context limit: {limit} tokens)"),
+        )
+    } else {
+        GatewayError::InvalidRequest(reason.into())
+    }
 }
 
 /// Error for a request that does not fit the platform it named.
@@ -1062,9 +1278,12 @@ impl RoutingBackend {
             cooldowns: Arc::new(ProviderCooldownSet::new()),
             quality_tracker: Arc::new(ModelQualityTracker::new()),
             catalog: Arc::new(crate::catalog::CatalogState::new()),
+            pool_cache: Default::default(),
+            auto_provider_override: AutoProviderOverride::from_env(),
             free_gate: None,
             intelligence: Arc::new(Mutex::new(Arc::default())),
             intelligence_routing: auto_intelligence::Config::from_env(),
+            auto_selection_mode: AutoSelectionMode::Off,
             sticky: None,
         }
     }
@@ -1109,6 +1328,12 @@ impl RoutingBackend {
         self
     }
 
+    /// Enable comparison or application on a local stand. Off reuses the exact B0 path.
+    pub fn with_auto_selection(mut self, mode: AutoSelectionMode) -> Self {
+        self.auto_selection_mode = mode;
+        self
+    }
+
     /// Enforce the no-charge admission for `auto` (ADR-035).
     ///
     /// The evidence check covers the curated ladder, the registry tail, the
@@ -1116,6 +1341,18 @@ impl RoutingBackend {
     /// explicit combos keep their own contract.
     pub fn with_free_gate(mut self, gate: crate::free_routes::FreeGate) -> Self {
         self.free_gate = Some(gate);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_auto_provider_override(mut self, allow_all: bool, excluded: &[&str]) -> Self {
+        self.auto_provider_override = AutoProviderOverride {
+            allow_all,
+            excluded: excluded
+                .iter()
+                .map(|provider| provider.to_ascii_lowercase())
+                .collect(),
+        };
         self
     }
 
@@ -1147,6 +1384,7 @@ impl RoutingBackend {
     pub fn with_combo_source(mut self, db: Arc<Db>, registry: Arc<ProviderRegistry>) -> Self {
         self.db = Some(db);
         self.registry = Some(registry);
+        self.pool_cache = Default::default();
         self
     }
 
@@ -1154,6 +1392,7 @@ impl RoutingBackend {
     /// capability filters read from it.
     pub fn with_capabilities(mut self, capabilities: Arc<CapabilityStore>) -> Self {
         self.capabilities = Some(capabilities);
+        self.pool_cache = Default::default();
         self
     }
 
@@ -1376,7 +1615,32 @@ impl RoutingBackend {
     /// typo that does not exist.
     fn resolve(&self, model: &str, request: &ChatCompletionRequest) -> Result<Plan, GatewayError> {
         if is_auto_model(model) {
-            return Ok(self.auto_plan(request));
+            let (rows, sticky) = self.auto_selection(request, Instant::now());
+            // Selected rows come first. If none survived, confirm the
+            // approximate context filter against the largest actual window.
+            if rows.first().is_some_and(|row| !row.excluded.is_empty())
+                && let Some((row, limit)) = rows
+                    .iter()
+                    .filter(|row| row.excluded == "context")
+                    .map(|row| (row, self.context_limit_for(&row.provider, &row.model)))
+                    .max_by_key(|&(_, limit)| limit)
+                && let Err(reason @ CONTEXT_BUDGET_EXCEEDED) =
+                    crate::context_pruner::prepare_context(
+                        &mut context_request(
+                            request,
+                            self.uses_native_responses(&row.provider, &row.model),
+                        ),
+                        limit,
+                    )
+            {
+                return Err(context_preparation_error(
+                    &row.provider,
+                    &row.model,
+                    limit,
+                    reason,
+                ));
+            }
+            return Ok(Self::auto_plan_from_rows(rows, sticky));
         }
 
         let prefix_plan = || Plan {
@@ -1518,22 +1782,18 @@ impl RoutingBackend {
 
     fn rank_auto_rows(
         &self,
-        rows: &mut [Scored<PlanCandidate>],
+        rows: &mut [EvaluatedCandidate],
         class: TaskClass,
+        demand: Option<&TaskDemand>,
         sticky: Option<&crate::sticky::StickyTicket>,
         now_unix: u64,
     ) -> Vec<usize> {
-        let Some(demand) = Self::auto_task_demand(class) else {
+        let Some(demand) = demand else {
             for row in rows.iter_mut().filter(|row| row.item.excluded.is_empty()) {
                 row.item.excluded = "task_demand_unavailable".into();
             }
             return Vec::new();
         };
-        let snapshot = self
-            .intelligence
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .snapshot();
         let ids: Vec<_> = rows
             .iter()
             .map(|r| (r.item.provider.as_str(), r.item.model.as_str()))
@@ -1563,8 +1823,9 @@ impl RoutingBackend {
                 .as_mut()
                 .expect("enabled Auto attaches diagnostics");
             let mut seconds = None;
+            debug.dimensions.reserve(demand.scores.len());
             for (dimension, &minimum) in &demand.scores {
-                let observation = snapshot.get(&item.provider, &item.model, dimension);
+                let observation = row.observations.and_then(|dims| dims.get(dimension));
                 let freshness = observation.map_or(crate::intelligence::Freshness::Unknown, |o| {
                     o.freshness(now_unix)
                 });
@@ -1607,7 +1868,7 @@ impl RoutingBackend {
                 cost_class: debug.cost_class,
                 request_cost: debug.cost_estimate,
                 seconds_per_task: seconds,
-                priority: row.effective,
+                priority: item.effective,
                 // No route-specific mechanical qualification evidence yet (R4).
                 qualified_unknown_mechanical: false,
                 reserve: self.is_local_reserve_provider(&item.provider),
@@ -1641,23 +1902,81 @@ impl RoutingBackend {
     /// priorities). The tail is the whole live catalogue — a model the
     /// operator connected but nobody curated is still reachable through `auto`.
     fn auto_pool(&self) -> Vec<PoolCandidate> {
-        let curated: HashSet<(String, String)> = DEFAULT_AUTO_CANDIDATES
+        let snapshot = self.catalog.snapshot();
+        // Cache only immutable metadata. Builder changes detach the cache;
+        // publication replaces the Arc even when generation numbers coincide.
+        let cached = self
+            .pool_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|p| Arc::ptr_eq(&p.catalog, &snapshot))
+            .map(|p| Arc::clone(&p.candidates));
+        let candidates = cached.unwrap_or_else(|| {
+            let candidates = Arc::new(self.build_pool(&snapshot));
+            *self.pool_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(PoolSnapshot {
+                catalog: snapshot,
+                candidates: Arc::clone(&candidates),
+            });
+            candidates
+        });
+        let mut pool = (*candidates).clone();
+        if self.trust.is_some() {
+            for row in &mut pool {
+                if !row.curated
+                    && row.capabilities.is_some()
+                    && !self.is_trusted(&row.provider, &row.model)
+                    && self.trust_evidence_exists()
+                {
+                    row.base_priority *= crate::trust::UNTRUSTED_DISCOUNT;
+                }
+            }
+        }
+        pool
+    }
+
+    fn build_pool(&self, snapshot: &crate::catalog::CatalogSnapshot) -> Vec<PoolCandidate> {
+        // Historical priorities are hints, not evidence that the account
+        // still has a route. Standalone routers may have no registry.
+        let curated: HashSet<_> = DEFAULT_AUTO_CANDIDATES
             .iter()
-            .map(|candidate| (candidate.provider.to_string(), candidate.model.to_string()))
+            .map(|candidate| (candidate.provider, candidate.model))
             .collect();
+        let pool_candidate = |provider: &str, model: &str, fallback, curated, web_executor| {
+            let capabilities = self.capabilities_of(provider, model);
+            PoolCandidate {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                curated,
+                base_priority: capabilities.as_ref().map_or(fallback, ladder_priority),
+                web_executor,
+                capabilities,
+            }
+        };
 
         let mut pool: Vec<PoolCandidate> = DEFAULT_AUTO_CANDIDATES
             .iter()
-            .map(|candidate| PoolCandidate {
-                provider: candidate.provider.to_string(),
-                model: candidate.model.to_string(),
-                base_priority: self.base_priority_for(
+            .filter(|candidate| {
+                if candidate.provider != "agentrouter" {
+                    return true;
+                }
+                if let Some(ids) = snapshot.account_models(candidate.provider) {
+                    return ids.iter().any(|id| id == candidate.model);
+                }
+                self.registry.as_ref().is_none_or(|registry| {
+                    registry
+                        .get(candidate.provider)
+                        .is_some_and(|entry| entry.models.iter().any(|m| m.id == candidate.model))
+                })
+            })
+            .map(|candidate| {
+                pool_candidate(
                     candidate.provider,
                     candidate.model,
                     candidate.base_priority,
                     true,
-                ),
-                web_executor: self.is_web_executor(candidate.provider),
+                    self.is_web_executor(candidate.provider),
+                )
             })
             .collect();
 
@@ -1668,30 +1987,29 @@ impl RoutingBackend {
         let mut tail: Vec<PoolCandidate> = Vec::new();
         // What the registry already lists: the measured catalogue must not
         // offer the same model twice.
-        let mut listed: HashSet<(String, String)> = HashSet::new();
+        let mut listed = HashSet::new();
         for entry in registry.iter() {
             // Only providers with a live backend can serve anything.
-            if !self.backends.contains_key(&entry.id) {
+            if !self.backends.contains_key(&entry.id)
+                || snapshot.account_models(&entry.id).is_some()
+            {
                 continue;
             }
             let web_executor = entry.executor.as_deref() == Some("web");
             for model in &entry.models {
-                listed.insert((entry.id.clone(), model.id.clone()));
+                let key = (entry.id.as_str(), model.id.as_str());
+                listed.insert(key);
                 // The curated ladder already carries these ids.
-                if curated.contains(&(entry.id.clone(), model.id.clone())) {
+                if curated.contains(&key) {
                     continue;
                 }
-                tail.push(PoolCandidate {
-                    provider: entry.id.clone(),
-                    model: model.id.clone(),
-                    base_priority: self.base_priority_for(
-                        &entry.id,
-                        &model.id,
-                        AUTO_TAIL_BASE_PRIORITY,
-                        false,
-                    ),
+                tail.push(pool_candidate(
+                    key.0,
+                    key.1,
+                    AUTO_TAIL_BASE_PRIORITY,
+                    false,
                     web_executor,
-                });
+                ));
             }
         }
 
@@ -1701,34 +2019,24 @@ impl RoutingBackend {
         // cannot push a model we know works out of the head of the ladder.
         // One plan reads one immutable snapshot, so a publish cannot change
         // the pool halfway through the evaluation (ADR-034).
-        let snapshot = self.catalog.snapshot();
         for (provider, models) in &snapshot.models {
             if !self.backends.contains_key(provider) {
                 continue;
             }
             let web_executor = self.is_web_executor(provider);
-            let mut added = 0usize;
             for model in models {
-                if added >= CATALOG_TAIL_LIMIT {
-                    break;
-                }
-                if curated.contains(&(provider.clone(), model.clone()))
-                    || listed.contains(&(provider.clone(), model.clone()))
+                let key = (provider.as_str(), model.as_str());
+                if curated.contains(&key) || listed.contains(&key) || is_auto_catalog_utility(model)
                 {
                     continue;
                 }
-                added += 1;
-                tail.push(PoolCandidate {
-                    provider: provider.clone(),
-                    model: model.clone(),
-                    base_priority: self.base_priority_for(
-                        provider,
-                        model,
-                        AUTO_TAIL_BASE_PRIORITY,
-                        false,
-                    ),
+                tail.push(pool_candidate(
+                    provider,
+                    model,
+                    AUTO_TAIL_BASE_PRIORITY,
+                    false,
                     web_executor,
-                });
+                ));
             }
         }
         // Deterministic order: provider id, then model id. The quality
@@ -1740,41 +2048,6 @@ impl RoutingBackend {
         });
         pool.extend(tail);
         pool
-    }
-
-    /// Intrinsic priority of a model: what its capabilities are worth, or the
-    /// fallback when the capability table does not know the model.
-    ///
-    /// The intrinsic priority never changes at runtime — an unstable model
-    /// sinks through the dynamic part (quality score, cooldown), not through
-    /// this number.
-    ///
-    /// An **untrusted** model is discounted: research says what a model is,
-    /// but not whether this provider serves it, and a model that answers
-    /// `404` must not push a model we have talked to out of the head of the
-    /// ladder. The curated candidates are hand-verified and keep their
-    /// priority as they are.
-    fn base_priority_for(&self, provider: &str, model: &str, fallback: f64, curated: bool) -> f64 {
-        match self.capabilities_of(provider, model) {
-            Some(capabilities) => {
-                let computed = ladder_priority(&capabilities);
-                if curated || self.is_trusted(provider, model) {
-                    return computed;
-                }
-                // Unverified research: the model may be described accurately
-                // and still not be served by this provider. It keeps its place
-                // in the pool — behind every model we have evidence for — and
-                // climbs out of the discount the moment it answers once.
-                if self.trust_evidence_exists() {
-                    computed * crate::trust::UNTRUSTED_DISCOUNT
-                } else {
-                    computed
-                }
-            }
-            // No research claim about this model: the hand-set priority is all
-            // there is, and there is nothing to discount.
-            None => fallback,
-        }
     }
 
     /// Whether the router has any trust evidence at all.
@@ -1802,7 +2075,15 @@ impl RoutingBackend {
     /// The spec the capability filters use: the capability table when it
     /// knows the model, the static catalogue otherwise.
     fn spec_for(&self, provider: &str, model: &str) -> ModelSpec {
-        match self.capabilities_of(provider, model) {
+        Self::spec_with_capabilities(provider, model, self.capabilities_of(provider, model))
+    }
+
+    fn spec_with_capabilities(
+        provider: &str,
+        model: &str,
+        capabilities: Option<ModelCapabilities>,
+    ) -> ModelSpec {
+        match capabilities {
             Some(capabilities) => ModelSpec {
                 context_window: if capabilities.context_window > 0 {
                     capabilities.context_window
@@ -1863,7 +2144,11 @@ impl RoutingBackend {
                     continue;
                 }
             }
-            let spec = self.spec_for(&candidate.provider, &candidate.model);
+            let spec = Self::spec_with_capabilities(
+                &candidate.provider,
+                &candidate.model,
+                candidate.capabilities,
+            );
             if !spec.supports_vision || spec.context_window < MIN_MODEL_WINDOW {
                 continue;
             }
@@ -1874,8 +2159,9 @@ impl RoutingBackend {
                 continue;
             }
             let rank = (class_rank(spec.tier), candidate.base_priority);
-            let entry = ((candidate.provider.clone(), candidate.model.clone()), rank);
-            if self.is_trusted(&candidate.provider, &candidate.model) {
+            let trusted = self.is_trusted(&candidate.provider, &candidate.model);
+            let entry = ((candidate.provider, candidate.model), rank);
+            if trusted {
                 proven.push(entry);
             } else {
                 unproven.push(entry);
@@ -1995,9 +2281,35 @@ impl RoutingBackend {
         None
     }
 
+    fn uses_native_responses(&self, provider: &str, model: &str) -> bool {
+        match self.backends.get(provider).map(|backend| backend.name()) {
+            Some("codex" | "grok-cli" | "responses") => true,
+            // ProviderOpenAiBackend delegates only the catalogued Responses models.
+            Some("provider") => {
+                self.registry
+                    .as_ref()
+                    .and_then(|registry| registry.model_target_format(provider, model))
+                    == Some("openai-responses")
+            }
+            _ => false,
+        }
+    }
+
     /// Context window of a model: the measured one when the table knows it.
     fn context_limit_for(&self, provider: &str, model: &str) -> u32 {
-        match self.capabilities_of(provider, model) {
+        Self::context_limit_with_capabilities(
+            provider,
+            model,
+            self.capabilities_of(provider, model),
+        )
+    }
+
+    fn context_limit_with_capabilities(
+        provider: &str,
+        model: &str,
+        capabilities: Option<ModelCapabilities>,
+    ) -> u32 {
+        match capabilities {
             Some(capabilities) if capabilities.context_window > 0 => capabilities.context_window,
             _ => crate::context_pruner::model_context_limit_for(provider, model),
         }
@@ -2169,6 +2481,13 @@ impl RoutingBackend {
     /// Build a dynamic Switchyard candidate plan with deterministic time injection.
     pub fn auto_plan_at(&self, request: &ChatCompletionRequest, now: Instant) -> Plan {
         let (rows, sticky) = self.auto_selection(request, now);
+        Self::auto_plan_from_rows(rows, sticky)
+    }
+
+    fn auto_plan_from_rows(
+        rows: Vec<PlanCandidate>,
+        sticky: Option<crate::sticky::StickyTicket>,
+    ) -> Plan {
         Plan {
             config: ComboConfig::default(),
             steps: rows
@@ -2186,6 +2505,27 @@ impl RoutingBackend {
         request: &ChatCompletionRequest,
         now: Instant,
     ) -> (Vec<PlanCandidate>, Option<crate::sticky::StickyTicket>) {
+        let (rows, sticky, comparison) = self.auto_selection_with_hint_at(request, None, now);
+        if let Some(comparison) = comparison {
+            tracing::debug!(?comparison, "Auto B0/B1 comparison");
+        }
+        (rows, sticky)
+    }
+
+    /// Local stand entry point; pass the original header (including malformed
+    /// values as Some("")) before ingress normalizes it, and unmodified metadata.
+    /// Like the normal planner, this obtains one ticket; do not call both for
+    /// the same dispatch simply to get diagnostics.
+    pub fn auto_selection_with_hint_at(
+        &self,
+        request: &ChatCompletionRequest,
+        header: Option<&str>,
+        now: Instant,
+    ) -> (
+        Vec<PlanCandidate>,
+        Option<crate::sticky::StickyTicket>,
+        Option<AutoSelectionComparison>,
+    ) {
         let inspection = crate::inspector::inspect_request(request);
         let now_unix = crate::sticky::unix_now();
         let class = self
@@ -2200,41 +2540,146 @@ impl RoutingBackend {
             .as_ref()
             .filter(|_| self.rotation)
             .and_then(|store| store.ticket(request, tenant_of(request), now_unix));
-        let mut rows: Vec<_> = self
-            .auto_pool()
-            .iter()
-            .map(|candidate| {
-                let row = self.evaluate_candidate(
-                    candidate,
-                    request,
-                    &inspection,
-                    now,
-                    admission.as_ref(),
-                    class,
-                    demand,
-                );
-                Scored {
-                    tier: self.spec_for(&row.provider, &row.model).tier,
-                    cooling: row.soft_cooldown < 1.0,
-                    effective: row.effective,
-                    base_priority: row.base_priority,
-                    item: row,
-                }
+        // In legacy mode a fresh general rating acts as a priority floor;
+        // the opt-in intelligence mode reads dimensions through rank_auto_rows.
+        let evidence = match &self.auto_selection_mode {
+            AutoSelectionMode::Off => None,
+            AutoSelectionMode::Shadow(evidence) | AutoSelectionMode::Apply(evidence) => {
+                Some(evidence.as_ref())
+            }
+        };
+        let ratings =
+            (class.is_none() || specific_class.is_some() || evidence.is_some()).then(|| {
+                self.intelligence
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot()
+            });
+        let (availability, hidden_providers): (
+            HashMap<(String, String), heterion_router_db::repos::ModelAvailabilityRow>,
+            HashSet<String>,
+        ) = self
+            .db
+            .as_ref()
+            .map(|db| {
+                let guard = db.connection();
+                (
+                    heterion_router_db::repos::model_availability(&guard).unwrap_or_default(),
+                    heterion_router_db::repos::unavailable_providers(&guard).unwrap_or_default(),
+                )
             })
+            .unwrap_or_default();
+        let availability: HashMap<_, _> = availability
+            .values()
+            .map(|row| ((row.provider.as_str(), row.model_id.as_str()), row))
             .collect();
-        let order = if let Some(class) = specific_class {
-            self.rank_auto_rows(&mut rows, class, sticky.as_ref(), now_unix)
+        let legacy_ratings = ratings.as_deref().filter(|_| class.is_none());
+        let apply = matches!(self.auto_selection_mode, AutoSelectionMode::Apply(_));
+        let report_selection_cost = class.is_some() || evidence.is_some();
+        let pool = self.auto_pool();
+        let mut rows = Vec::with_capacity(pool.len());
+        rows.extend(pool.into_iter().filter_map(|mut candidate| {
+            if hidden_providers.contains(&candidate.provider) {
+                return None;
+            }
+            let availability_row = availability
+                .get(&(candidate.provider.as_str(), candidate.model.as_str()))
+                .copied();
+            if availability_row.is_some_and(|row| !row.available) {
+                return None;
+            }
+            let benchmarked =
+                if let Some(score) = availability_row.and_then(|row| row.benchmark_score) {
+                    // The measured balanced suite is the primary priority band;
+                    // capability/rating priority only breaks ties inside it.
+                    let band = (score / 6.0 * 300.0).clamp(0.0, 300.0);
+                    let tie = candidate.base_priority.clamp(0.0, 300.0) * 0.001;
+                    candidate.base_priority = band + tie;
+                    true
+                } else {
+                    false
+                };
+            let capabilities = candidate.capabilities;
+            let spec =
+                Self::spec_with_capabilities(&candidate.provider, &candidate.model, capabilities);
+            let item = self.evaluate_candidate(
+                candidate,
+                &spec,
+                request,
+                &inspection,
+                now,
+                admission.as_ref(),
+                class,
+                demand,
+                legacy_ratings,
+                benchmarked,
+                report_selection_cost,
+            );
+            Some(EvaluatedCandidate {
+                observations: ratings
+                    .as_deref()
+                    .filter(|_| specific_class.is_some() || evidence.is_some())
+                    .and_then(|s| s.dimensions(&item.provider, &item.model)),
+                item,
+                spec,
+                capabilities,
+            })
+        }));
+        self.cooldowns.apply_cooldowns(
+            rows.iter_mut()
+                .map(|r| &mut r.item)
+                .filter(|r| r.excluded.is_empty())
+                .map(|r| (r.provider.as_str(), r.model.as_str(), &mut r.availability)),
+            now,
+        );
+        // Take one short lock for the ordered breaker checks, but still call
+        // allow for every eligible row, including cooled rows: an expired
+        // breaker gives exactly one candidate its half-open probe.
+        let mut breaker_open: Vec<_> = rows.iter().map(|r| r.item.excluded.is_empty()).collect();
+        {
+            let mut breakers = self.lock_breakers();
+            let mut start = 0;
+            for group in rows.chunk_by(|a, b| a.item.provider == b.item.provider) {
+                let end = start + group.len();
+                breakers.mark_refusals(&group[0].item.provider, now, &mut breaker_open[start..end]);
+                start = end;
+            }
+        }
+        for (row, breaker_open) in rows.iter_mut().zip(breaker_open) {
+            let row = &mut row.item;
+            if !row.excluded.is_empty() {
+                continue;
+            }
+            let in_cooldown = row.availability == 0.0;
+            if breaker_open {
+                row.availability = 0.0;
+            }
+            row.effective =
+                row.base_priority * row.quality_score * row.availability * row.soft_cooldown;
+            if row.effective <= 0.0 {
+                row.excluded = if in_cooldown {
+                    "cooldown"
+                } else if breaker_open {
+                    "breaker"
+                } else {
+                    "zero_score"
+                }
+                .into();
+            }
+        }
+        let mut order = if let Some(class) = specific_class {
+            self.rank_auto_rows(&mut rows, class, demand, sticky.as_ref(), now_unix)
         } else {
             let valid = rows
                 .iter()
                 .enumerate()
-                .filter(|(_, row)| row.item.excluded.is_empty() && row.effective > 0.0)
+                .filter(|(_, row)| row.item.excluded.is_empty() && row.item.effective > 0.0)
                 .map(|(i, row)| Scored {
                     item: i,
-                    effective: row.effective,
-                    base_priority: row.base_priority,
-                    tier: row.tier,
-                    cooling: row.cooling,
+                    effective: row.item.effective,
+                    base_priority: row.item.base_priority,
+                    tier: row.spec.tier,
+                    cooling: row.item.soft_cooldown < 1.0,
                 })
                 .collect();
             let (mut main, mut reserve) =
@@ -2272,11 +2717,31 @@ impl RoutingBackend {
             }
             order
         };
+        let comparison = evidence
+            .filter(|_| is_auto_model(&request.model))
+            .map(|evidence| {
+                let comparison = self.compare_auto_orders(
+                    request,
+                    header,
+                    &inspection,
+                    &rows,
+                    &order,
+                    sticky.as_ref(),
+                    evidence,
+                    now_unix,
+                );
+                if apply && comparison.ranking.order.iter().copied().ne(0..order.len()) {
+                    order = comparison.ranking.order.iter().map(|&i| order[i]).collect();
+                }
+                comparison
+            });
         let mut pending: Vec<_> = rows.into_iter().map(|row| Some(row.item)).collect();
-        let selected = order
-            .into_iter()
-            .map(|i| pending[i].take().expect("selected row once"));
-        let mut ordered: Vec<_> = selected.collect();
+        let mut ordered = Vec::with_capacity(pending.len());
+        ordered.extend(
+            order
+                .into_iter()
+                .map(|i| pending[i].take().expect("selected row once")),
+        );
         ordered.extend(pending.into_iter().flatten().map(|mut row| {
             if row.excluded.is_empty() {
                 row.excluded = "zero_score".into();
@@ -2284,7 +2749,197 @@ impl RoutingBackend {
             row.effective = 0.0;
             row
         }));
-        (ordered, sticky)
+        (ordered, sticky, comparison)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_auto_orders(
+        &self,
+        request: &ChatCompletionRequest,
+        header: Option<&str>,
+        inspection: &crate::inspector::RequestInspection,
+        rows: &[EvaluatedCandidate],
+        order: &[usize],
+        sticky: Option<&crate::sticky::StickyTicket>,
+        evidence: &AutoSelectionEvidence,
+        now_unix: u64,
+    ) -> AutoSelectionComparison {
+        use crate::intelligence::Freshness;
+        use auto_intelligence::{AdmittedCandidate, B1Ranking};
+
+        let active_user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !matches!(m.role.as_str(), "system" | "developer"))
+            .filter(|m| m.role == "user")
+            .map(heterion_router_core::ChatMessage::text);
+        // Ingress normalizes either hint into the same marker. It cannot
+        // distinguish explicit General from a malformed hint; both keep B0.
+        let hint = header.or_else(|| {
+            request
+                .extra
+                .contains_key(task_class::TASK_CLASS_FIELD)
+                .then(|| {
+                    task_class::request_task_class(request)
+                        .filter(|&class| class != TaskClass::General)
+                        .map_or("", TaskClass::as_str)
+                })
+        });
+        let assessment = task_class::classify_routing_task(
+            hint,
+            request.metadata.as_ref(),
+            active_user.as_deref(),
+            inspection,
+        );
+        let mut comparison = AutoSelectionComparison {
+            assessment,
+            baseline: order
+                .iter()
+                .map(|&i| (rows[i].item.provider.clone(), rows[i].item.model.clone()))
+                .collect(),
+            ranking: B1Ranking {
+                order: (0..order.len()).collect(),
+                reasons: vec![auto_intelligence::B1Reason::Baseline; order.len()],
+                comparable_candidates: 0,
+            },
+            insufficient: vec![None; order.len()],
+        };
+        let Some(class) = assessment
+            .class_for_routing()
+            .filter(|_| active_user.is_some() && request.reasoning_effort.is_none())
+        else {
+            return comparison;
+        };
+        let (Some(demand), Some(policy)) =
+            (Self::auto_task_demand(class), evidence.policies.get(&class))
+        else {
+            return comparison;
+        };
+        // The current General demand has no measured skills. It is an assessed
+        // General request, not the disabled mode, but there is nothing to rank.
+        if demand.scores.is_empty() {
+            return comparison;
+        }
+        let ranking = auto_intelligence::Request {
+            enabled: true,
+            class,
+            required_scores: demand
+                .scores
+                .iter()
+                .map(|(name, &minimum)| (name.clone(), minimum))
+                .collect(),
+            primary_dimension: demand.primary_dimension.as_deref(),
+            band_thresholds: &[0.0, 20.0, 25.0, 30.0, 45.0, 55.0, 65.0],
+            sticky_id: None,
+        };
+        let bound = sticky.and_then(|ticket| ticket.bound.as_ref());
+        let needs_vision = demand.vision || assessment.required.vision;
+        let needs_reasoning = demand.reasoning || assessment.required.reasoning;
+        let needs_tools = demand.tools || assessment.required.tools;
+        let mut scores: Vec<_> = demand
+            .scores
+            .keys()
+            .map(|skill| (skill.clone(), None))
+            .collect();
+        let mut context_fits = HashMap::new();
+        let mut candidates = Vec::with_capacity(order.len());
+        for (pos, &index) in order.iter().enumerate() {
+            let row = &rows[index];
+            let item = &row.item;
+            let (provider, model) = (item.provider.as_str(), item.model.as_str());
+            let sticky = bound == comparison.baseline.get(pos);
+            let debug = item.intelligence.as_ref();
+            let observe = |skill: &str| row.observations.and_then(|dims| dims.get(skill));
+            let fresh =
+                |skill| observe(skill).filter(|o| o.freshness(now_unix) == Freshness::Fresh);
+            let seconds_per_task = debug
+                .and_then(|d| d.primary_dimension.as_deref())
+                .or(ranking.primary_dimension)
+                .and_then(fresh)
+                .and_then(|o| o.time_per_task_min)
+                .map(|minutes| minutes * 60.0)
+                .filter(|s| s.is_finite() && *s >= 0.0);
+            let mut stale = false;
+            for (skill, score) in &mut scores {
+                *score = observe(skill.as_str()).and_then(|observation| {
+                    match observation.freshness(now_unix) {
+                        Freshness::Fresh => observation.score,
+                        freshness => {
+                            stale |= freshness == Freshness::Stale;
+                            None
+                        }
+                    }
+                });
+            }
+            let candidate = auto_intelligence::Candidate {
+                id: model,
+                scores: std::mem::take(&mut scores),
+                stale,
+                cost_class: item.selection_cost.unwrap_or(CostClass::Unknown),
+                request_cost: debug.and_then(|d| d.cost_estimate),
+                seconds_per_task,
+                priority: item.effective,
+                qualified_unknown_mechanical: false,
+                reserve: self.is_local_reserve_provider(provider),
+            };
+            let spec = &row.spec;
+            let reason = if item.soft_cooldown < 1.0 {
+                Some("soft_cooldown")
+            } else if needs_vision && !spec.supports_vision {
+                Some("no_vision")
+            } else if needs_reasoning
+                && !row
+                    .capabilities
+                    .map_or(spec.tier == ModelTier::FrontierReasoning, |caps| {
+                        caps.reasoning
+                    })
+            {
+                Some("no_reasoning")
+            } else if needs_tools && spec.tool_support != ToolSupport::Native {
+                Some("no_native_tools")
+            } else {
+                let limit =
+                    Self::context_limit_with_capabilities(provider, model, row.capabilities);
+                let native = request.responses_input.is_some()
+                    && self.uses_native_responses(provider, model);
+                if !*context_fits.entry((limit, native)).or_insert_with(|| {
+                    crate::context_pruner::prepare_context(
+                        &mut context_request(request, native),
+                        limit,
+                    )
+                    .is_ok()
+                }) {
+                    Some("context")
+                } else {
+                    candidate.exclusion(&ranking)
+                }
+            };
+            comparison.insufficient[pos] = reason;
+            let variant = (!sticky && reason.is_none())
+                .then(|| (evidence.variants)(request, provider, model))
+                .flatten()
+                .filter(|v| v.provider == provider && v.model == model);
+            candidates.push(AdmittedCandidate {
+                variant,
+                reserve: candidate.reserve,
+                band: debug
+                    .and_then(|d| d.band)
+                    .or_else(|| candidate.band(&ranking)),
+                cost_class: candidate.cost_class,
+                request_cost: candidate.request_cost,
+                seconds_per_task: candidate.seconds_per_task,
+                sticky,
+            });
+            scores = candidate.scores;
+        }
+        comparison.ranking = auto_intelligence::rank_candidates_b1(
+            &candidates,
+            demand,
+            Some(policy),
+            &evidence.profiles,
+        );
+        comparison
     }
 
     /// Draw the head of the ladder among the models of its own class.
@@ -2309,9 +2964,9 @@ impl RoutingBackend {
     /// is off as well.
     fn spread_head(
         &self,
-        scored: Vec<Scored<usize>>,
+        mut scored: Vec<Scored<usize>>,
         request: &ChatCompletionRequest,
-        rows: &[Scored<PlanCandidate>],
+        rows: &[impl Borrow<PlanCandidate>],
         cost: impl Fn(usize) -> CostClass,
     ) -> Vec<Scored<usize>> {
         if !self.rotation || scored.len() < 2 {
@@ -2321,29 +2976,27 @@ impl RoutingBackend {
         let floor = head.effective * AUTO_SPREAD_PEER_RATIO;
         // The peers of the head: the run of models that stand next to it and
         // belong to its class.
-        let mut peers: Vec<usize> = Vec::new();
-        for (index, candidate) in scored.iter().enumerate() {
-            if cost(candidate.item) != cost(head.item)
-                || candidate.tier != head.tier
-                || candidate.effective < floor
-                || candidate.cooling
-            {
-                break;
-            }
-            peers.push(index);
-        }
-        if peers.len() < 2 {
+        let head_cost = cost(head.item);
+        let peers = scored
+            .iter()
+            .take_while(|candidate| {
+                !(cost(candidate.item) != head_cost
+                    || candidate.tier != head.tier
+                    || candidate.effective < floor
+                    || candidate.cooling)
+            })
+            .count();
+        if peers < 2 {
             return scored;
         }
         // Equal peers share a provider's weight instead of multiplying it by catalogue size.
-        let provider = |i: usize| rows[scored[i].item].item.provider.as_str();
+        let provider = |i: usize| rows[scored[i].item].borrow().provider.as_str();
         let mut peer_counts = std::collections::HashMap::new();
-        for &i in &peers {
+        for i in 0..peers {
             *peer_counts.entry(provider(i)).or_insert(0_u32) += 1;
         }
-        let weighted: Vec<spread::Weighted<usize>> = peers
-            .iter()
-            .map(|&index| {
+        let weighted: Vec<spread::Weighted<usize>> = (0..peers)
+            .map(|index| {
                 spread::Weighted::new(
                     index,
                     scored[index].base_priority.max(0.0) / f64::from(peer_counts[provider(index)]),
@@ -2352,14 +3005,8 @@ impl RoutingBackend {
             .collect();
         let order = spread::weighted_shuffle(&weighted, spread::request_seed(request));
         let chosen = order[0];
-        let mut spread: Vec<Scored<usize>> = Vec::with_capacity(scored.len());
-        spread.push(scored[chosen].clone());
-        for (index, candidate) in scored.into_iter().enumerate() {
-            if index != chosen {
-                spread.push(candidate);
-            }
-        }
-        spread
+        scored[..=chosen].rotate_right(1);
+        scored
     }
 
     /// The `auto` plan with the numbers that decided every candidate.
@@ -2382,23 +3029,28 @@ impl RoutingBackend {
     #[allow(clippy::too_many_arguments)]
     fn evaluate_candidate(
         &self,
-        candidate: &PoolCandidate,
+        candidate: PoolCandidate,
+        spec: &ModelSpec,
         request: &ChatCompletionRequest,
         inspection: &crate::inspector::RequestInspection,
         now: Instant,
         admission: Option<&crate::free_routes::FreeAdmission>,
         class: Option<TaskClass>,
         demand: Option<&TaskDemand>,
+        ratings: Option<&crate::intelligence::Snapshot>,
+        benchmarked: bool,
+        report_selection_cost: bool,
     ) -> PlanCandidate {
         let mut row = PlanCandidate {
-            provider: candidate.provider.clone(),
-            model: candidate.model.clone(),
+            provider: candidate.provider,
+            model: candidate.model,
             base_priority: candidate.base_priority,
             quality_score: 0.0,
             availability: 0.0,
             soft_cooldown: 0.0,
             effective: 0.0,
             excluded: String::new(),
+            selection_cost: None,
             intelligence: class.map(|task_class| PlanIntelligence {
                 task_class,
                 primary_dimension: demand.and_then(|d| d.primary_dimension.clone()),
@@ -2410,7 +3062,7 @@ impl RoutingBackend {
         };
 
         // 1. Check if backend exists
-        if !self.backends.contains_key(&candidate.provider) {
+        if !self.backends.contains_key(&row.provider) {
             row.excluded = "no_backend".to_string();
             return row;
         }
@@ -2418,7 +3070,7 @@ impl RoutingBackend {
         // A registered Codex executor is already credential-checked at startup.
         // Classify only its route, never inspect accounts or live quota.
         let subscription = class.is_some()
-            && candidate.provider == "codex"
+            && row.provider == "codex"
             && self
                 .backends
                 .get("codex")
@@ -2429,7 +3081,40 @@ impl RoutingBackend {
                 .and_then(|registry| registry.get("codex"))
                 .and_then(|entry| entry.executor.as_deref())
                 == Some("codex");
-        if subscription {
+        if self.auto_provider_override.allow_all {
+            if self.auto_provider_override.excludes(&row.provider) {
+                row.excluded = "excluded_by_auto_policy".into();
+                return row;
+            }
+            // The operator explicitly opened Auto to all providers except
+            // the configured exclusions: admit without a surcharge verdict,
+            // still recording whether the route is provably free.
+            if report_selection_cost {
+                let connections = admission
+                    .map(|a| a.connections(&row.provider))
+                    .unwrap_or(&[]);
+                let free = self.free_gate.as_ref().is_some_and(|gate| {
+                    gate.verdict(
+                        &row.provider,
+                        &row.model,
+                        self.registry.as_deref(),
+                        connections,
+                    )
+                    .is_ok()
+                });
+                let cost = if free {
+                    CostClass::Free
+                } else {
+                    CostClass::Metered
+                };
+                row.selection_cost = Some(cost);
+                if let Some(debug) = row.intelligence.as_mut() {
+                    debug.cost_class = cost;
+                    debug.cost_estimate = free.then_some(0.0);
+                }
+            }
+        } else if subscription {
+            row.selection_cost = Some(CostClass::Subscription);
             if let Some(debug) = row.intelligence.as_mut() {
                 debug.cost_class = CostClass::Subscription;
             }
@@ -2439,17 +3124,18 @@ impl RoutingBackend {
             }
         } else if let Some(gate) = &self.free_gate {
             let connections = admission
-                .map(|a| a.connections(&candidate.provider))
+                .map(|a| a.connections(&row.provider))
                 .unwrap_or(&[]);
             if let Err(refusal) = gate.verdict(
-                &candidate.provider,
-                &candidate.model,
+                &row.provider,
+                &row.model,
                 self.registry.as_deref(),
                 connections,
             ) {
                 row.excluded = refusal.reason().into();
                 return row;
             }
+            row.selection_cost = Some(CostClass::Free);
             if let Some(debug) = row.intelligence.as_mut() {
                 debug.cost_class = CostClass::Free;
                 debug.cost_estimate = Some(0.0);
@@ -2460,9 +3146,6 @@ impl RoutingBackend {
             return row;
         }
 
-        // 2. Load model spec
-        let spec = self.spec_for(&candidate.provider, &candidate.model);
-
         // 3. Vision constraint
         if (inspection.has_images || demand.is_some_and(|d| d.vision)) && !spec.supports_vision {
             row.excluded = "no_vision".to_string();
@@ -2470,8 +3153,8 @@ impl RoutingBackend {
         }
 
         if demand.is_some_and(|d| d.reasoning)
-            && !self
-                .capabilities_of(&candidate.provider, &candidate.model)
+            && !candidate
+                .capabilities
                 .map_or(spec.tier == ModelTier::FrontierReasoning, |caps| {
                     caps.reasoning
                 })
@@ -2495,7 +3178,7 @@ impl RoutingBackend {
                 return row;
             }
             if (needs_native_tools && spec.tool_support != ToolSupport::Native)
-                || crate::model_spec::is_pseudo_tool_model(&candidate.provider, &candidate.model)
+                || crate::model_spec::is_pseudo_tool_model(&row.provider, &row.model)
             {
                 // Exclude pseudo-tool models when tools are requested
                 row.excluded = "pseudo_tools".to_string();
@@ -2504,11 +3187,21 @@ impl RoutingBackend {
         }
 
         // 5. Context filter vs JIT pruning feasibility
-        if inspection.estimated_tokens > spec.context_window
-            && !crate::context_pruner::can_prune_to_fit(request, spec.context_window)
-        {
-            row.excluded = "context".to_string();
-            return row;
+        if inspection.estimated_tokens > spec.context_window {
+            let fits = if request.responses_input.is_some() {
+                let native = self.uses_native_responses(&row.provider, &row.model);
+                crate::context_pruner::prepare_context(
+                    &mut context_request(request, native),
+                    spec.context_window,
+                )
+                .is_ok()
+            } else {
+                crate::context_pruner::can_prune_to_fit(request, spec.context_window)
+            };
+            if !fits {
+                row.excluded = "context".to_string();
+                return row;
+            }
         }
 
         // 6. Factor in inspection.stage weighting if applicable
@@ -2527,45 +3220,35 @@ impl RoutingBackend {
             ) => 1.05,
             _ => 1.0,
         };
-        let adjusted_base = candidate.base_priority * stage_weight;
+        let rating_floor = if benchmarked {
+            None
+        } else {
+            ratings
+                .and_then(|snapshot| {
+                    snapshot
+                        .get(&row.provider, &row.model, "general")
+                        .filter(|o| {
+                            o.freshness(crate::sticky::unix_now())
+                                == crate::intelligence::Freshness::Fresh
+                        })
+                })
+                .and_then(|observation| observation.score)
+                .filter(|score| score.is_finite() && *score > 0.0)
+                .map(|score| score * 5.0)
+        };
+        let rated_base = rating_floor.map_or(candidate.base_priority, |floor| {
+            candidate.base_priority.max(floor)
+        });
+        let adjusted_base = rated_base * stage_weight;
 
         // 7. Dynamic Priority Formula:
         // Effective Priority = Base Priority * Quality Score * Availability State
-        let quality_score = self
-            .quality_tracker
-            .effective_score_at(&candidate.model, now);
-
-        // Availability State: 0.0 if in active cooldown or breaker is tripped; 1.0 if healthy.
-        let in_cooldown =
-            self.cooldowns
-                .is_in_cooldown_at(&candidate.provider, Some(&candidate.model), now);
-        let breaker_open = !self.lock_breakers().allow(&candidate.provider, now);
-        let availability_state = if in_cooldown || breaker_open {
-            0.0
-        } else {
-            1.0
-        };
-
-        let soft_cooldown = self.soft_cooldown_factor(&candidate.provider, &candidate.model, now);
-
-        let effective = adjusted_base * quality_score * availability_state * soft_cooldown;
+        let quality_score = self.quality_tracker.effective_score_at(&row.model, now);
 
         row.base_priority = adjusted_base;
         row.quality_score = quality_score;
-        row.availability = availability_state;
-        row.soft_cooldown = soft_cooldown;
-        row.effective = effective;
-
-        if effective <= 0.0 {
-            row.excluded = if in_cooldown {
-                "cooldown".to_string()
-            } else if breaker_open {
-                "breaker".to_string()
-            } else {
-                "zero_score".to_string()
-            };
-        }
-
+        row.availability = 1.0;
+        row.soft_cooldown = self.soft_cooldown_factor(&row.provider, &row.model, now);
         row
     }
 }
@@ -2699,41 +3382,20 @@ impl ChatBackend for RoutingBackend {
             }
 
             let target_limit = self.context_limit_for(name, target_model);
-            let budget =
-                (target_limit as f64 * crate::context_pruner::TOKEN_BUDGET_SAFETY_FACTOR) as u32;
-            let prompt_tokens = crate::context_pruner::fast_estimate_tokens(&request);
-            let (candidate_req, tokens_compressed) = if prompt_tokens > budget {
-                let mut pruned = request.clone();
-                let (new_tokens, orig_tokens) =
-                    crate::context_pruner::prune_request(&mut pruned, target_limit);
-                if new_tokens > target_limit {
-                    tracing::warn!(
-                        model = target_model,
-                        prompt = new_tokens,
-                        limit = target_limit,
-                        "prompt exceeds context window after pruning; skipping candidate"
-                    );
-                    skipped_too_large = Some(too_large_error(
-                        name,
-                        target_model,
-                        &format!(
-                            "the prompt is {new_tokens} tokens after pruning, the platform's context window is {target_limit} tokens"
-                        ),
-                    ));
-                    continue;
-                }
-                let compressed = orig_tokens.saturating_sub(new_tokens);
-                (
-                    pruned,
-                    if compressed > 0 {
-                        Some(compressed)
-                    } else {
-                        None
-                    },
-                )
-            } else {
-                (request.clone(), None)
-            };
+            let native = self.uses_native_responses(name, target_model);
+            let (candidate_req, tokens_compressed) =
+                match prepare_candidate(&request, target_limit, native) {
+                    Ok(prepared) => prepared,
+                    Err(reason) => {
+                        skipped_too_large = Some(context_preparation_error(
+                            name,
+                            target_model,
+                            target_limit,
+                            reason,
+                        ));
+                        continue;
+                    }
+                };
 
             // A provider whose account budget is smaller than the prompt can
             // never serve it — the refusal is certain, so the ladder moves on
@@ -2872,6 +3534,9 @@ impl ChatBackend for RoutingBackend {
                         return Ok(response);
                     }
                     Err(error) => {
+                        if crate::codex::is_terminal_error(&error) {
+                            return Err(error);
+                        }
                         if is_backend_outage(&error) {
                             self.lock_breakers().record_failure(name, Instant::now());
                         }
@@ -3088,42 +3753,20 @@ impl ChatBackend for RoutingBackend {
                 }
 
                 let target_limit = this.context_limit_for(name, target_model);
-                let budget = (target_limit as f64
-                    * crate::context_pruner::TOKEN_BUDGET_SAFETY_FACTOR)
-                    as u32;
-                let prompt_tokens = crate::context_pruner::fast_estimate_tokens(&request);
-                let (candidate_req, tokens_compressed) = if prompt_tokens > budget {
-                    let mut pruned = request.clone();
-                    let (new_tokens, orig_tokens) =
-                        crate::context_pruner::prune_request(&mut pruned, target_limit);
-                    if new_tokens > target_limit {
-                        tracing::warn!(
-                            model = target_model,
-                            prompt = new_tokens,
-                            limit = target_limit,
-                            "prompt exceeds context window after pruning; skipping candidate"
-                        );
-                        skipped_too_large = Some(too_large_error(
-                            name,
-                            target_model,
-                            &format!(
-                                "the prompt is {new_tokens} tokens after pruning, the platform's context window is {target_limit} tokens"
-                            ),
-                        ));
-                        continue;
-                    }
-                    let compressed = orig_tokens.saturating_sub(new_tokens);
-                    (
-                        pruned,
-                        if compressed > 0 {
-                            Some(compressed)
-                        } else {
-                            None
-                        },
-                    )
-                } else {
-                    (request.clone(), None)
-                };
+                let native = this.uses_native_responses(name, target_model);
+                let (candidate_req, tokens_compressed) =
+                    match prepare_candidate(&request, target_limit, native) {
+                        Ok(prepared) => prepared,
+                        Err(reason) => {
+                            skipped_too_large = Some(context_preparation_error(
+                                name,
+                                target_model,
+                                target_limit,
+                                reason,
+                            ));
+                            continue;
+                        }
+                    };
 
                 // The same rule as in the non-streaming path: a prompt bigger
                 // than the provider's account budget can never be served.
@@ -3190,10 +3833,6 @@ impl ChatBackend for RoutingBackend {
 
                     match stream.next().await {
                         Some(Ok(first)) => {
-                            this.lock_breakers().record_success(name);
-                            this.quality_tracker.record_success(target_model);
-                            this.note_trusted(name, target_model);
-                            this.note_served(name, target_model);
                             this.attribute(
                                 token.as_deref(),
                                 name,
@@ -3206,10 +3845,15 @@ impl ChatBackend for RoutingBackend {
                                 return;
                             }
                             while let Some(item) = stream.next().await {
-                                if tx.send(item).await.is_err() {
+                                let failed = item.is_err();
+                                if tx.send(item).await.is_err() || failed {
                                     return;
                                 }
                             }
+                            this.lock_breakers().record_success(name);
+                            this.quality_tracker.record_success(target_model);
+                            this.note_trusted(name, target_model);
+                            this.note_served(name, target_model);
                             // A terminal SSE frame: the conversation keeps
                             // the candidate that streamed it (ADR-033).
                             if let Some(ticket) = plan_sticky.as_ref()
@@ -3220,6 +3864,10 @@ impl ChatBackend for RoutingBackend {
                             return;
                         }
                         Some(Err(error)) => {
+                            if crate::codex::is_terminal_error(&error) {
+                                let _ = tx.send(Err(error)).await;
+                                return;
+                            }
                             if is_backend_outage(&error) {
                                 this.lock_breakers().record_failure(name, Instant::now());
                             }
@@ -3390,6 +4038,9 @@ fn unavailable_opencode_pool(provider: &str, error: &GatewayError) -> bool {
 mod normal_auto_mix;
 
 #[cfg(test)]
+mod latency;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::EchoBackend;
@@ -3472,6 +4123,369 @@ mod tests {
             vec!["echo".to_string()],
         );
         RoutingBackend::with_breaker_settings(backends, router, 1, 3600)
+    }
+
+    #[tokio::test]
+    async fn codex_context_refusal_stops_auto_without_recording_a_failure_or_success() {
+        use crate::codex::{CONTEXT_LENGTH_EXCEEDED, is_context_length_error};
+        use crate::sticky::{STICKY_SESSION_FIELD, StickyStore};
+        use heterion_router_core::StreamChunk;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RefusesContext(Arc<AtomicUsize>, bool);
+
+        #[async_trait]
+        impl ChatBackend for RefusesContext {
+            fn name(&self) -> &'static str {
+                "context-fixture"
+            }
+
+            async fn complete(
+                &self,
+                _: ChatCompletionRequest,
+            ) -> Result<ChatCompletionResponse, GatewayError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(GatewayError::InvalidRequest(CONTEXT_LENGTH_EXCEEDED.into()))
+            }
+
+            fn stream(&self, _: ChatCompletionRequest) -> ChunkStream {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let chunks = self.1.then(|| Ok(StreamChunk::content("partial")));
+                Box::pin(futures::stream::iter(chunks.into_iter().chain([Err(
+                    GatewayError::InvalidRequest(CONTEXT_LENGTH_EXCEEDED.into()),
+                )])))
+            }
+        }
+
+        for (streaming, partial) in [(false, false), (true, false), (true, true)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let backend: Arc<dyn ChatBackend> = Arc::new(RefusesContext(calls.clone(), partial));
+            let sticky = Arc::new(StickyStore::new(vec![1], 10, 3600));
+            let mut router = RoutingBackend::with_breaker_settings(
+                HashMap::from([
+                    ("codex".into(), backend.clone()),
+                    ("heterion-local".into(), backend),
+                ]),
+                Router::new(vec![], vec![]),
+                1,
+                3600,
+            )
+            .with_intelligence_routing(false)
+            .with_auto_provider_override(true, &[])
+            .with_sticky(sticky.clone());
+            router.registry = Some(Arc::new(ProviderRegistry::load()));
+            let token = "context-fixture";
+            let mut req = stamped("auto", token);
+            req.seed = Some(1218);
+            req.extra.insert(STICKY_SESSION_FIELD.into(), json!(token));
+            let plan = router.auto_plan(&req);
+            let (provider, model) = &plan.steps[0];
+            assert_eq!(provider, "codex");
+            assert_eq!(plan.steps.last().unwrap().0, "heterion-local");
+            let before = router.quality_tracker.effective_score(model);
+
+            let error = if streaming {
+                let mut stream = router.stream(req.clone());
+                if partial {
+                    assert!(stream.next().await.unwrap().is_ok());
+                }
+                let error = stream.next().await.unwrap().unwrap_err();
+                assert!(stream.next().await.is_none());
+                error
+            } else {
+                router.complete(req.clone()).await.unwrap_err()
+            };
+            assert!(is_context_length_error(&error));
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "no retry or fallback");
+            assert!(router.failed_attempts(token).is_empty());
+            assert_eq!(
+                router.attribution(token).provider.as_deref(),
+                partial.then_some("codex")
+            );
+            assert_eq!(router.quality_tracker.effective_score(model), before);
+            assert!(router.cooldowns.is_available(provider, Some(model)));
+            assert!(router.lock_breakers().allow(provider, Instant::now()));
+            assert!(router.served_at.is_empty());
+            let ticket = sticky
+                .ticket(&req, "anonymous", crate::sticky::unix_now())
+                .unwrap();
+            assert!(ticket.bound.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn context_budget_error_keeps_candidate_and_limit_for_complete_and_stream() {
+        let db = memory_db();
+        let router = routing_with_db(&db, &["fixture"]);
+        let mut req = request("fixture/model");
+        let limit = router.context_limit_for("fixture", "model");
+        req.max_completion_tokens = Some(limit);
+        let complete = router.complete(req.clone()).await.unwrap_err();
+        let mut stream = router.stream(req);
+        let streaming = stream.next().await.unwrap().unwrap_err();
+        for error in [complete, streaming] {
+            let GatewayError::InvalidRequest(detail) = error else {
+                panic!("expected a local context refusal, got {error:?}");
+            };
+            assert_eq!(
+                detail,
+                format!(
+                    "request too large for fixture/model: context_budget_exceeded (context limit: {limit} tokens)"
+                )
+            );
+        }
+        assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn b1_shadow_apply_rollback_and_sticky_from_one_ladder() {
+        use crate::sticky::{STICKY_SESSION_FIELD, StickyStore};
+        use auto_intelligence::{
+            B1Policy, B1Reason, BinaryEvidence, ProfileKey, SkillWeight, VariantKey,
+        };
+
+        let db = memory_db();
+        db.connection()
+            .execute_batch(
+                "INSERT INTO model_intelligence
+             (provider,model_id,dimension,score,as_of,source,source_url) VALUES
+             ('fixture','a','general',56,date('now'),'fixture','https://fixture.test'),
+             ('fixture','b','general',56,date('now'),'fixture','https://fixture.test'),
+             ('fixture','weak','general',23,date('now'),'fixture','https://fixture.test')",
+            )
+            .unwrap();
+        let caps: Vec<_> = ["a", "b", "weak"]
+            .into_iter()
+            .map(|model| heterion_router_db::repos::ModelCapabilityRow {
+                provider: "fixture".into(),
+                model_id: model.into(),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                attachment: Some(false),
+                limit_context: Some(128_000),
+                limit_output: None,
+                family: None,
+                real_context: None,
+                tier: None,
+            })
+            .collect();
+        let catalog = Arc::new(crate::catalog::CatalogState::new());
+        catalog.publish(HashMap::from([
+            (
+                "fixture".into(),
+                vec!["a".into(), "b".into(), "weak".into()],
+            ),
+            ("fixture-denied".into(), vec!["denied".into()]),
+            ("heterion-local".into(), vec!["default".into()]),
+        ]));
+        let router = routing_with_db(&db, &["fixture", "fixture-denied", "heterion-local"])
+            .with_catalog_state(catalog)
+            .with_capabilities(Arc::new(CapabilityStore::from_rows(&caps)))
+            .with_auto_provider_override(true, &["fixture-denied"])
+            .with_intelligence_routing(true)
+            .with_rotation(false);
+        router.attach_intelligence(Arc::new(crate::intelligence::IntelligenceStore::load(&db)));
+        let variants = ["a", "b", "weak"].map(|model| VariantKey {
+            provider: "fixture",
+            model,
+            version: "fixture-1",
+            effort: "fixture-default",
+            context_band: "fixture-short",
+            protocol: "fixture-chat",
+        });
+        let policy = |suite| B1Policy {
+            weights: [(
+                "general",
+                SkillWeight {
+                    weight: 1.0,
+                    suite,
+                    source: "synthetic",
+                },
+            )]
+            .into(),
+            min_distinct_tasks: 2,
+        };
+        let mut evidence = AutoSelectionEvidence {
+            policies: [
+                (TaskClass::Io, policy("lookup")),
+                (TaskClass::Design, policy("design")),
+            ]
+            .into(),
+            variants: |_, provider, model| {
+                (["a", "b", "weak"].contains(&model) && provider == "fixture").then_some(
+                    VariantKey {
+                        provider: "fixture",
+                        model: match model {
+                            "a" => "a",
+                            "b" => "b",
+                            _ => "weak",
+                        },
+                        version: "fixture-1",
+                        effort: "fixture-default",
+                        context_band: "fixture-short",
+                        protocol: "fixture-chat",
+                    },
+                )
+            },
+            profiles: Default::default(),
+        };
+        for (suite, counts) in [("lookup", [10, 0, 0]), ("design", [0, 9, 10])] {
+            for (variant, successes) in variants.into_iter().zip(counts) {
+                evidence.profiles.insert(
+                    ProfileKey {
+                        variant,
+                        category: "general",
+                        suite,
+                        source: "synthetic",
+                    },
+                    BinaryEvidence {
+                        successes,
+                        valid: 10,
+                        distinct_tasks: 10,
+                        stale: false,
+                    },
+                );
+            }
+        }
+        let evidence = Arc::new(evidence);
+        let shadow = router
+            .clone()
+            .with_auto_selection(AutoSelectionMode::Shadow(Arc::clone(&evidence)));
+        let apply = router
+            .clone()
+            .with_auto_selection(AutoSelectionMode::Apply(evidence));
+        let rolled_back = apply.clone().with_auto_selection(AutoSelectionMode::Off);
+        let now = Instant::now();
+        let selected = |router: &RoutingBackend, req: &ChatCompletionRequest| {
+            router.auto_plan_at(req, now).steps
+        };
+        let mut req = request("auto");
+        req.seed = Some(1218);
+        req.tools = Some(json!([{"type":"function","function":{"name":"fixture"}}]));
+        let check = |req: &ChatCompletionRequest, class, expected| {
+            let (rows, _, comparison) = shadow.auto_selection_with_hint_at(req, None, now);
+            let baseline = serde_json::to_value(router.auto_selection(req, now).0).unwrap();
+            assert_eq!(serde_json::to_value(rows).unwrap(), baseline);
+            assert_eq!(
+                serde_json::to_value(rolled_back.auto_selection(req, now).0).unwrap(),
+                baseline
+            );
+            let comparison = comparison.unwrap();
+            assert_eq!(comparison.assessment.class, class);
+            assert_eq!(comparison.ranking.comparable_candidates, 2);
+            let b0 = selected(&router, req);
+            let b1 = selected(&apply, req);
+            assert_eq!(b0, selected(&shadow, req));
+            assert_eq!(b0, selected(&rolled_back, req));
+            assert_eq!(b1[0].1, expected);
+            assert_eq!(b1.last().unwrap().0, "heterion-local");
+            assert!(b1.iter().all(|(provider, _)| provider != "fixture-denied"));
+            assert_eq!(b1.len(), b0.len());
+            assert_eq!(b1[0], comparison.baseline[comparison.ranking.order[0]]);
+        };
+        req.messages = vec![ChatMessage::plain("user", "Find the symbol Widget")];
+        check(&req, TaskClass::Io, "a");
+        req.messages = vec![ChatMessage::plain(
+            "user",
+            "Design the concurrent architecture",
+        )];
+        check(&req, TaskClass::Design, "b");
+        assert_eq!(selected(&router, &req)[0].1, "a");
+        let legacy_apply = apply.clone().with_intelligence_routing(false);
+        assert_eq!(selected(&legacy_apply, &req)[0].1, "b");
+        let stamp = |hint| {
+            let mut stamped = req.clone();
+            stamped.metadata = Some(json!({"task_class": hint}));
+            task_class::stamp_task_class(&mut stamped, &Default::default());
+            assert!(stamped.metadata.is_none());
+            stamped
+        };
+        let stamped_design = stamp("design");
+        assert_eq!(selected(&legacy_apply, &stamped_design)[0].1, "b");
+        for hint in ["general", "typo"] {
+            let stamped = stamp(hint);
+            let (_, _, comparison) = apply.auto_selection_with_hint_at(&stamped, None, now);
+            assert!(
+                comparison
+                    .unwrap()
+                    .ranking
+                    .reasons
+                    .iter()
+                    .all(|r| *r == B1Reason::Baseline)
+            );
+        }
+        let (_, _, rejected) =
+            apply.auto_selection_with_hint_at(&stamped_design, Some("typo"), now);
+        assert!(
+            rejected
+                .unwrap()
+                .ranking
+                .reasons
+                .iter()
+                .all(|r| *r == B1Reason::Baseline)
+        );
+        let (_, _, bad_hint) = apply.auto_selection_with_hint_at(&req, Some("typo"), now);
+        assert!(
+            bad_hint
+                .unwrap()
+                .ranking
+                .reasons
+                .iter()
+                .all(|r| *r == B1Reason::Baseline)
+        );
+        let (_, _, general) = apply.auto_selection_with_hint_at(&req, Some("general"), now);
+        assert_eq!(
+            general.unwrap().assessment.class_for_routing(),
+            Some(TaskClass::General)
+        );
+        let (_, _, ambiguous) = apply.auto_selection_with_hint_at(
+            &{
+                let mut r = req.clone();
+                r.messages[0] =
+                    ChatMessage::plain("user", "Find the symbol and design the architecture");
+                r
+            },
+            None,
+            now,
+        );
+        assert_eq!(ambiguous.unwrap().assessment.class_for_routing(), None);
+        req.reasoning_effort = Some("high".into());
+        assert_eq!(selected(&apply, &req), selected(&router, &req));
+        assert_eq!(
+            attempt(&req, "fixture", "a", None).reasoning_effort,
+            req.reasoning_effort
+        );
+        assert_eq!(
+            apply.resolve("fixture/a", &req).unwrap().steps,
+            [("fixture".into(), "a".into())]
+        );
+        req.reasoning_effort = None;
+
+        let sticky = Arc::new(StickyStore::new(vec![1], 10, 3600));
+        sticky.bind("anonymous", "w3-selection", "fixture", "a");
+        req.extra
+            .insert(STICKY_SESSION_FIELD.into(), json!("w3-selection"));
+        let apply = apply.with_rotation(true).with_sticky(sticky);
+        req.extra
+            .insert(task_class::TASK_CLASS_FIELD.into(), json!("design"));
+        // B0 excludes the weak candidate and pins the binding inside its band.
+        let (rows, ticket, comparison) =
+            apply.auto_selection_with_hint_at(&req, Some("design"), now);
+        assert_eq!(ticket.unwrap().bound, Some(("fixture".into(), "a".into())));
+        assert_eq!(rows[0].model, "a");
+        assert_eq!(comparison.unwrap().ranking.reasons[0], B1Reason::Sticky);
+        req.messages
+            .push(ChatMessage::plain("tool", "search for something else"));
+        let (rows, _, comparison) = apply.auto_selection_with_hint_at(&req, Some("design"), now);
+        assert_eq!(rows[0].model, "a");
+        assert!(
+            comparison
+                .unwrap()
+                .ranking
+                .reasons
+                .iter()
+                .all(|r| *r == B1Reason::Baseline)
+        );
     }
 
     #[test]
@@ -3663,6 +4677,278 @@ mod tests {
                 .unwrap()
                 .steps,
             [("agentrouter".to_owned(), "gpt-5.6-sol".to_owned())]
+        );
+    }
+
+    #[test]
+    fn legacy_auto_uses_fresh_general_rating_as_priority_floor() {
+        let db = memory_db();
+        let today: String = db
+            .connection()
+            .query_row("SELECT date('now')", [], |row| row.get(0))
+            .unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO model_intelligence
+                    (provider, model_id, dimension, score, as_of, source, source_url)
+                 VALUES ('agentrouter', 'gpt-5.6-sol', 'general', 60, ?1, 'aa', 'https://example.test/rating')",
+                [&today],
+            )
+            .unwrap();
+        let store = Arc::new(crate::intelligence::IntelligenceStore::load(&db));
+        let snapshot = store.snapshot();
+        assert_eq!(
+            snapshot.observations().count(),
+            1,
+            "today={today} now={}",
+            crate::sticky::unix_now()
+        );
+        let observation = snapshot
+            .get("agentrouter", "gpt-5.6-sol", "general")
+            .expect("fresh rating must be visible");
+        assert_eq!(
+            observation.freshness(crate::sticky::unix_now()),
+            crate::intelligence::Freshness::Fresh,
+            "today={today} as_of={}",
+            observation.as_of
+        );
+        let router = routing_with_db(&db, &["opencode-free", "agentrouter"])
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
+            .with_auto_provider_override(true, &["codex", "deepseek"]);
+        // This fixture rates two historical ids published by its own account.
+        router.catalog.publish(HashMap::from([(
+            "agentrouter".into(),
+            vec!["gpt-5.6-sol".into(), "gpt-6.1-sol".into()],
+        )]));
+        router.attach_intelligence(store);
+        let debug = router.auto_plan_debug(&request("auto"));
+        let rated = debug
+            .iter()
+            .find(|row| row.provider == "agentrouter" && row.model == "gpt-5.6-sol")
+            .unwrap();
+        assert!(
+            (rated.base_priority - 300.0).abs() < 1e-9,
+            "{}",
+            rated.base_priority
+        );
+        let unrated = debug
+            .iter()
+            .find(|row| row.provider == "agentrouter" && row.model == "gpt-6.1-sol")
+            .unwrap();
+        assert!(
+            (unrated.base_priority - 294.0).abs() < 1e-9,
+            "{}",
+            unrated.base_priority
+        );
+    }
+
+    #[test]
+    fn agentrouter_uses_only_the_current_account_catalogue() {
+        let state = Arc::new(crate::catalog::CatalogState::new());
+        let router =
+            routing_with_db(&memory_db(), &["agentrouter"]).with_catalog_state(state.clone());
+        let models = || {
+            router
+                .auto_pool()
+                .into_iter()
+                .filter(|row| row.provider == "agentrouter")
+                .map(|row| row.model)
+                .collect::<Vec<_>>()
+        };
+        state.publish(HashMap::new());
+        assert!(models().is_empty(), "unverified models: {:?}", models());
+        for id in ["deepseek-v4.1-flash", "fixture-next"] {
+            state.publish(HashMap::from([("agentrouter".into(), vec![id.into()])]));
+            assert_eq!(models(), [id]);
+        }
+    }
+
+    #[test]
+    fn auto_catalog_filter_skips_utility_endpoints() {
+        for model in [
+            "text-embedding-3-large",
+            "gemini-3-pro-image-preview",
+            "openai/gpt-4o:batch",
+            "whisper-large-v3",
+            "exa/exa-search",
+            "rerank-v3",
+        ] {
+            assert!(is_auto_catalog_utility(model), "{model} must be filtered");
+        }
+        for model in [
+            "anthropic/claude-opus-5",
+            "gemini-3-flash-preview",
+            "openai/gpt-5.2-codex",
+            "qwen/qwen3.8-27b",
+        ] {
+            assert!(!is_auto_catalog_utility(model), "{model} must stay");
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingBackend {
+        name: &'static str,
+        seen: Arc<Mutex<Vec<ChatCompletionRequest>>>,
+    }
+
+    #[async_trait]
+    impl ChatBackend for RecordingBackend {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        async fn complete(
+            &self,
+            request: ChatCompletionRequest,
+        ) -> Result<ChatCompletionResponse, GatewayError> {
+            self.seen.lock().unwrap().push(request.clone());
+            EchoBackend.complete(request).await
+        }
+        fn stream(&self, request: ChatCompletionRequest) -> ChunkStream {
+            self.seen.lock().unwrap().push(request.clone());
+            EchoBackend.stream(request)
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_fallback_prunes_context_for_smaller_window_model() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut backends: HashMap<String, Arc<dyn ChatBackend>> = HashMap::new();
+        backends.insert(
+            "gemini".into(),
+            Arc::new(StatusBackend {
+                status: 500,
+                name: "gemini",
+            }),
+        );
+        backends.insert(
+            "mistral".into(),
+            Arc::new(RecordingBackend {
+                name: "mistral",
+                seen: seen.clone(),
+            }),
+        );
+        let router = RoutingBackend::new(backends, Router::new(vec![], vec![]))
+            .with_auto_provider_override(true, &["codex", "deepseek"])
+            .with_rotation(false);
+
+        let big = "x".repeat(100_000);
+        let mut messages = vec![
+            ChatMessage::plain("system".to_string(), "Ты аккуратный агент.".to_string()),
+            ChatMessage::plain(
+                "user".to_string(),
+                "Исправь баг и ответь итогом.".to_string(),
+            ),
+        ];
+        for i in 0..12 {
+            let call_id = format!("call_{i}");
+            messages.push(ChatMessage {
+                role: "assistant".into(),
+                content: None,
+                reasoning_content: None,
+                tool_calls: Some(json!([{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}
+                }])),
+                tool_call_id: None,
+                name: None,
+            });
+            messages.push(ChatMessage {
+                role: "tool".into(),
+                content: Some(json!(format!("output {i}: {big}"))),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some(call_id),
+                name: None,
+            });
+        }
+        messages.push(ChatMessage::plain(
+            "assistant".to_string(),
+            "Готово, итог.".to_string(),
+        ));
+        messages.push(ChatMessage::plain(
+            "user".to_string(),
+            "Теперь дай финальный ответ.".to_string(),
+        ));
+        let request = ChatCompletionRequest {
+            model: "heterion-router/auto".into(),
+            messages,
+            ..Default::default()
+        };
+        let before = crate::context_pruner::fast_estimate_tokens(&request);
+        assert!(before > 290_000 && before < 900_000, "before={before}");
+        let response = router
+            .complete(request)
+            .await
+            .expect("smaller-window model must serve the pruned request");
+        assert_eq!(response.model, "codestral-latest");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "gemini failed, then mistral served once");
+        let after = crate::context_pruner::fast_estimate_tokens(&seen[0]);
+        assert!(after <= 256_000, "after={after}");
+        assert!(after < before, "must be pruned: {after} < {before}");
+        assert!(
+            seen[0].messages[2..12]
+                .iter()
+                .any(|m| m.role == "tool" && m.text().starts_with("[Tool Output Digest:")),
+            "old tool outputs must be folded into digests"
+        );
+        assert!(
+            seen[0]
+                .messages
+                .iter()
+                .any(|m| m.role == "tool" && m.text().starts_with("output 11:")),
+            "recent tail must stay verbatim"
+        );
+    }
+
+    #[test]
+    fn auto_provider_override_admits_everything_except_excluded_providers() {
+        let db = memory_db();
+        let router = routing_with_db(&db, &["opencode-free", "agentrouter", "codex", "deepseek"])
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000))
+            .with_auto_provider_override(true, &["codex", "deepseek"]);
+        let req = request("auto");
+        let debug = router.auto_plan_debug(&req);
+        assert!(
+            debug
+                .iter()
+                .any(|row| row.provider == "agentrouter" && row.excluded.is_empty())
+        );
+        assert!(
+            debug
+                .iter()
+                .any(|row| row.provider == "opencode-free" && row.excluded.is_empty())
+        );
+        for provider in ["codex", "deepseek"] {
+            let rows: Vec<_> = debug
+                .iter()
+                .filter(|row| row.provider == provider)
+                .collect();
+            assert!(!rows.is_empty(), "{provider} must be in the pool");
+            assert!(
+                rows.iter()
+                    .all(|row| row.excluded == "excluded_by_auto_policy"),
+                "{provider}: {:?}",
+                rows.iter().map(|row| &row.excluded).collect::<Vec<_>>()
+            );
+        }
+        let steps = router.auto_plan(&req).steps;
+        assert!(steps.iter().any(|(provider, _)| provider == "agentrouter"));
+        assert!(
+            steps
+                .iter()
+                .all(|(provider, _)| provider != "codex" && provider != "deepseek")
+        );
+        // Without the override the legacy free-only admission is unchanged.
+        let legacy = routing_with_db(&db, &["opencode-free", "agentrouter"])
+            .with_free_gate(crate::free_routes::FreeGate::configured().at(1_790_000_000));
+        assert!(
+            legacy
+                .auto_plan(&req)
+                .steps
+                .iter()
+                .all(|(provider, _)| provider == "opencode-free")
         );
     }
 
@@ -3913,6 +5199,27 @@ mod tests {
             .collect();
         let text: String = chunks.iter().filter_map(|c| c.content.clone()).collect();
         assert_eq!(text, "echo: hi");
+    }
+
+    #[tokio::test]
+    async fn w1_incomplete_group_never_reaches_backend() {
+        let mut backends: HashMap<String, Arc<dyn ChatBackend>> = HashMap::new();
+        backends.insert("codex".to_owned(), Arc::new(EchoBackend));
+        let backend = RoutingBackend::new(backends, Router::new(vec![], vec![]));
+        let mut req = request("codex/gpt-6-astra");
+        let mut msg = heterion_router_core::ChatMessage::assistant_text(String::new());
+        msg.tool_calls = Some(
+            serde_json::json!([{"id":"a","type":"function","function":{"name":"mock","arguments":"{}"}}]),
+        );
+        req.messages.push(msg);
+        assert!(matches!(
+            backend.complete(req.clone()).await,
+            Err(GatewayError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            backend.stream(req).next().await,
+            Some(Err(GatewayError::InvalidRequest(_)))
+        ));
     }
 
     #[tokio::test]
@@ -4394,5 +5701,188 @@ mod tests {
         let response = routing.complete(request("test-combo")).await.unwrap();
         assert_eq!(response.model, "grok-4.6");
         assert_eq!(response.choices[0].message.text(), "echo: hi");
+    }
+}
+
+#[cfg(test)]
+mod w0_order {
+    use crate::auto_intelligence::{self, Candidate, CostClass, Request};
+    use crate::task_class::TaskClass;
+
+    const BANDS: &[f64] = &[0.0, 20.0, 25.0, 30.0, 45.0, 55.0, 65.0];
+
+    fn candidate(id: &'static str, seconds: f64, reserve: bool) -> Candidate<'static> {
+        Candidate {
+            id,
+            scores: vec![("general".into(), Some(56.0))],
+            stale: false,
+            cost_class: CostClass::Free,
+            request_cost: Some(0.01),
+            seconds_per_task: Some(seconds),
+            priority: 0.0,
+            qualified_unknown_mechanical: false,
+            reserve,
+        }
+    }
+
+    #[test]
+    fn w0_order() {
+        // Fixed synthetic pool in its original (pre-intelligence) order.
+        let pool = [
+            candidate("local-reserve", 0.1, true),
+            candidate("fast", 1.0, false),
+            candidate("sticky", 10.0, false),
+        ];
+        let baseline = Request {
+            enabled: false,
+            class: TaskClass::Design,
+            required_scores: vec![("general".into(), 55.0)],
+            primary_dimension: Some("general"),
+            band_thresholds: BANDS,
+            sticky_id: None,
+        };
+        assert_eq!(
+            auto_intelligence::rank_candidates(&pool, baseline),
+            [0, 1, 2]
+        );
+
+        let ranked = auto_intelligence::rank_candidates(
+            &pool,
+            Request {
+                enabled: true,
+                class: TaskClass::Design,
+                required_scores: vec![("general".into(), 55.0)],
+                primary_dimension: Some("general"),
+                band_thresholds: BANDS,
+                sticky_id: Some("sticky"),
+            },
+        );
+        let order: Vec<_> = ranked.iter().map(|&i| pool[i].id).collect();
+        assert_eq!(order, ["sticky", "fast", "local-reserve"]);
+    }
+}
+
+#[cfg(test)]
+mod w2_auto_replay {
+    use super::*;
+    use crate::backend::EchoBackend;
+    use crate::sticky::{STICKY_SESSION_FIELD, StickyStore};
+    use heterion_router_core::ChatMessage;
+    use serde_json::json;
+
+    #[test]
+    fn w2_auto_selection_replays_order_and_reasons_with_sticky_and_reserve() {
+        let backends: HashMap<String, Arc<dyn ChatBackend>> =
+            ["codex", "heterion-local", "fixture-denied"]
+                .into_iter()
+                .map(|provider| {
+                    (
+                        provider.into(),
+                        Arc::new(EchoBackend) as Arc<dyn ChatBackend>,
+                    )
+                })
+                .collect();
+        let catalog = Arc::new(crate::catalog::CatalogState::new());
+        let sticky = Arc::new(StickyStore::new(vec![1], 10, 3600));
+        let mut router = RoutingBackend::new(backends, Router::new(vec![], vec![]))
+            .with_catalog_state(Arc::clone(&catalog))
+            .with_auto_provider_override(true, &["fixture-denied"])
+            .with_intelligence_routing(true)
+            .with_rotation(true)
+            .with_sticky(Arc::clone(&sticky));
+        // Only provider metadata (including the local reserve marker) is needed.
+        router.registry = Some(Arc::new(ProviderRegistry::load()));
+
+        let mut request = ChatCompletionRequest {
+            model: "auto".into(),
+            messages: vec![ChatMessage::plain("user", "hi")],
+            seed: Some(1218),
+            ..Default::default()
+        };
+        request
+            .extra
+            .insert(STICKY_SESSION_FIELD.into(), json!("w2-replay"));
+        request
+            .extra
+            .insert(task_class::TASK_CLASS_FIELD.into(), json!("general"));
+        let now = Instant::now();
+        let select = || router.auto_selection(&request, now);
+        let publish = |reverse: bool| {
+            let mut entries = [
+                (
+                    "codex".into(),
+                    vec!["fixture-c".into(), "fixture-a".into(), "fixture-b".into()],
+                ),
+                ("heterion-local".into(), vec!["default".into()]),
+                ("fixture-denied".into(), vec!["fixture-off".into()]),
+            ];
+            if reverse {
+                entries[0].1.reverse();
+                entries.reverse();
+            }
+            catalog.publish(HashMap::from(entries));
+        };
+        publish(false);
+        let (unbound_rows, _) = select();
+        let head = &unbound_rows[0];
+        assert_eq!(head.provider, "codex");
+        assert!(head.excluded.is_empty());
+        let bound = if head.model == "fixture-c" {
+            "fixture-b"
+        } else {
+            "fixture-c"
+        };
+
+        for (provider, model) in [("codex", bound), ("heterion-local", "default")] {
+            sticky.bind("anonymous", "w2-replay", provider, model);
+            let expected_binding = Some((provider.to_owned(), model.to_owned()));
+            let (rows, ticket) = select();
+            let ticket = ticket.expect("sticky session must produce a ticket");
+            assert_eq!(ticket.bound, expected_binding);
+
+            let selected: Vec<_> = rows.iter().filter(|row| row.excluded.is_empty()).collect();
+            // The pool also contains the curated ladder. Check the fixture subset
+            // separately; replay below still compares every row and reason.
+            let fixtures: Vec<_> = selected
+                .iter()
+                .filter(|row| {
+                    row.model.starts_with("fixture-")
+                        || row.provider == "heterion-local" && row.model == "default"
+                })
+                .collect();
+            assert_eq!(fixtures.len(), 4);
+            assert!(fixtures[..3].iter().all(|row| row.provider == "codex"));
+            let expected_head = if provider == "codex" {
+                bound
+            } else {
+                head.model.as_str()
+            };
+            assert_eq!(selected[0].model, expected_head);
+            assert_eq!(fixtures[3].provider, "heterion-local");
+            assert_eq!(fixtures[3].model, "default");
+            assert!(rows.iter().any(|row| {
+                row.provider == "fixture-denied"
+                    && row.model == "fixture-off"
+                    && row.excluded == "excluded_by_auto_policy"
+            }));
+
+            let expected = serde_json::to_value(rows).unwrap();
+            for i in 0..8 {
+                // Replay the same logical snapshot in both insertion orders.
+                if i == 4 {
+                    publish(true);
+                }
+                let (replay, replay_ticket) = select();
+                let replay_ticket = replay_ticket.expect("sticky session must persist");
+                assert_eq!(replay_ticket.bound, expected_binding);
+                assert_eq!(replay_ticket.fingerprint, ticket.fingerprint);
+                assert_eq!(
+                    serde_json::to_value(replay).unwrap(),
+                    expected,
+                    "replay {i}"
+                );
+            }
+            publish(false);
+        }
     }
 }

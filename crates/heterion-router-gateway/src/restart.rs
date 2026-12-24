@@ -69,15 +69,29 @@ pub fn kickstart_argv(label: &str, uid: &str) -> Option<Vec<String>> {
     })
 }
 
-/// Whether launchd currently supervises `label` in this user's domain.
+// A registered job may belong to a separate gateway (typically 20128).
+// Only accept the job's own PID, never a nested entry or an environment value.
+fn job_matches(output: &str, pid: u32) -> bool {
+    let mut ids = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("\tpid = "));
+    ids.next().and_then(|id| id.trim().parse::<u32>().ok()) == Some(pid) && ids.next().is_none()
+}
+
+/// Whether launchd supervises this process under the requested label.
 pub fn is_supervised(label: &str, uid: &str) -> bool {
+    if !is_valid_target_part(label) || !is_valid_target_part(uid) {
+        return false;
+    }
     std::process::Command::new("launchctl")
         .args(["print", &format!("gui/{uid}/{label}")])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && job_matches(&String::from_utf8_lossy(&out.stdout), std::process::id())
+        })
 }
 
 /// Fire the detached restart. Returns once the child is spawned — the actual
@@ -175,6 +189,15 @@ mod tests {
             !error.to_string().contains("com.example.svc;"),
             "the message must not echo the hostile label verbatim"
         );
+    }
+
+    #[test]
+    fn registered_service_must_own_the_calling_process() {
+        let listing = "gui/501/example = {\n\tpid = 2156\n\t\tpid = 984\n}";
+        assert!(job_matches(listing, 2156));
+        assert!(!job_matches(listing, 984));
+        assert!(!job_matches("state = waiting", 984));
+        assert!(!job_matches("\tpid = 984\n\tpid = 2156", 984));
     }
 
     #[test]

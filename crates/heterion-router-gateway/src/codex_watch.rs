@@ -6,12 +6,39 @@
 //! chat completion, never rotates the active account, and never falls back to
 //! a direct connection for an account pinned to a proxy.
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
+
+use futures::{StreamExt, stream};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use heterion_router_http::client::{HttpClient, HttpError};
 use serde_json::Value;
 
-use super::{CodexBackend, CodexCredential, REFRESH_SKEW_SECS, expires_within, now_unix};
+use super::{
+    CodexBackend, CodexCredential, DEFAULT_LIMIT_COOLDOWN_SECS, REFRESH_SKEW_SECS, Rotation,
+    SHORT_PREFLIGHT_PCT, SHORT_RESERVE_PCT, expires_within, now_unix,
+};
+
+const PREFLIGHT_BUDGET: Duration = Duration::from_millis(1500);
+const PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const PREFLIGHT_CONCURRENCY: usize = 4;
+
+pub(super) struct QuotaProbes {
+    batch: Arc<Mutex<()>>,
+    attempted: Vec<Mutex<Option<Instant>>>,
+}
+
+impl QuotaProbes {
+    pub(super) fn new(count: usize) -> Self {
+        Self {
+            batch: Arc::default(),
+            attempted: (0..count).map(|_| Mutex::default()).collect(),
+        }
+    }
+}
 
 /// Poll cadence: once immediately on spawn, then every five minutes.
 pub(crate) const QUOTA_POLL_SECS: u64 = 300;
@@ -75,8 +102,85 @@ impl CodexBackend {
         };
         let count = self.len();
         for index in 0..count {
-            self.poll_account_quota(index, &usage_url).await;
+            self.poll_account_quota(index, &usage_url, None).await;
         }
+    }
+
+    /// Fill gaps while the active account approaches its reserve, or before
+    /// choosing a new pin from a mixture of measured and unmeasured accounts.
+    pub(super) async fn preflight_quota(
+        &self,
+        excluded: &HashSet<usize>,
+        budget: &mut Option<Instant>,
+    ) {
+        if self.rotation != Rotation::QuotaFailover || self.len() < 2 {
+            return;
+        }
+        let now = now_unix();
+        let active = self.active_index();
+        let near_reserve = active.is_some_and(|index| {
+            self.quota_windows(index)
+                .short
+                .is_some_and(|w| w.fresh(now) && w.remaining_pct <= SHORT_PREFLIGHT_PCT)
+        });
+        if !near_reserve
+            && active.is_some_and(|index| {
+                !excluded.contains(&index)
+                    && self.health_at(index).usable(now)
+                    && !self.quota_windows(index).blocks(now, SHORT_RESERVE_PCT)
+            })
+        {
+            return;
+        }
+        let Some(usage_url) = self.quota_usage_url() else {
+            return;
+        };
+        let mut measured_week = false;
+        let mut candidates = Vec::new();
+        for index in 0..self.len() {
+            if excluded.contains(&index)
+                || active == Some(index)
+                || !self.health_at(index).usable(now)
+            {
+                continue;
+            }
+            let windows = self.quota_windows(index);
+            if windows.blocks(now, SHORT_RESERVE_PCT) {
+                continue;
+            }
+            let weekly_fresh = windows.weekly.is_some_and(|w| w.fresh(now));
+            measured_week |= weekly_fresh;
+            if !weekly_fresh || !windows.short.is_some_and(|w| w.fresh(now)) {
+                candidates.push(index);
+            }
+        }
+        if candidates.is_empty() || (!near_reserve && !measured_week && active.is_none()) {
+            return;
+        }
+        let deadline = *budget.get_or_insert_with(|| Instant::now() + PREFLIGHT_BUDGET);
+        if Instant::now() >= deadline {
+            return;
+        }
+        if let Ok(guard) = self.quota_probes.batch.clone().try_lock_owned() {
+            let backend = self.clone();
+            // Do not cancel an in-progress OAuth refresh when a request's wait
+            // budget expires. The same worker also coalesces parallel requests.
+            tokio::spawn(async move {
+                let _guard = guard;
+                stream::iter(candidates)
+                    .for_each_concurrent(PREFLIGHT_CONCURRENCY, |index| {
+                        let backend = &backend;
+                        let usage_url = &usage_url;
+                        async move {
+                            backend
+                                .poll_account_quota(index, usage_url, Some(deadline))
+                                .await;
+                        }
+                    })
+                    .await;
+            });
+        }
+        let _ = tokio::time::timeout_at(deadline, self.quota_probes.batch.lock()).await;
     }
 
     /// The usage endpoint shares the configured Responses origin and prefix,
@@ -86,17 +190,38 @@ impl CodexBackend {
         Some(format!("{base}{USAGE_PATH}"))
     }
 
-    async fn poll_account_quota(&self, index: usize, usage_url: &str) {
+    async fn poll_account_quota(&self, index: usize, usage_url: &str, deadline: Option<Instant>) {
         let Some(mut credential) = self.credential_at(index) else {
             return;
         };
         let Some(connection_id) = credential.connection_id.clone() else {
             return;
         };
-        let health = self.health_at(index);
-        if health.disabled || health.needs_relogin || health.proxy_down {
+        let probe = &self.quota_probes.attempted[index];
+        let mut attempted = if let Some(deadline) = deadline {
+            let Ok(guard) = tokio::time::timeout_at(deadline, probe.lock()).await else {
+                return;
+            };
+            if Instant::now() >= deadline {
+                return;
+            }
+            guard
+        } else {
+            let Ok(guard) = probe.try_lock() else { return };
+            guard
+        };
+        let now = now_unix();
+        let windows = self.quota_windows(index);
+        if !self.health_at(index).usable(now)
+            || attempted.is_some_and(|at| at.elapsed() < PROBE_RETRY_INTERVAL)
+            || (deadline.is_some()
+                && (windows.blocks(now, SHORT_RESERVE_PCT)
+                    || (windows.weekly.is_some_and(|w| w.fresh(now))
+                        && windows.short.is_some_and(|w| w.fresh(now)))))
+        {
             return;
         }
+        *attempted = Some(Instant::now());
         if expires_within(credential.expires_at.as_deref(), REFRESH_SKEW_SECS)
             && credential.refresh_token.is_some()
         {
@@ -117,7 +242,10 @@ impl CodexBackend {
         };
         let mut refreshed = false;
         loop {
-            let previous = self.quota_cache.get(connection_id.as_str());
+            if !self.health_at(index).usable(now_unix()) {
+                return;
+            }
+            let previous = self.quota_windows(index);
             let attempt = tokio::time::timeout(
                 QUOTA_REQUEST_TIMEOUT,
                 fetch_usage(http, usage_url, &credential),
@@ -132,11 +260,22 @@ impl CodexBackend {
                     return;
                 }
                 Ok(Ok(payload)) => {
+                    if payload
+                        .pointer("/rate_limit/allowed")
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                        || payload
+                            .pointer("/rate_limit/limit_reached")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    {
+                        self.mark_cooldown(index, DEFAULT_LIMIT_COOLDOWN_SECS);
+                    }
                     match crate::account_quota::parse_usage(&payload, now_unix()) {
                         Some(reading) => {
                             self.quota_cache.put_if_unchanged(
                                 connection_id.as_str(),
-                                previous.as_ref(),
+                                previous,
                                 reading,
                             );
                         }
@@ -165,14 +304,15 @@ impl CodexBackend {
                         }
                     }
                 }
-                Ok(Err(UsageError::Http(HttpError::Egress(reason)))) => {
-                    // Fail closed: never retry this account directly.
-                    self.edit_health(index, |health| health.proxy_down = true);
-                    tracing::warn!(
-                        account = %connection_id,
-                        reason = %reason,
-                        "codex quota watch: account egress failed; marked proxy_down, no direct fallback"
-                    );
+                Ok(Err(UsageError::Http(
+                    error @ (HttpError::Egress(_)
+                    | HttpError::Status {
+                        status: 401 | 402 | 403 | 429,
+                        ..
+                    }),
+                ))) => {
+                    // Apply the same account health policy as the serving path.
+                    self.classify(index, error, false);
                     return;
                 }
                 Ok(Err(UsageError::Http(error))) => {

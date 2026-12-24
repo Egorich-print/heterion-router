@@ -1125,12 +1125,25 @@ impl ModelsLimitsView {
             |result, view: &mut Self, cx| {
                 view.syncing = false;
                 match result {
-                    Ok(_) => {
-                        view.sync_note = Some((true, "Синхронизация завершена"));
+                    Ok(result) => {
+                        view.sync_note = Some(match result["failures"].as_array() {
+                            Some(errors) if errors.is_empty() => (true, "Синхронизация завершена"),
+                            Some(_) => (false, "Не все подключения обновлены"),
+                            None => (false, "Неизвестный результат синхронизации"),
+                        });
                         view.refresh(cx);
                     }
                     Err(error) => {
-                        view.sync_note = Some((false, "Не удалось синхронизировать провайдеров"));
+                        let note = match error.status {
+                            0 if error.message == "timeout" => {
+                                "Время ожидания истекло. Прочитайте снимки позже"
+                            }
+                            0 => "Нет ответа от шлюза. Проверьте подключение",
+                            401 | 403 => "Недостаточно прав для синхронизации",
+                            503 => "Сервис синхронизации недоступен",
+                            _ => "Ошибка ответа шлюза при синхронизации",
+                        };
+                        view.sync_note = Some((false, note));
                         if theme::is_auth_error(&error) {
                             crate::app::report_error(cx, &error);
                         }

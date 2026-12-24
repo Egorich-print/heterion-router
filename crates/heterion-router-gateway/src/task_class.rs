@@ -196,6 +196,151 @@ fn infer_task(prompt: &str, tools: &[&str], i: &RequestInspection) -> Option<Tas
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskComplexity {
+    Low,
+    Medium,
+    High,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskConfidence {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskRisk {
+    Low,
+    Elevated,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequiredCapabilities {
+    pub reasoning: bool,
+    pub tools: bool,
+    pub vision: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskAssessment {
+    pub class: TaskClass,
+    pub source: ClassSource,
+    pub complexity: TaskComplexity,
+    pub confidence: TaskConfidence,
+    pub required: RequiredCapabilities,
+    pub risk: TaskRisk,
+}
+
+impl TaskAssessment {
+    /// None means leave the B0 order unchanged, not apply the General profile.
+    pub fn class_for_routing(&self) -> Option<TaskClass> {
+        (self.confidence != TaskConfidence::Low).then_some(self.class)
+    }
+}
+
+/// Assess a new task for opt-in routing, without changing the B0 classifier.
+/// Pass hints before ingress consumes them (an invalid header is Some(""),
+/// not None). The first supplied hint wins; malformed hints keep B0.
+/// Pass only the active user turn: None for tool/assistant continuations,
+/// Some("") for a new non-text turn. Tool output and system text are not cues.
+/// The result contains no request text and does not grant capabilities.
+pub fn classify_routing_task(
+    header: Option<&str>,
+    metadata: Option<&Value>,
+    user_task: Option<&str>,
+    inspection: &RequestInspection,
+) -> TaskAssessment {
+    use TaskClass::*;
+
+    let hint = header
+        .map(|value| (TaskClass::parse_hint(value), ClassSource::Header))
+        .or_else(|| {
+            let value = metadata?.get("task_class")?;
+            Some((
+                value.as_str().and_then(TaskClass::parse_hint),
+                ClassSource::Metadata,
+            ))
+        });
+    let (class, source, confidence) = match hint {
+        Some((Some(class), source)) => (class, source, TaskConfidence::High),
+        Some((None, source)) => (General, source, TaskConfidence::Low),
+        None => match user_task.and_then(|task| infer_routing_task(task, inspection.has_images)) {
+            Some(class) => (class, ClassSource::Heuristic, TaskConfidence::Medium),
+            None => (General, ClassSource::Fallback, TaskConfidence::Low),
+        },
+    };
+    let complexity = match class {
+        Mechanical | Io => TaskComplexity::Low,
+        Edit | Test | Vision => TaskComplexity::Medium,
+        Debug | Design | Review => TaskComplexity::High,
+        General => TaskComplexity::Unknown,
+    };
+    // Task-level risk estimate, not the request's privacy or authorization policy.
+    let risk = match class {
+        Mechanical | Edit | Test | Debug | Design | Review => TaskRisk::Elevated,
+        Io | Vision => TaskRisk::Low,
+        General => TaskRisk::Unknown,
+    };
+    TaskAssessment {
+        class,
+        source,
+        complexity,
+        confidence,
+        required: RequiredCapabilities {
+            reasoning: matches!(class, Debug | Design | Review),
+            tools: inspection.has_tools,
+            vision: inspection.has_images || class == Vision,
+        },
+        risk,
+    }
+}
+
+fn infer_routing_task(task: &str, has_images: bool) -> Option<TaskClass> {
+    use TaskClass::*;
+
+    // ponytail: short EN/RU lexical cues only; expand from offline fixtures.
+    // Don't scan a partial prompt: a later cue could make it ambiguous.
+    if task.len() > 4096 {
+        return None;
+    }
+    let mut text = String::from(" ");
+    for word in task
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        text.push_str(&word.to_lowercase());
+        text.push(' ');
+    }
+    let cues: [(TaskClass, &[&str]); 8] = [
+        (Mechanical, &[" rename ", " move file ", " переименуй "]),
+        (Io, &[" find the symbol ", " search for ", " найди символ "]),
+        (Edit, &[" edit the file ", " apply patch ", " измени файл "]),
+        (Test, &[" run tests ", " test suite ", " запусти тесты "]),
+        (Debug, &[" debug ", " root cause ", " отладь "]),
+        (Design, &[" architecture ", " trade off ", " архитектуру "]),
+        (Review, &[" code review ", " review the code ", " ревью "]),
+        (
+            Vision,
+            &[" describe the image ", " ocr ", " опиши изображение "],
+        ),
+    ];
+    let mut classes = cues.into_iter().filter_map(|(class, terms)| {
+        terms
+            .iter()
+            .any(|term| text.contains(term))
+            .then_some(class)
+    });
+    match (classes.next(), classes.next()) {
+        (Some(class), None) => Some(class),
+        (None, None) if has_images && task.trim().is_empty() => Some(Vision),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDemandsFile {
@@ -417,6 +562,129 @@ mod tests {
             TaskClass::Vision
         );
     }
+    #[test]
+    fn routing_header_then_metadata_then_local_and_explicit_general() {
+        let i = insp(AgentStage::Planning, false, false);
+        let metadata = serde_json::json!({"task_class": "review"});
+        let task = Some("Design the architecture for concurrent workers");
+        for (header, metadata, class, source, confidence) in [
+            (
+                Some(" EDIT "),
+                Some(&metadata),
+                TaskClass::Edit,
+                ClassSource::Header,
+                TaskConfidence::High,
+            ),
+            (
+                None,
+                Some(&metadata),
+                TaskClass::Review,
+                ClassSource::Metadata,
+                TaskConfidence::High,
+            ),
+            (
+                None,
+                None,
+                TaskClass::Design,
+                ClassSource::Heuristic,
+                TaskConfidence::Medium,
+            ),
+            (
+                Some("general"),
+                Some(&metadata),
+                TaskClass::General,
+                ClassSource::Header,
+                TaskConfidence::High,
+            ),
+        ] {
+            let a = classify_routing_task(header, metadata, task, &i);
+            assert_eq!(
+                (a.class, a.source, a.confidence),
+                (class, source, confidence)
+            );
+            assert_eq!(a.class_for_routing(), Some(class));
+        }
+    }
+
+    #[test]
+    fn routing_invalid_hint_stops_precedence_and_keeps_b0() {
+        let i = insp(AgentStage::Planning, false, true);
+        let good = serde_json::json!({"task_class": "review"});
+        let bad = serde_json::json!({"task_class": 42});
+        for (header, metadata, source) in [
+            (Some("not-a-class"), &good, ClassSource::Header),
+            (None, &bad, ClassSource::Metadata),
+        ] {
+            let a = classify_routing_task(header, Some(metadata), Some("Run tests"), &i);
+            assert_eq!((a.class, a.source), (TaskClass::General, source));
+            assert_eq!(a.confidence, TaskConfidence::Low);
+            assert_eq!(a.class_for_routing(), None);
+            assert!(a.required.vision);
+        }
+    }
+
+    #[test]
+    fn routing_ambiguous_or_tool_continuation_keeps_b0() {
+        let active = insp(AgentStage::Planning, true, false);
+        let recovery = insp(AgentStage::ErrorRecovery, true, false);
+        for (task, i) in [
+            (Some("Run tests and design the architecture"), &active),
+            (Some("Please help"), &active),
+            (None, &recovery),
+        ] {
+            let a = classify_routing_task(None, None, task, i);
+            assert_eq!(
+                (a.class, a.source),
+                (TaskClass::General, ClassSource::Fallback)
+            );
+            assert_eq!(
+                (a.complexity, a.risk),
+                (TaskComplexity::Unknown, TaskRisk::Unknown)
+            );
+            assert_eq!(a.confidence, TaskConfidence::Low);
+            assert_eq!(a.class_for_routing(), None);
+            assert!(a.required.tools);
+        }
+    }
+
+    #[test]
+    fn routing_same_tools_different_user_task_and_capabilities() {
+        let i = insp(AgentStage::Planning, true, false);
+        let lookup = classify_routing_task(None, None, Some("Find the symbol Widget"), &i);
+        let design = classify_routing_task(None, None, Some("Design the architecture"), &i);
+        assert_eq!(lookup.class_for_routing(), Some(TaskClass::Io));
+        assert_eq!(design.class_for_routing(), Some(TaskClass::Design));
+        assert_eq!(
+            (lookup.complexity, lookup.risk),
+            (TaskComplexity::Low, TaskRisk::Low)
+        );
+        assert_eq!(
+            (design.complexity, design.risk),
+            (TaskComplexity::High, TaskRisk::Elevated)
+        );
+        assert_eq!(
+            design.required,
+            RequiredCapabilities {
+                reasoning: true,
+                tools: true,
+                vision: false,
+            },
+        );
+    }
+
+    #[test]
+    fn routing_images_keep_vision_even_with_explicit_nonvision_class() {
+        let i = insp(AgentStage::Planning, false, true);
+        let image_only = classify_routing_task(None, None, Some(""), &i);
+        assert_eq!(image_only.class_for_routing(), Some(TaskClass::Vision));
+        let unknown = classify_routing_task(None, None, Some("Please help"), &i);
+        assert_eq!(unknown.class_for_routing(), None);
+        assert!(unknown.required.vision);
+        let hinted = classify_routing_task(Some("review"), None, Some(""), &i);
+        assert_eq!(hinted.class_for_routing(), Some(TaskClass::Review));
+        assert!(hinted.required.vision);
+    }
+
     #[test]
     fn json_seed_loads_and_version_is_checked() {
         let file = parse_task_demands(include_str!(

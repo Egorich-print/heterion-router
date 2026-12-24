@@ -153,6 +153,9 @@ pub fn estimate_prompt_tokens(request: &ChatCompletionRequest) -> u32 {
     if let Some(tools) = &request.tools {
         bytes += tools.to_string().len();
     }
+    if let Some(format) = &request.response_format {
+        bytes += format.to_string().len();
+    }
     bytes_to_tokens(bytes)
 }
 

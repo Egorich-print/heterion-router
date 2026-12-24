@@ -13,6 +13,7 @@
 //! one place; see docs/adr/ADR-037.
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use heterion_router_core::{
     ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage, GatewayError,
     StreamChunk, Usage,
@@ -24,12 +25,15 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::account_quota::Windows;
 use crate::backend::{Attribution, ChatBackend, ChunkStream, openai_request_body, request_token};
+use crate::context_pruner::{fast_estimate_tokens, model_context_limit_for, prepare_context};
 use crate::responses::{
     MissingTerminal, pump_sse_stream, pump_sse_stream_proxied, responses_event_handler,
 };
@@ -63,6 +67,8 @@ const AUTH_COOLDOWN_SECS: u64 = 15 * 60;
 const DEFAULT_LIMIT_COOLDOWN_SECS: u64 = 60;
 /// Refresh this long before expiry.
 const REFRESH_SKEW_SECS: i64 = 60;
+const SHORT_RESERVE_PCT: f64 = 5.0;
+const SHORT_PREFLIGHT_PCT: f64 = 10.0;
 
 /// How accounts rotate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,9 +151,151 @@ enum Failure {
     Fatal(GatewayError),
 }
 
-struct Attempt {
-    response: reqwest::Response,
-    _permit: OwnedSemaphorePermit,
+pub(crate) const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+
+fn context_length_error() -> GatewayError {
+    GatewayError::InvalidRequest(CONTEXT_LENGTH_EXCEEDED.into())
+}
+
+/// Final Codex context refusal: do not fall back or count it as a provider fault.
+pub(crate) fn is_context_length_error(error: &GatewayError) -> bool {
+    matches!(error, GatewayError::InvalidRequest(code) if code == CONTEXT_LENGTH_EXCEEDED)
+}
+
+const TERMINAL: &str = "[codex terminal] ";
+const UNFINISHED_TOOL: &str = "upstream stream ended before tool call completed";
+
+/// The request must not be sent to another candidate (nor retried by routing).
+pub(crate) fn is_terminal_error(error: &GatewayError) -> bool {
+    is_context_length_error(error)
+        || match error {
+            GatewayError::Upstream(message) => {
+                message.starts_with(TERMINAL)
+                    || message
+                        .strip_prefix("upstream status ")
+                        .and_then(|rest| rest.split_once(' '))
+                        .is_some_and(|(status, detail)| {
+                            status.parse::<u16>().is_ok() && detail.starts_with(TERMINAL)
+                        })
+            }
+            GatewayError::Egress(message)
+            | GatewayError::InvalidRequest(message)
+            | GatewayError::UnknownModel(message) => message.starts_with(TERMINAL),
+        }
+}
+
+fn terminal_error(error: GatewayError) -> GatewayError {
+    if is_terminal_error(&error) {
+        return error;
+    }
+    match error {
+        GatewayError::Upstream(message) => {
+            // HTTP retry refusals have already been sanitized by classify.
+            if let Some((status, detail)) = message
+                .strip_prefix("upstream status ")
+                .and_then(|rest| rest.split_once(": "))
+                .filter(|(status, _)| status.parse::<u16>().is_ok())
+            {
+                // Keep the existing status parser working; the marker precedes
+                // the colon that normally precedes untrusted HTTP body text.
+                return GatewayError::Upstream(format!(
+                    "upstream status {status} {TERMINAL}{detail}"
+                ));
+            }
+            // The Responses translator emits only safe summaries. A free-form
+            // transport error, on the other hand, may include the endpoint.
+            let detail = if message == "upstream error"
+                || message.starts_with("upstream error ")
+                || matches!(
+                    message.as_str(),
+                    "upstream stream ended before terminal event"
+                        | UNFINISHED_TOOL
+                        | "upstream sse event exceeded the decoder limit"
+                ) {
+                &message
+            } else {
+                "upstream transport failed"
+            };
+            if let Some(status) = detail
+                .rsplit_once(" status=")
+                .map(|(_, status)| status)
+                .filter(|status| {
+                    status
+                        .parse::<u16>()
+                        .is_ok_and(|status| (400..=599).contains(&status))
+                })
+            {
+                return GatewayError::Upstream(format!(
+                    "upstream status {status} {TERMINAL}{detail}"
+                ));
+            }
+            GatewayError::Upstream(format!("{TERMINAL}{detail}"))
+        }
+        GatewayError::Egress(_) => GatewayError::Egress(format!("{TERMINAL}egress unavailable")),
+        GatewayError::InvalidRequest(message) => {
+            GatewayError::InvalidRequest(format!("{TERMINAL}{message}"))
+        }
+        GatewayError::UnknownModel(message) => {
+            GatewayError::UnknownModel(format!("{TERMINAL}{message}"))
+        }
+    }
+}
+
+fn upstream_error_code(data: &Value) -> Option<&str> {
+    [
+        "/response/error/code",
+        "/error/code",
+        "/code",
+        "/response/code",
+    ]
+    .into_iter()
+    .find_map(|path| data.pointer(path).and_then(Value::as_str))
+}
+
+struct ToolFrame {
+    item_id: Option<String>,
+    call_id: Option<String>,
+    output_index: Option<i64>,
+}
+
+impl ToolFrame {
+    fn from_event(event_type: &str, data: &Value) -> Option<Self> {
+        let item_id = match event_type {
+            "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done" => data.get("item_id"),
+            "response.output_item.added" | "response.output_item.done"
+                if data
+                    .pointer("/item/type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind.ends_with("_call")) =>
+            {
+                data.pointer("/item/id")
+            }
+            _ => return None,
+        };
+        Some(Self {
+            item_id: item_id.and_then(Value::as_str).map(str::to_owned),
+            call_id: data
+                .pointer("/item/call_id")
+                .or_else(|| data.get("call_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
+            output_index: data.get("output_index").and_then(Value::as_i64),
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        match (&self.item_id, &other.item_id) {
+            (Some(left), Some(right)) => left == right,
+            _ => match (&self.call_id, &other.call_id) {
+                (Some(left), Some(right)) => left == right,
+                _ => self.output_index.is_some() && self.output_index == other.output_index,
+            },
+        }
+    }
 }
 
 /// Codex/Responses executor with an account pool.
@@ -172,6 +320,7 @@ pub struct CodexBackend {
     last_active: Arc<Mutex<Option<String>>>,
     /// Shared cache of quota readings (connection id -> weekly/short windows).
     quota_cache: crate::account_quota::QuotaCache,
+    quota_probes: Arc<watch::QuotaProbes>,
 }
 
 impl Clone for CodexBackend {
@@ -194,6 +343,7 @@ impl Clone for CodexBackend {
             on_active: self.on_active.clone(),
             last_active: Arc::clone(&self.last_active),
             quota_cache: self.quota_cache.clone(),
+            quota_probes: self.quota_probes.clone(),
         }
     }
 }
@@ -250,7 +400,8 @@ impl CodexBackend {
                 retry_after: None,
             });
         }
-        let health = vec![Health::default(); kept.len()];
+        let gate_count = kept.len();
+        let health = vec![Health::default(); gate_count];
         tracing::info!(
             accounts = kept.len(),
             rotation = ?Rotation::from_env(),
@@ -282,6 +433,7 @@ impl CodexBackend {
             on_active: None,
             last_active: Arc::new(Mutex::new(None)),
             quota_cache: crate::account_quota::QuotaCache::default(),
+            quota_probes: Arc::new(watch::QuotaProbes::new(gate_count)),
         })
     }
 
@@ -353,7 +505,7 @@ impl CodexBackend {
     /// router strips its internal attribution token before dispatch, so the
     /// executor answers attribution with this last served account instead of
     /// leaving the router to guess the pool head.
-    fn remember_active(&self, index: usize) {
+    fn remember_active(&self, index: usize, expected: Option<&str>) {
         let Some(connection_id) = self
             .credential_at(index)
             .and_then(|credential| credential.connection_id)
@@ -365,6 +517,10 @@ impl CodexBackend {
                 .last_active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A late response from the old account must not undo a failover.
+            if self.rotation == Rotation::QuotaFailover && last.as_deref() != expected {
+                return;
+            }
             let previous = last.clone();
             if last.as_deref() == Some(connection_id.as_str()) {
                 None
@@ -445,13 +601,28 @@ impl CodexBackend {
 
     fn mark_cooldown(&self, index: usize, seconds: u64) {
         let until = now_unix().saturating_add(seconds.max(1));
-        self.edit_health(index, |health| health.cooldown_until = Some(until));
+        self.edit_health(index, |health| {
+            health.cooldown_until = Some(health.cooldown_until.unwrap_or_default().max(until));
+        });
     }
 
-    /// Fresh quota reading of one pool slot (stale readings count as unknown).
-    fn quota_reading(&self, index: usize, now: u64) -> Option<crate::account_quota::Reading> {
-        let reading = self.quota_cache.get(&self.account_label(index))?;
-        reading.fresh(now).then_some(reading)
+    fn quota_windows(&self, index: usize) -> Windows {
+        self.quota_cache
+            .windows(&self.account_label(index))
+            .unwrap_or_default()
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        let active = self
+            .last_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        self.credentials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .position(|c| c.connection_id.as_ref() == Some(&active))
     }
 
     /// Pick the next eligible account, skipping excluded and unhealthy rows.
@@ -468,22 +639,9 @@ impl CodexBackend {
             Rotation::RoundRobin => self.cursor.fetch_add(1, Ordering::Relaxed),
         } % len;
         let now = now_unix();
-        let active = if self.rotation == Rotation::QuotaFailover {
-            let id = self
-                .last_active
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            id.and_then(|id| {
-                self.credentials
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .position(|c| c.connection_id.as_ref() == Some(&id))
-            })
-        } else {
-            None
-        };
+        let active = (self.rotation == Rotation::QuotaFailover)
+            .then(|| self.active_index())
+            .flatten();
         let mut best: Option<(usize, Option<f64>)> = None;
         for offset in 0..len {
             let index = (start + offset) % len;
@@ -493,20 +651,17 @@ impl CodexBackend {
             if !self.health_at(index).usable(now) {
                 continue;
             }
-            let reading = self.quota_reading(index, now);
-            if reading.as_ref().is_some_and(|reading| {
-                reading.weekly_remaining_pct.is_some_and(|pct| pct <= 0.0)
-                    || reading.short_remaining_pct.is_some_and(|pct| pct <= 5.0)
-            }) {
+            let windows = self.quota_windows(index);
+            if windows.blocks(now, SHORT_RESERVE_PCT) {
                 continue;
             }
             if self.rotation == Rotation::RoundRobin || active == Some(index) {
                 return Some(index);
             }
-            let weekly = reading
-                .as_ref()
-                .and_then(|reading| reading.weekly_remaining_pct)
-                .filter(|pct| pct.is_finite());
+            let weekly = windows
+                .weekly
+                .filter(|w| w.fresh(now))
+                .map(|w| w.remaining_pct);
             let better = match best {
                 None => true,
                 Some((_, None)) => weekly.is_some(),
@@ -633,16 +788,22 @@ impl CodexBackend {
             .await
         {
             Ok(response) => response,
-            Err(heterion_router_http::client::HttpError::Status { status, body, .. }) => {
-                // invalid_grant is terminal for this grant; anything else is
-                // transient and gets a short cooldown instead of a re-login
-                // verdict.
+            Err(heterion_router_http::client::HttpError::Status {
+                status,
+                body,
+                retry_after,
+            }) => {
+                // invalid_grant is terminal; other failures use the upstream's
+                // Retry-After or the normal cooldown.
                 let needs_relogin =
                     body.contains("invalid_grant") || status == 400 || status == 401;
                 if needs_relogin {
                     self.edit_health(index, |health| health.needs_relogin = true);
                 } else {
-                    self.mark_cooldown(index, DEFAULT_LIMIT_COOLDOWN_SECS);
+                    self.mark_cooldown(
+                        index,
+                        retry_after.map_or(DEFAULT_LIMIT_COOLDOWN_SECS, |after| after.as_secs()),
+                    );
                 }
                 tracing::warn!(
                     account = %self.account_label(index),
@@ -653,6 +814,10 @@ impl CodexBackend {
                 return Err(GatewayError::Upstream(format!(
                     "upstream status {status}: codex token refresh failed"
                 )));
+            }
+            Err(heterion_router_http::client::HttpError::Egress(reason)) => {
+                self.edit_health(index, |health| health.proxy_down = true);
+                return Err(GatewayError::Egress(reason));
             }
             Err(error) => {
                 self.mark_cooldown(index, DEFAULT_LIMIT_COOLDOWN_SECS);
@@ -723,19 +888,44 @@ impl CodexBackend {
         Ok(refreshed)
     }
 
-    /// POST the Responses request for index, refreshing once on a 401.
+    // A queued request may outlive its account's remaining quota. Re-rank
+    // before dispatch without spending an upstream attempt or holding two slots.
+    async fn reserve(
+        &self,
+        excluded: &HashSet<usize>,
+        quota_budget: &mut Option<Instant>,
+    ) -> Result<Option<(usize, OwnedSemaphorePermit)>, GatewayError> {
+        loop {
+            self.preflight_quota(excluded, quota_budget).await;
+            let Some(index) = self.pick(excluded) else {
+                return Ok(None);
+            };
+            let permit = Arc::clone(&self.gates[index])
+                .acquire_owned()
+                .await
+                .map_err(|_| GatewayError::Upstream("codex: account gate closed".to_string()))?;
+            if self.rotation == Rotation::RoundRobin || self.pick(excluded) == Some(index) {
+                return Ok(Some((index, permit)));
+            }
+        }
+    }
+
+    /// POST the Responses request for index. Auth recovery is for the initial
+    /// send only; a context retry gets exactly one POST to the pinned account.
     async fn open_response(
         &self,
         index: usize,
         body: &Value,
         session: &str,
         tokenized: Option<String>,
-    ) -> Result<Attempt, Failure> {
+        retrying_context: bool,
+    ) -> Result<reqwest::Response, Failure> {
         let mut credential = self.credential_at(index).ok_or(Failure::Next {
             error: GatewayError::Upstream("codex: account vanished".to_string()),
             retry_after: None,
         })?;
-        if expires_within(credential.expires_at.as_deref(), REFRESH_SKEW_SECS)
+        if !retrying_context
+            && expires_within(credential.expires_at.as_deref(), REFRESH_SKEW_SECS)
             && credential.refresh_token.is_some()
         {
             credential = self
@@ -747,14 +937,6 @@ impl CodexBackend {
                 })?;
         }
         self.record_attribution(tokenized.clone(), credential.connection_id.as_deref());
-        let permit = Arc::clone(&self.gates[index])
-            .acquire_owned()
-            .await
-            .map_err(|_| {
-                Failure::Fatal(GatewayError::Upstream(
-                    "codex: account gate closed".to_string(),
-                ))
-            })?;
         let http = &self.http[index];
         let mut refreshed = false;
         loop {
@@ -775,18 +957,14 @@ impl CodexBackend {
                 Ok(response) => {
                     self.note_quota(index, response.headers());
                     note_clock(response.headers());
-                    self.remember_active(index);
                     tracing::debug!(
                         account = %self.account_label(index),
                         "codex account answered"
                     );
-                    return Ok(Attempt {
-                        response,
-                        _permit: permit,
-                    });
+                    return Ok(response);
                 }
                 Err(heterion_router_http::client::HttpError::Status { status: 401, .. })
-                    if !refreshed && credential.refresh_token.is_some() =>
+                    if !retrying_context && !refreshed && credential.refresh_token.is_some() =>
                 {
                     credential = self
                         .refresh_account(index, true, &credential)
@@ -798,12 +976,17 @@ impl CodexBackend {
                     refreshed = true;
                     continue;
                 }
-                Err(error) => return Err(self.classify(index, error)),
+                Err(error) => return Err(self.classify(index, error, retrying_context)),
             }
         }
     }
 
-    fn classify(&self, index: usize, error: heterion_router_http::client::HttpError) -> Failure {
+    fn classify(
+        &self,
+        index: usize,
+        error: heterion_router_http::client::HttpError,
+        retrying_context: bool,
+    ) -> Failure {
         use heterion_router_http::client::HttpError;
         let account = self.account_label(index);
         let retry_after_secs = match &error {
@@ -817,63 +1000,82 @@ impl CodexBackend {
                 status,
                 body,
                 retry_after,
-            } => match status {
-                401 => {
-                    self.mark_cooldown(index, AUTH_COOLDOWN_SECS);
-                    tracing::warn!(
-                        account = %account,
-                        status,
-                        cooldown_secs = AUTH_COOLDOWN_SECS,
-                        "codex account refused its access token after a refresh; quarantined"
-                    );
-                    Failure::Next {
-                        error: GatewayError::Upstream(error_text(status, retry_after, &body)),
-                        retry_after,
+            } => {
+                let parsed = (status == 400 || retrying_context)
+                    .then(|| serde_json::from_str(&body).ok())
+                    .flatten();
+                let code = parsed.as_ref().and_then(upstream_error_code);
+                if status == 400 && code == Some(CONTEXT_LENGTH_EXCEEDED) {
+                    return Failure::Fatal(context_length_error());
+                }
+                let detail = if retrying_context {
+                    match code {
+                        Some(
+                            code @ ("invalid_request_error"
+                            | "invalid_request_message_order"
+                            | "rate_limit_exceeded"
+                            | "server_error"),
+                        ) => format!("code={code}"),
+                        _ => "upstream refused the retry".into(),
+                    }
+                } else {
+                    body
+                };
+                let refusal = || GatewayError::Upstream(error_text(status, retry_after, &detail));
+                match status {
+                    401 => {
+                        self.mark_cooldown(index, AUTH_COOLDOWN_SECS);
+                        tracing::warn!(
+                            account = %account,
+                            status,
+                            cooldown_secs = AUTH_COOLDOWN_SECS,
+                            "codex account refused its access token after a refresh; quarantined"
+                        );
+                        Failure::Next {
+                            error: refusal(),
+                            retry_after,
+                        }
+                    }
+                    429 => {
+                        let cooldown = retry_after
+                            .map(|after| after.as_secs())
+                            .unwrap_or(DEFAULT_LIMIT_COOLDOWN_SECS);
+                        self.mark_cooldown(index, cooldown);
+                        tracing::warn!(
+                            account = %account,
+                            status,
+                            retry_after_secs,
+                            cooldown_secs = cooldown,
+                            "codex account hit a rate limit or ran out of quota; cooling down"
+                        );
+                        Failure::Next {
+                            error: refusal(),
+                            retry_after,
+                        }
+                    }
+                    402 | 403 => {
+                        self.mark_cooldown(index, AUTH_COOLDOWN_SECS);
+                        tracing::warn!(
+                            account = %account,
+                            status,
+                            cooldown_secs = AUTH_COOLDOWN_SECS,
+                            "codex account refused by billing or authorization; cooling down"
+                        );
+                        Failure::Next {
+                            error: refusal(),
+                            retry_after,
+                        }
+                    }
+                    _ => {
+                        tracing::warn!(
+                            account = %account,
+                            status,
+                            "codex upstream refused the request (not an account fault)"
+                        );
+                        Failure::Fatal(refusal())
                     }
                 }
-                429 => {
-                    let cooldown = retry_after
-                        .map(|after| after.as_secs())
-                        .unwrap_or(DEFAULT_LIMIT_COOLDOWN_SECS);
-                    self.mark_cooldown(index, cooldown);
-                    tracing::warn!(
-                        account = %account,
-                        status,
-                        retry_after_secs,
-                        cooldown_secs = cooldown,
-                        "codex account hit a rate limit or ran out of quota; cooling down"
-                    );
-                    Failure::Next {
-                        error: GatewayError::Upstream(error_text(status, retry_after, &body)),
-                        retry_after,
-                    }
-                }
-                402 | 403 => {
-                    self.mark_cooldown(index, AUTH_COOLDOWN_SECS);
-                    tracing::warn!(
-                        account = %account,
-                        status,
-                        cooldown_secs = AUTH_COOLDOWN_SECS,
-                        "codex account refused by billing or authorization; cooling down"
-                    );
-                    Failure::Next {
-                        error: GatewayError::Upstream(error_text(status, retry_after, &body)),
-                        retry_after,
-                    }
-                }
-                _ => {
-                    tracing::warn!(
-                        account = %account,
-                        status,
-                        "codex upstream refused the request (not an account fault)"
-                    );
-                    Failure::Fatal(GatewayError::Upstream(error_text(
-                        status,
-                        retry_after,
-                        &body,
-                    )))
-                }
-            },
+            }
             HttpError::Egress(reason) => {
                 // Fail closed: this account's egress is unusable, the next
                 // account keeps its own proxy. Never a direct fallback.
@@ -912,7 +1114,7 @@ impl CodexBackend {
             return;
         };
         let percent = 100.0 - remaining;
-        let paused = remaining <= 5.0;
+        let paused = remaining <= SHORT_RESERVE_PCT && reset.is_none_or(|at| at > now);
         self.edit_health(index, |health| {
             health.used_percent = Some(percent);
             if paused {
@@ -938,78 +1140,72 @@ impl CodexBackend {
         }
     }
 
-    /// Fold the SSE deltas of one streamed response into a single completion.
-    ///
-    /// The upstream refuses a non-streaming request outright (measured
-    /// 2026-12-11: 400 "Stream must be set to true"), so a client that asked
-    /// for one answer gets the stream collected back into that answer.
+    fn shorter_body(&self, request: &ChatCompletionRequest, sent: &Value) -> Option<Value> {
+        let before = fast_estimate_tokens(request);
+        let explicit = request.max_completion_tokens.or(request.max_tokens);
+        let reserve = if request.responses_input.is_some() {
+            request
+                .extra
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX))
+                .or(explicit)
+        } else {
+            explicit
+        }
+        .unwrap_or(512); // Same default as prepare_context.
+        let window = model_context_limit_for("codex", &request.model);
+        let retry_limit = before.saturating_sub(1).saturating_add(reserve).min(window);
+        let mut shortened = request.clone();
+        prepare_context(&mut shortened, retry_limit).ok()?;
+        let after = fast_estimate_tokens(&shortened);
+        if after >= before {
+            return None;
+        }
+        let body = self.upstream_body(&shortened, true);
+        // Chat translation can elide parts of the history; check what is sent.
+        if body["input"].to_string().len() >= sent["input"].to_string().len() {
+            return None;
+        }
+        tracing::debug!(
+            before,
+            after,
+            reserve,
+            "retrying Codex after context length refusal"
+        );
+        Some(body)
+    }
+
+    /// Codex only accepts upstream SSE. Fold the very same guarded stream for
+    /// clients that requested a single completion, discarding it on failure.
     async fn collect_completion(
         &self,
-        request: &ChatCompletionRequest,
-        attempt: Attempt,
-        proxied: bool,
+        request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, GatewayError> {
-        let (tx, mut rx) = mpsc::channel::<Result<StreamChunk, GatewayError>>(64);
-        // The handler is built inside the task: edition 2024 lets the opaque
-        // return type capture the borrowed model, which a spawned future
-        // cannot hold.
         let model = request.model.clone();
-        let pump = tokio::spawn(async move {
-            let handler = responses_event_handler(&model);
-            let result = if proxied {
-                pump_sse_stream_proxied(
-                    attempt.response,
-                    &tx,
-                    handler,
-                    MissingTerminal::SynthesizeStop,
-                )
-                .await
-            } else {
-                pump_sse_stream(
-                    attempt.response,
-                    &tx,
-                    handler,
-                    MissingTerminal::SynthesizeStop,
-                )
-                .await
-            };
-            if let Err(error) = &result {
-                let _ = tx.send(Err(error.clone())).await;
-            }
-            result
-        });
-
+        let mut stream = self.stream(request);
         let mut content = String::new();
         let mut reasoning = String::new();
         let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
         let mut usage: Option<Usage> = None;
-        let mut failure: Option<GatewayError> = None;
-        while let Some(item) = rx.recv().await {
-            match item {
-                Ok(chunk) => {
-                    if let Some(text) = chunk.content {
-                        content.push_str(&text);
-                    }
-                    if let Some(text) = chunk.reasoning {
-                        reasoning.push_str(&text);
-                    }
-                    if let Some(delta) = chunk.tool_calls {
-                        merge_tool_call_deltas(&mut calls, &delta);
-                    }
-                    if let Some(reason) = chunk.finish_reason {
-                        finish_reason = Some(reason);
-                    }
-                    if let Some(reported) = chunk.usage {
-                        usage = Some(reported);
-                    }
-                }
-                Err(error) => failure = Some(error),
+        while let Some(item) = stream.next().await {
+            let chunk = item?;
+            if let Some(text) = chunk.content {
+                content.push_str(&text);
             }
-        }
-        let _ = pump.await;
-        if let Some(error) = failure {
-            return Err(error);
+            if let Some(text) = chunk.reasoning {
+                reasoning.push_str(&text);
+            }
+            if let Some(delta) = chunk.tool_calls {
+                merge_tool_call_deltas(&mut calls, &delta);
+            }
+            if let Some(reason) = chunk.finish_reason {
+                finish_reason = Some(reason);
+            }
+            if let Some(reported) = chunk.usage {
+                usage = Some(reported);
+            }
         }
 
         let tool_calls: Vec<Value> = calls
@@ -1042,7 +1238,7 @@ impl CodexBackend {
             id: crate::ids::call_id(),
             object: "chat.completion",
             created: crate::ids::unix_seconds(),
-            model: request.model.clone(),
+            model,
             choices: vec![ChatChoice {
                 index: 0,
                 message,
@@ -1075,6 +1271,100 @@ impl CodexBackend {
             })
     }
 
+    async fn pump_response(
+        &self,
+        model: &str,
+        index: usize,
+        response: reqwest::Response,
+        tx: &mpsc::Sender<Result<StreamChunk, GatewayError>>,
+        started: &mut bool,
+    ) -> Result<(), GatewayError> {
+        let mut translate = responses_event_handler(model);
+        let mut pending = Vec::<ToolFrame>::new();
+        let tool_pending = AtomicBool::new(false);
+        let tool_pending = &tool_pending;
+        let handler = |event: &heterion_router_http::sse::SseEvent, data: &Value| {
+            let event_type = event
+                .event
+                .as_deref()
+                .or_else(|| data.get("type").and_then(Value::as_str))
+                .unwrap_or("");
+            // Some tool frames are buffered by the translator, not emitted.
+            // Even those close the retry window; never replay a tool action.
+            if let Some(frame) = ToolFrame::from_event(event_type, data) {
+                *started = true;
+                if event_type == "response.output_item.done" {
+                    if data.pointer("/item/status").and_then(Value::as_str) == Some("incomplete") {
+                        return Err(GatewayError::Upstream(UNFINISHED_TOOL.into()));
+                    }
+                    pending.retain(|call| !call.matches(&frame));
+                } else if let Some(call) = pending.iter_mut().find(|call| call.matches(&frame)) {
+                    call.item_id = call.item_id.take().or(frame.item_id);
+                    call.call_id = call.call_id.take().or(frame.call_id);
+                    call.output_index = call.output_index.or(frame.output_index);
+                } else if pending.is_empty()
+                    || frame.item_id.is_some()
+                    || frame.call_id.is_some()
+                    || frame.output_index.is_some()
+                {
+                    pending.push(frame);
+                }
+                tool_pending.store(!pending.is_empty(), Ordering::Relaxed);
+            }
+            if !pending.is_empty()
+                && matches!(event_type, "response.completed" | "response.incomplete")
+            {
+                return Err(GatewayError::Upstream(UNFINISHED_TOOL.into()));
+            }
+            let chunks = translate(event, data).map_err(|error| {
+                if matches!(event_type, "error" | "response.failed")
+                    && upstream_error_code(data) == Some(CONTEXT_LENGTH_EXCEEDED)
+                {
+                    context_length_error()
+                } else {
+                    error
+                }
+            })?;
+            *started |= !chunks.is_empty();
+            Ok(chunks)
+        };
+        // The shared pump handles [DONE] before invoking the translator. Check
+        // its synthetic finish before it reaches the client or the collector.
+        let (pump_tx, mut pump_rx) = mpsc::channel::<Result<StreamChunk, GatewayError>>(1);
+        let pump = async move {
+            if self.http[index].is_proxied() {
+                pump_sse_stream_proxied(
+                    response,
+                    &pump_tx,
+                    handler,
+                    MissingTerminal::SynthesizeStop,
+                )
+                .await
+            } else {
+                pump_sse_stream(response, &pump_tx, handler, MissingTerminal::SynthesizeStop).await
+            }
+        };
+        let forward = async move {
+            loop {
+                let item = tokio::select! {
+                    _ = tx.closed() => return Ok(()),
+                    item = pump_rx.recv() => item,
+                };
+                let Some(item) = item else { return Ok(()) };
+                let chunk = item?;
+                if chunk.finish_reason.is_some() && tool_pending.load(Ordering::Relaxed) {
+                    return Err(GatewayError::Upstream(UNFINISHED_TOOL.into()));
+                }
+                if tx.send(Ok(chunk)).await.is_err() {
+                    return Ok(());
+                }
+            }
+        };
+        // Drain prior deltas even when the pump ends on an upstream error.
+        let (pumped, forwarded) = tokio::join!(pump, forward);
+        pumped.and(forwarded)
+    }
+
     async fn run_stream(
         &self,
         request: ChatCompletionRequest,
@@ -1083,55 +1373,71 @@ impl CodexBackend {
         if request.messages.is_empty() {
             return Err(GatewayError::InvalidRequest("messages is empty".into()));
         }
-        let body = self.upstream_body(&request, true);
+        let mut body = self.upstream_body(&request, true);
         let session = self.session_key(&request);
         let tokenized = request_token(&request);
         let mut excluded = HashSet::new();
         let mut last: Option<GatewayError> = None;
         let mut best_retry: Option<(u64, GatewayError)> = None;
-        for _ in 0..MAX_ACCOUNT_ATTEMPTS {
-            let Some(index) = self.pick(&excluded) else {
+        let mut quota_budget = None;
+        'accounts: for _ in 0..MAX_ACCOUNT_ATTEMPTS {
+            let Some((index, _permit)) = self.reserve(&excluded, &mut quota_budget).await? else {
                 break;
             };
             excluded.insert(index);
-            match self
-                .open_response(index, &body, &session, tokenized.clone())
-                .await
-            {
-                Ok(attempt) => {
-                    let handler = responses_event_handler(&request.model);
-                    let proxied = self
-                        .http
-                        .get(index)
-                        .is_some_and(|client| client.is_proxied());
-                    return if proxied {
-                        pump_sse_stream_proxied(
-                            attempt.response,
-                            &tx,
-                            handler,
-                            MissingTerminal::SynthesizeStop,
-                        )
-                        .await
-                    } else {
-                        pump_sse_stream(
-                            attempt.response,
-                            &tx,
-                            handler,
-                            MissingTerminal::SynthesizeStop,
-                        )
-                        .await
-                    };
+            let expected = self
+                .last_active
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut remembered = false;
+            let mut retrying_context = false;
+            loop {
+                if tx.is_closed() {
+                    return Ok(());
                 }
-                Err(Failure::Next { error, retry_after }) => {
-                    if let Some(after) = retry_after {
-                        let seconds = after.as_secs();
-                        if best_retry.as_ref().is_none_or(|(best, _)| seconds > *best) {
-                            best_retry = Some((seconds, error.clone()));
+                let mut started = false;
+                let error = match self
+                    .open_response(index, &body, &session, tokenized.clone(), retrying_context)
+                    .await
+                {
+                    Ok(response) => {
+                        if !remembered {
+                            self.remember_active(index, expected.as_deref());
+                            remembered = true;
+                        }
+                        match self
+                            .pump_response(&request.model, index, response, &tx, &mut started)
+                            .await
+                        {
+                            Ok(()) => return Ok(()),
+                            Err(error) => error,
                         }
                     }
-                    last = Some(error);
+                    Err(Failure::Next { error, retry_after }) if !retrying_context => {
+                        if let Some(after) = retry_after {
+                            let seconds = after.as_secs();
+                            if best_retry.as_ref().is_none_or(|(best, _)| seconds > *best) {
+                                best_retry = Some((seconds, error.clone()));
+                            }
+                        }
+                        last = Some(error);
+                        continue 'accounts;
+                    }
+                    Err(Failure::Fatal(error) | Failure::Next { error, .. }) => error,
+                };
+                if started || retrying_context {
+                    return Err(terminal_error(error));
                 }
-                Err(Failure::Fatal(error)) => return Err(error),
+                if is_context_length_error(&error)
+                    && !tx.is_closed()
+                    && let Some(shorter) = self.shorter_body(&request, &body)
+                {
+                    body = shorter;
+                    retrying_context = true;
+                    continue;
+                }
+                return Err(error);
             }
         }
         Err(self.exhausted_error(best_retry, last))
@@ -1174,48 +1480,7 @@ impl ChatBackend for CodexBackend {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, GatewayError> {
-        if request.messages.is_empty() {
-            return Err(GatewayError::InvalidRequest("messages is empty".into()));
-        }
-        let body = self.upstream_body(&request, true);
-        let session = self.session_key(&request);
-        let tokenized = request_token(&request);
-        let mut excluded = HashSet::new();
-        let mut last: Option<GatewayError> = None;
-        let mut best_retry: Option<(u64, GatewayError)> = None;
-        for _ in 0..MAX_ACCOUNT_ATTEMPTS {
-            let Some(index) = self.pick(&excluded) else {
-                break;
-            };
-            excluded.insert(index);
-            match self
-                .open_response(index, &body, &session, tokenized.clone())
-                .await
-            {
-                Ok(attempt) => {
-                    let proxied = self
-                        .http
-                        .get(index)
-                        .is_some_and(|client| client.is_proxied());
-                    // Measured 2026-12-11: the upstream answers a non-streaming
-                    // request with 400 {"detail":"Stream must be set to true"}.
-                    // The request is therefore always sent as a stream and the
-                    // deltas are folded back into one completion here.
-                    return self.collect_completion(&request, attempt, proxied).await;
-                }
-                Err(Failure::Next { error, retry_after }) => {
-                    if let Some(after) = retry_after {
-                        let seconds = after.as_secs();
-                        if best_retry.as_ref().is_none_or(|(best, _)| seconds > *best) {
-                            best_retry = Some((seconds, error.clone()));
-                        }
-                    }
-                    last = Some(error);
-                }
-                Err(Failure::Fatal(error)) => return Err(error),
-            }
-        }
-        Err(self.exhausted_error(best_retry, last))
+        self.collect_completion(request).await
     }
 
     fn stream(&self, request: ChatCompletionRequest) -> ChunkStream {
@@ -1584,6 +1849,420 @@ mod tests {
         )
     }
 
+    const TOOL_ADDED: &str = concat!(
+        r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"item","call_id":"call","name":"lookup"}}"#,
+        "\n\n"
+    );
+    const TOOL_DELTA: &str = concat!(
+        r#"data: {"type":"response.function_call_arguments.delta","item_id":"item","output_index":0,"delta":"{"}"#,
+        "\n\n"
+    );
+    const SSE_DONE: &str = "data: [DONE]\n\n";
+
+    async fn pump_memory(body: String) -> (Vec<StreamChunk>, Result<(), GatewayError>, bool) {
+        let backend =
+            CodexBackend::with_credentials("unused".into(), vec![credential("a")]).unwrap();
+        let response =
+            reqwest::Response::from(axum::http::Response::new(reqwest::Body::from(body)));
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut started = false;
+        let result = backend
+            .pump_response("test-model", 0, response, &tx, &mut started)
+            .await;
+        let chunks = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(Result::unwrap)
+            .collect();
+        (chunks, result, started)
+    }
+
+    #[tokio::test]
+    async fn codex_done_rejects_unfinished_tool() {
+        for opening in ["", TOOL_ADDED] {
+            let (chunks, result, started) =
+                pump_memory(format!("{opening}{TOOL_DELTA}{SSE_DONE}")).await;
+            assert!(
+                started,
+                "even a buffered fragment must close the retry window"
+            );
+            let error = result.expect_err("[DONE] cannot complete an unfinished tool call");
+            let error = terminal_error(error);
+            assert!(is_terminal_error(&error));
+            assert_eq!(
+                error,
+                GatewayError::Upstream(format!("{TERMINAL}{UNFINISHED_TOOL}"))
+            );
+            assert_eq!(chunks.len(), usize::from(!opening.is_empty()));
+            for chunk in chunks {
+                assert!(chunk.finish_reason.is_none());
+                let calls = chunk.tool_calls.unwrap();
+                assert_eq!(calls[0]["id"], "call");
+                assert_eq!(calls[0]["function"]["arguments"], "");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_done_preserves_text_and_completed_tools() {
+        let tool_done = concat!(
+            r#"data: {"type":"response.output_item.done","item":{"type":"function_call","id":"item","call_id":"call","name":"lookup","arguments":"{}"}}"#,
+            "\n\n"
+        );
+        let response_done = "event: response.completed\ndata: {}\n\n";
+        let (chunks, result, _) = pump_memory(sse_completion("hello")).await;
+        result.unwrap();
+        assert_eq!(
+            chunks,
+            [StreamChunk::content("hello"), StreamChunk::done("stop")]
+        );
+
+        for terminal in ["", response_done] {
+            let (chunks, result, _) = pump_memory(format!(
+                "{TOOL_ADDED}{TOOL_DELTA}{tool_done}{terminal}{SSE_DONE}"
+            ))
+            .await;
+            result.unwrap();
+            assert_eq!(chunks.len(), 3);
+            let calls = chunks[1].tool_calls.as_ref().unwrap();
+            assert_eq!(calls[0]["id"], "call");
+            assert_eq!(calls[0]["function"]["arguments"], "{}");
+            let reason = if terminal.is_empty() {
+                "stop"
+            } else {
+                "tool_calls"
+            };
+            assert_eq!(chunks[2].finish_reason.as_deref(), Some(reason));
+        }
+
+        let body = format!("{TOOL_ADDED}{tool_done}{SSE_DONE}").replace("\"id\":\"item\",", "");
+        let (chunks, result, _) = pump_memory(body).await;
+        result.unwrap();
+        assert_eq!(
+            chunks.last().unwrap().finish_reason.as_deref(),
+            Some("stop")
+        );
+
+        // The completion of a different (parallel) call must not clear this one.
+        let other_done = tool_done.replace(
+            "\"item\",\"call_id\":\"call\"",
+            "\"other\",\"call_id\":\"other-call\"",
+        );
+        let (chunks, result, _) =
+            pump_memory(format!("{TOOL_ADDED}{TOOL_DELTA}{other_done}{SSE_DONE}")).await;
+        assert_eq!(
+            result.unwrap_err(),
+            GatewayError::Upstream(UNFINISHED_TOOL.into())
+        );
+        assert!(chunks.iter().all(|chunk| chunk.finish_reason.is_none()));
+    }
+
+    const WINDOW_CODE: &str = CONTEXT_LENGTH_EXCEEDED;
+
+    fn window_refusal(shape: usize, code: &str, prefix: &str) -> ResponseTemplate {
+        let error = json!({"code": code, "message": WINDOW_CODE});
+        match shape {
+            0 => ResponseTemplate::new(400).set_body_json(json!({"error": error})),
+            1 => ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "{prefix}data: {}\n\n",
+                    json!({"type": "error", "code": code})
+                ),
+                "text/event-stream",
+            ),
+            _ => ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "{prefix}event: response.failed\ndata: {}\n\n",
+                    json!({"response": {"status": "failed", "error": error}})
+                ),
+                "text/event-stream",
+            ),
+        }
+    }
+
+    fn window_request(native: bool) -> ChatCompletionRequest {
+        let messages = json!([
+            {"role":"system","content":"instructions"},
+            {"role":"user","content":"initial goal"},
+            {"role":"assistant","tool_calls":[
+                {"id":"old-a","type":"function","function":{"name":"lookup","arguments":json!({"q":"old".repeat(800)}).to_string()}},
+                {"id":"old-b","type":"function","function":{"name":"lookup","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"old-b","content":"second result"},
+            {"role":"tool","tool_call_id":"old-a","content":"first result"},
+            {"role":"assistant","content":"old answer"},
+            {"role":"user","content":"step"},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"current task"}
+        ]);
+        let mut req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "gpt-5.6-sol", "messages": messages, "max_tokens": 730,
+            "tools": [{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "response_format": {"type":"json_object"}
+        })).unwrap();
+        if native {
+            let backend_input = heterion_router_translate::requests::openai_to_responses(
+                &req.model,
+                &openai_request_body(&req),
+            );
+            req.responses_input = Some(backend_input["input"].clone());
+            req.extra.insert("max_output_tokens".into(), json!(900));
+        }
+        req
+    }
+
+    async fn window_case(
+        request: ChatCompletionRequest,
+        stream: bool,
+        first: ResponseTemplate,
+        next: ResponseTemplate,
+    ) -> (
+        Vec<StreamChunk>,
+        Result<String, GatewayError>,
+        Vec<wiremock::Request>,
+    ) {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(next)
+            .mount(&server)
+            .await;
+        let mut backend =
+            CodexBackend::with_credentials(server.uri(), vec![credential("a"), credential("b")])
+                .unwrap();
+        backend.rotation = Rotation::RoundRobin;
+        let mut chunks = Vec::new();
+        let result = if stream {
+            let mut response = backend.stream(request);
+            let mut result = Ok(String::new());
+            while let Some(item) = response.next().await {
+                match item {
+                    Ok(chunk) => chunks.push(chunk),
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
+                }
+            }
+            assert!(response.next().await.is_none());
+            result.map(|_| chunks.iter().filter_map(|c| c.content.as_deref()).collect())
+        } else {
+            backend
+                .complete(request)
+                .await
+                .map(|response| answer_text(&response))
+        };
+        (chunks, result, server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn context_guard_retries_same_model_account_and_session_with_smaller_input() {
+        for (stream, native) in [(false, false), (false, true), (true, false), (true, true)] {
+            for shape in 0..3 {
+                let (chunks, result, sent) = window_case(
+                    window_request(native),
+                    stream,
+                    window_refusal(shape, WINDOW_CODE, ""),
+                    ResponseTemplate::new(200)
+                        .set_body_raw(sse_completion("ok"), "text/event-stream"),
+                )
+                .await;
+                assert_eq!(sent.len(), 2, "stream={stream}, shape={shape}: {result:?}");
+                assert_eq!(result.unwrap(), "ok");
+                if stream {
+                    assert_eq!(
+                        chunks.iter().filter(|c| c.finish_reason.is_some()).count(),
+                        1
+                    );
+                }
+                for key in ["chatgpt-account-id", "authorization", "session-id"] {
+                    assert_eq!(sent[0].headers[key], sent[1].headers[key], "{key}");
+                }
+                let first: Value = sent[0].body_json().unwrap();
+                let retry: Value = sent[1].body_json().unwrap();
+                assert_eq!(first["model"], "gpt-5.6-sol");
+                assert_eq!(first["input"][0], retry["input"][0]);
+                assert_eq!(
+                    first["input"].as_array().unwrap().last(),
+                    retry["input"].as_array().unwrap().last()
+                );
+                assert!(first["input"].to_string().contains("old-b"));
+                assert!(!retry["input"].to_string().contains("old-a"));
+                assert!(!retry["input"].to_string().contains("old-b"));
+                assert!(retry["input"].to_string().len() < first["input"].to_string().len());
+                let mut expected = first;
+                expected["input"] = retry["input"].clone();
+                assert_eq!(expected, retry);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn context_guard_stops_on_second_refusal_or_if_input_cannot_shrink() {
+        for stream in [false, true] {
+            for shape in 0..3 {
+                for (request, count) in [
+                    (window_request(false), 2),
+                    (window_request(true), 2),
+                    (request(), 1),
+                ] {
+                    let (chunks, result, sent) = window_case(
+                        request,
+                        stream,
+                        window_refusal(shape, WINDOW_CODE, ""),
+                        window_refusal(shape, WINDOW_CODE, ""),
+                    )
+                    .await;
+                    assert_eq!(
+                        sent.len(),
+                        count,
+                        "stream={stream}, shape={shape}: {result:?}"
+                    );
+                    let error = result.unwrap_err();
+                    assert_eq!(crate::error_status(&error).as_u16(), 400);
+                    assert_eq!(error, GatewayError::InvalidRequest(WINDOW_CODE.into()));
+                    assert!(is_terminal_error(&error));
+                    assert!(chunks.is_empty());
+                }
+            }
+            for status in [401, 429] {
+                let (chunks, result, sent) = window_case(
+                    window_request(false),
+                    stream,
+                    window_refusal(0, WINDOW_CODE, ""),
+                    ResponseTemplate::new(status),
+                )
+                .await;
+                assert_eq!(sent.len(), 2);
+                assert_eq!(
+                    sent[0].headers["chatgpt-account-id"],
+                    sent[1].headers["chatgpt-account-id"]
+                );
+                let GatewayError::Upstream(message) = result.unwrap_err() else {
+                    panic!("the second response must keep its status");
+                };
+                assert_eq!(crate::upstream_status_or_recovered(&message), Some(status));
+                assert!(is_terminal_error(&GatewayError::Upstream(message)));
+                assert!(chunks.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn context_guard_does_not_retry_other_400_or_partial_output() {
+        let text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n";
+        let tool = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"item\",\"call_id\":\"call\",\"name\":\"lookup\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item\",\"delta\":\"{\"}\n\n";
+        let buffered_tool = "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"item\",\"delta\":\"{\"}\n\n";
+        for stream in [false, true] {
+            for (shape, code, prefix, emitted) in [
+                (0, "invalid_request_message_order", "", false),
+                (0, "context_length_exceeded_other", "", false),
+                (1, "context_length_exceeded_other", "", false),
+                (1, WINDOW_CODE, text, true),
+                (2, WINDOW_CODE, text, true),
+                (1, WINDOW_CODE, tool, true),
+                (2, WINDOW_CODE, tool, true),
+                (1, WINDOW_CODE, buffered_tool, false),
+                (2, WINDOW_CODE, buffered_tool, false),
+            ] {
+                let (chunks, result, sent) = window_case(
+                    window_request(stream),
+                    stream,
+                    window_refusal(shape, code, prefix),
+                    ResponseTemplate::new(200)
+                        .set_body_raw(sse_completion("not a retry"), "text/event-stream"),
+                )
+                .await;
+                assert_eq!(sent.len(), 1, "stream={stream}, shape={shape}, code={code}");
+                let error = result.unwrap_err();
+                if code == WINDOW_CODE {
+                    assert_eq!(error, GatewayError::InvalidRequest(WINDOW_CODE.into()));
+                } else {
+                    assert!(matches!(error, GatewayError::Upstream(_)));
+                    assert!(!is_terminal_error(&error));
+                    if shape == 0 {
+                        assert_eq!(crate::error_status(&error).as_u16(), 400);
+                    }
+                }
+                assert_eq!(chunks.len(), usize::from(stream && emitted));
+                assert!(chunks.iter().all(|c| c.finish_reason.is_none()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn context_guard_preserves_other_400_on_the_second_send() {
+        for stream in [false, true] {
+            let (chunks, result, sent) = window_case(
+                window_request(false),
+                stream,
+                window_refusal(0, WINDOW_CODE, ""),
+                ResponseTemplate::new(400).set_body_json(json!({"error": {
+                    "code": "invalid_request_message_order", "message": "private fixture text"
+                }})),
+            )
+            .await;
+            assert_eq!(sent.len(), 2);
+            assert!(chunks.is_empty());
+            let error = result.unwrap_err();
+            assert_eq!(crate::error_status(&error).as_u16(), 400);
+            assert!(!is_context_length_error(&error));
+            assert!(is_terminal_error(&error));
+            assert_eq!(
+                error,
+                GatewayError::Upstream(
+                    "upstream status 400 [codex terminal] code=invalid_request_message_order"
+                        .into(),
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn context_guard_marks_any_failure_after_output_or_buffered_tool() {
+        let text = concat!(
+            r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+            "\n\n"
+        );
+        let buffered = concat!(
+            r#"data: {"type":"response.function_call_arguments.delta","delta":"{"}"#,
+            "\n\n"
+        );
+        for stream in [false, true] {
+            for (prefix, emitted) in [(text, true), (buffered, false)] {
+                for (response, reason) in [
+                    (
+                        window_refusal(2, "server_error", prefix),
+                        "upstream error code=server_error status=failed",
+                    ),
+                    (
+                        ResponseTemplate::new(200).set_body_raw(prefix, "text/event-stream"),
+                        "upstream stream ended before terminal event",
+                    ),
+                ] {
+                    let (chunks, result, sent) = window_case(
+                        window_request(false),
+                        stream,
+                        response,
+                        window_refusal(0, WINDOW_CODE, ""),
+                    )
+                    .await;
+                    assert_eq!(sent.len(), 1);
+                    assert_eq!(chunks.len(), usize::from(stream && emitted));
+                    assert!(chunks.iter().all(|chunk| chunk.finish_reason.is_none()));
+                    let error = result.unwrap_err();
+                    assert!(is_terminal_error(&error));
+                    assert_eq!(
+                        error,
+                        GatewayError::Upstream(format!("[codex terminal] {reason}"))
+                    );
+                }
+            }
+        }
+    }
+
     fn jwt(payload: Value) -> String {
         let header = base64url_encode(b"{\"alg\":\"none\"}");
         let body = base64url_encode(payload.to_string().as_bytes());
@@ -1738,10 +2417,16 @@ mod tests {
             .count();
         let to_b = sent
             .iter()
-            .filter(|request| request.headers["chatgpt-account-id"] == "acct-b")
+            .filter(|request| {
+                request.method.as_str() == "POST"
+                    && request.headers["chatgpt-account-id"] == "acct-b"
+            })
             .count();
-        assert_eq!(to_a, 3, "two healthy calls plus the one refusal");
-        assert_eq!(to_b, 2, "A must not be retried after its cooldown started");
+        assert_eq!(
+            to_a, 3,
+            "two healthy calls plus the one refusal; no probe on cooldown"
+        );
+        assert_eq!(to_b, 2, "B serves both calls after failover");
     }
 
     #[tokio::test]
@@ -2311,6 +2996,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quota_rotation_probes_unknown_at_ten_percent_without_breaking_sticky() {
+        let server = MockServer::start().await;
+        let cache = quota_cache(vec![
+            ("conn-acct-a", fresh(Some(20.0), Some(10.0))),
+            ("conn-acct-b", fresh(Some(60.0), Some(80.0))),
+        ]);
+        let backend = CodexBackend::with_credentials(
+            format!("{}/codex/responses", server.uri()),
+            [
+                "acct-a", "acct-b", "acct-c", "acct-d", "acct-e", "acct-f", "acct-g",
+            ]
+            .into_iter()
+            .map(credential)
+            .collect(),
+        )
+        .unwrap()
+        .with_initial_active(Some("conn-acct-a".into()))
+        .with_quota_cache(cache.clone());
+        backend.edit_health(4, |health| health.disabled = true);
+        backend.edit_health(5, |health| health.needs_relogin = true);
+        backend.mark_cooldown(6, 600);
+        for (account, status, text) in [
+            ("acct-a", 200, "from-a"),
+            ("acct-c", 200, "from-c"),
+            ("acct-d", 429, ""),
+        ] {
+            if status == 200 {
+                Mock::given(method("POST"))
+                    .and(header("chatgpt-account-id", account))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(sse_completion(text)))
+                    .mount(&server)
+                    .await;
+            } else {
+                Mock::given(method("GET"))
+                    .and(header("chatgpt-account-id", account))
+                    .respond_with(ResponseTemplate::new(status).insert_header("retry-after", "900"))
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+        }
+        Mock::given(method("GET"))
+            .and(header("chatgpt-account-id", "acct-c"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(75)).set_body_json(json!({
+                "rate_limit": { "primary_window": {"used_percent": 20}, "secondary_window": {"used_percent": 5} }
+            })))
+            .expect(1).mount(&server).await;
+
+        let (first, second) =
+            tokio::join!(backend.complete(request()), backend.complete(request()));
+        assert_eq!(answer_text(&first.unwrap()), "from-a");
+        assert_eq!(answer_text(&second.unwrap()), "from-a");
+        assert_eq!(
+            cache
+                .get("conn-acct-c")
+                .and_then(|r| r.weekly_remaining_pct),
+            Some(95.0)
+        );
+        assert!(backend.health_at(3).cooldown_until.unwrap() >= now_unix() + 890);
+        cache.put("conn-acct-a", fresh(Some(20.0), Some(5.0)));
+        assert_eq!(
+            answer_text(&backend.complete(request()).await.unwrap()),
+            "from-c"
+        );
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(
+            sent.iter().filter(|r| r.method.as_str() == "GET").count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_rotation_times_out_waiting_for_a_watcher_probe() {
+        let server = MockServer::start().await;
+        let slow = Mock::given(method("GET"))
+            .and(header("chatgpt-account-id", "acct-c"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(8)))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(header("chatgpt-account-id", "acct-b"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_completion("from-b")))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let backend = CodexBackend::with_credentials(
+            format!("{}/codex/responses", server.uri()),
+            ["acct-a", "acct-b", "acct-c"]
+                .into_iter()
+                .map(credential)
+                .collect(),
+        )
+        .unwrap()
+        .with_initial_active(Some("conn-acct-a".into()))
+        .with_quota_cache(quota_cache(vec![
+            ("conn-acct-a", fresh(Some(20.0), Some(5.0))),
+            ("conn-acct-b", fresh(Some(60.0), Some(80.0))),
+        ]));
+        backend.mark_cooldown(0, 900);
+        let watcher = backend.clone();
+        let watcher = tokio::spawn(async move { watcher.poll_quota_once().await });
+        tokio::time::timeout(Duration::from_secs(3), slow.wait_until_satisfied())
+            .await
+            .unwrap();
+        let start = Instant::now();
+        let response = tokio::time::timeout(Duration::from_secs(5), backend.complete(request()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer_text(&response), "from-b");
+        assert!(
+            start.elapsed() >= Duration::from_secs(1),
+            "wait for in-flight probe"
+        );
+        assert!(backend.quota_cache.get("conn-acct-c").is_none());
+        watcher.abort();
+        assert_eq!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    r.method.as_str() == "GET" && r.headers["chatgpt-account-id"] == "acct-c"
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn active_account_stays_until_five_percent_despite_weekly_changes() {
         let server = MockServer::start().await;
         for (account, text) in [("acct-a", "from-a"), ("acct-b", "from-b")] {
@@ -2436,6 +3253,89 @@ mod tests {
 
         let response = backend.complete(request()).await.unwrap();
         assert_eq!(answer_text(&response), "from-b");
+    }
+
+    #[tokio::test]
+    async fn queued_request_rechecks_pin_and_picks_highest_weekly() {
+        let server = MockServer::start().await;
+        let cache = quota_cache(vec![
+            ("conn-acct-a", fresh(Some(32.0), Some(6.0))),
+            ("conn-acct-b", fresh(Some(91.0), Some(90.0))),
+            ("conn-acct-c", fresh(Some(98.0), Some(80.0))),
+        ]);
+        let mut backend = CodexBackend::with_credentials(
+            format!("{}/codex/responses", server.uri()),
+            vec![
+                credential("acct-a"),
+                credential("acct-b"),
+                credential("acct-c"),
+            ],
+        )
+        .unwrap()
+        .with_initial_active(Some("conn-acct-a".to_string()))
+        .with_quota_cache(cache);
+        backend.rotation = Rotation::QuotaFailover;
+        Mock::given(method("POST"))
+            .and(header("chatgpt-account-id", "acct-c"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_completion("from-c")))
+            .mount(&server)
+            .await;
+        let held = backend.gates[0]
+            .acquire_many(DEFAULT_IN_FLIGHT as u32)
+            .await
+            .unwrap();
+        let pending = backend.complete(request());
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("must queue on active account"),
+            _ = tokio::task::yield_now() => {}
+        }
+        backend
+            .quota_cache
+            .put("conn-acct-a", fresh(Some(32.0), Some(5.0)));
+        drop(held);
+        assert_eq!(answer_text(&pending.await.unwrap()), "from-c");
+        backend.remember_active(0, Some("conn-acct-a"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        backend
+            .quota_cache
+            .put("conn-acct-b", fresh(Some(100.0), Some(90.0)));
+        assert_eq!(backend.pick(&HashSet::new()), Some(2));
+    }
+
+    #[tokio::test]
+    async fn rotation_reaches_twentieth_account_after_failover() {
+        let server = MockServer::start().await;
+        let cache = crate::account_quota::QuotaCache::default();
+        let mut credentials = Vec::new();
+        for n in 1..=20 {
+            let id = format!("acct-{n}");
+            credentials.push(credential(&id));
+            if n != 6 {
+                cache.put(
+                    &format!("conn-{id}"),
+                    fresh(Some(90.0), Some(if n == 20 { 80.0 } else { 5.0 })),
+                );
+            }
+        }
+        let backend = CodexBackend::with_credentials(
+            format!("{}/codex/responses", server.uri()),
+            credentials,
+        )
+        .unwrap()
+        .with_quota_cache(cache);
+        backend.edit_health(5, |health| health.needs_relogin = true);
+        Mock::given(method("POST"))
+            .and(header("chatgpt-account-id", "acct-20"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_completion("twenty")))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            answer_text(&backend.complete(request()).await.unwrap()),
+            "twenty"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     /// The serving account also reserves the last 5%.

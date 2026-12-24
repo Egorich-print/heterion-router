@@ -27,6 +27,28 @@ static HTTP: LazyLock<reqwest::blocking::Client> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
+#[cfg(test)]
+#[test]
+#[ignore = "uses a real 21-second delay to exceed the ordinary client timeout"]
+fn full_sync_accepts_slow_gateway() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = ApiClient::new(format!("http://{}", listener.local_addr().unwrap()), "");
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut buf = [0; 1024];
+        assert!(socket.read(&mut buf).unwrap() > 0);
+        std::thread::sleep(Duration::from_secs(21));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .unwrap();
+    });
+    client
+        .post_empty::<serde_json::Value>("/api/providers/sync")
+        .unwrap();
+    server.join().unwrap();
+}
+
 /// A failed API call.
 #[derive(Debug, Clone)]
 pub struct ApiError {
@@ -128,13 +150,21 @@ impl ApiClient {
             .bearer_auth(self.key.clone())
             .header(reqwest::header::ACCEPT, "application/json");
 
+        // Full sync waits for several batches of upstream requests.
+        if path == "/api/providers/sync" {
+            request = request.timeout(Duration::from_secs(300));
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
 
-        let response = request
-            .send()
-            .map_err(|error| ApiError::transport(error.to_string()))?;
+        let response = request.send().map_err(|error| {
+            if error.is_timeout() {
+                ApiError::transport("timeout")
+            } else {
+                ApiError::transport(error.to_string())
+            }
+        })?;
         let status = response.status().as_u16();
         let text = response
             .text()
@@ -176,6 +206,8 @@ fn error_message(body: &str) -> Option<String> {
 /// Views read the client from this global instead of caching it, so a key
 /// change (or a sign-out) takes effect on the very next request.
 pub struct Session {
+    /// This shell starts its own child instead of attaching to a service.
+    pub bundled: bool,
     base: String,
     key: Option<String>,
 }
@@ -185,6 +217,7 @@ impl Session {
     pub fn new(base: impl Into<String>) -> Self {
         Self {
             base: base.into().trim_end_matches('/').to_string(),
+            bundled: false,
             key: None,
         }
     }

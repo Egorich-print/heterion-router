@@ -12,13 +12,13 @@
 #![allow(dead_code)]
 
 use std::net::TcpListener;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 #[path = "../src/sidecar.rs"]
 mod sidecar;
 
-/// One lock for every environment change in this file.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+// Shared with the subprocess test in the included module.
+use sidecar::PROCESS_TEST_LOCK as ENV_LOCK;
 
 /// A set of environment changes that are undone when the guard is dropped.
 struct Env {

@@ -24,6 +24,19 @@ pub struct CatalogSnapshot {
     pub models: std::collections::HashMap<String, Vec<String>>,
 }
 
+impl CatalogSnapshot {
+    /// AgentRouter lists models per API key. A published empty snapshot
+    /// must not resurrect the global registry or the historical ladder.
+    pub fn account_models(&self, provider: &str) -> Option<&[String]> {
+        (provider == "agentrouter" && self.generation > 0).then(|| {
+            self.models
+                .get(provider)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        })
+    }
+}
+
 /// Shared handle to the current snapshot.
 #[derive(Debug, Default)]
 pub struct CatalogState {
@@ -507,6 +520,24 @@ pub(crate) fn try_parse_catalog(body: &str) -> Result<Vec<CatalogModel>, String>
     parse_catalog_with(body, |_| true)
 }
 
+/// AgentRouter also publishes Gemini-only routes, which its Responses
+/// transport cannot serve. Keep the provider-specific filter local.
+pub(crate) fn agentrouter_catalog(body: &str) -> Result<Vec<CatalogModel>, String> {
+    parse_catalog_with(body, |entry| {
+        entry
+            .get("supported_endpoint_types")
+            .and_then(Value::as_array)
+            .is_none_or(|types| {
+                types.iter().any(|t| {
+                    matches!(
+                        t.as_str(),
+                        Some("openai" | "responses" | "openai-responses")
+                    )
+                })
+            })
+    })
+}
+
 /// The Codex catalogue: only the entries the platform marks visible.
 ///
 /// Keeping this filter out of the generic parser matters: another platform may
@@ -540,6 +571,22 @@ fn parse_catalog_with(
     let mut models: Vec<CatalogModel> = entries
         .iter()
         .filter(|entry| keep(entry))
+        .filter(|entry| {
+            // Gemini publishes supportedGenerationMethods; an entry that
+            // cannot generate content (embedding, aqa, …) is not a chat model.
+            match entry
+                .get("supportedGenerationMethods")
+                .and_then(Value::as_array)
+            {
+                Some(methods) => methods.iter().any(|method| {
+                    matches!(
+                        method.as_str(),
+                        Some("generateContent" | "streamGenerateContent")
+                    )
+                }),
+                None => true,
+            }
+        })
         .filter_map(|entry| match entry {
             Value::String(id) => Some(CatalogModel {
                 id: id.clone(),
@@ -561,6 +608,10 @@ fn parse_catalog_with(
                         .or_else(|| object.get("context_window"))
                         .or_else(|| object.get("max_context_window"))
                         .or_else(|| object.get("max_context_length"))
+                        .or_else(|| object.get("input_token_limit"))
+                        .or_else(|| object.get("inputTokenLimit"))
+                        .or_else(|| object.get("max_input_tokens"))
+                        .or_else(|| object.get("maxInputTokens"))
                         .and_then(Value::as_i64),
                     cost_input: input_price(object),
                     kind: published_kind(object),
@@ -594,6 +645,12 @@ pub fn catalog_headers(provider: &str, format: Option<&str>, token: &str) -> Vec
             headers.push(("authorization".to_string(), format!("Bearer {token}")));
         }
     }
+    // The listing and quota checks use the same provider profile as inference.
+    headers.extend(
+        crate::client_profile::headers_for(provider)
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned())),
+    );
     if provider.starts_with("opencode") {
         // The catalogue request is not part of a conversation, so a stable
         // per-provider id is enough — it only has to be present.
@@ -615,6 +672,18 @@ fn short_hash(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agentrouter_listing_uses_the_same_profile_as_responses() {
+        let headers = super::catalog_headers("agentrouter", Some("openai-responses"), "fixture");
+        for &(name, value) in crate::client_profile::headers_for("agentrouter") {
+            assert!(headers.contains(&(name.into(), value.into())));
+            assert!(
+                !super::catalog_headers("other", Some("openai-responses"), "fixture")
+                    .contains(&(name.into(), value.into()))
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -987,5 +1056,22 @@ mod tests {
         assert_eq!(SupportBasis::PublishedMetadata.as_str(), "metadata");
         assert_eq!(SupportBasis::IdHeuristic.as_str(), "heuristic");
         assert_eq!(OBSERVATION_SOURCE_LIVE_LISTING, "live_listing");
+    }
+
+    #[test]
+    fn gemini_catalog_reads_generate_content_models_and_input_limit() {
+        let body = r#"{
+            "models": [
+                {"name":"models/gemini-3.8-flash","inputTokenLimit":1048576,"supportedGenerationMethods":["generateContent","streamGenerateContent"]},
+                {"name":"models/text-embedding-005","input_token_limit":2048,"supportedGenerationMethods":["embedContent"]},
+                {"name":"models/gemini-2.5-flash","input_token_limit":1048576,"supportedGenerationMethods":["generateContent"]}
+            ]
+        }"#;
+        let models = parse_catalog(body);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-2.5-flash");
+        assert_eq!(models[0].context_length, Some(1_048_576));
+        assert_eq!(models[1].id, "gemini-3.8-flash");
+        assert_eq!(models[1].context_length, Some(1_048_576));
     }
 }
