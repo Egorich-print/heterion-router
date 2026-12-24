@@ -736,8 +736,10 @@ async fn mixed_matrix_pins_top_ten_and_real_attempts() {
     }
 }
 
-/// Default rotation with a fixed client seed is deterministic too: the spread
-/// may only shuffle the free head peers, never promote Codex above free.
+/// Default rotation with a fixed client seed is deterministic too: Assessed
+/// General ranks by measured evidence, so the head is the evidence winner
+/// (ties fall to id order) and the seed no longer shuffles the free peers;
+/// Codex is still never promoted above free.
 #[tokio::test]
 async fn general_plan_under_default_rotation_and_fixed_seed_pins_the_free_head() {
     let (router, attempts) = build_router(0, true, CostScope::FreeAndSubscription, true);
@@ -751,11 +753,11 @@ async fn general_plan_under_default_rotation_and_fixed_seed_pins_the_free_head()
         top10(&plan),
         recorded
     );
-    let mut expected = free_top10();
-    expected.swap(0, 1);
-    assert_eq!(top10(&plan), expected);
-    assert_eq!(recorded, vec!["opencode-free/big-pickle@ok".to_string()]);
-    assert_eq!(response.model, "big-pickle");
+    // Evidence ranking is seed-independent: tied synthetic scores fall to id
+    // order, so the head is beam-free, not the spread-swapped big-pickle.
+    assert_eq!(top10(&plan), free_top10());
+    assert_eq!(recorded, vec!["opencode-free/beam-free@ok".to_string()]);
+    assert_eq!(response.model, "beam-free");
 }
 
 /// Direct provider/model calls keep their frozen contract: no Auto scope,

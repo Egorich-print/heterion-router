@@ -493,6 +493,10 @@ pub struct RoutingBackend {
     /// Operator override that opens Auto to all live providers except the
     /// configured exclusions; disabled unless set in the environment.
     auto_provider_override: AutoProviderOverride,
+    /// Escalation switch: `HETERION_ROUTER_AUTO_ESCALATION` set to `0`, `false`,
+    /// `no` or `off` turns the rule router off; the ladder keeps its
+    /// default head. Default on.
+    auto_escalation: bool,
     /// The no-charge admission for `auto` (ADR-035).
     ///
     /// `None` until the running gateway attaches it: synthetic test backends
@@ -1293,6 +1297,7 @@ impl RoutingBackend {
             catalog: Arc::new(crate::catalog::CatalogState::new()),
             pool_cache: Default::default(),
             auto_provider_override: AutoProviderOverride::from_env(),
+            auto_escalation: crate::escalation::enabled_from_env(),
             free_gate: None,
             intelligence: Arc::new(Mutex::new(Arc::default())),
             intelligence_routing: auto_intelligence::Config::from_env(),
@@ -1366,6 +1371,12 @@ impl RoutingBackend {
                 .map(|provider| provider.to_ascii_lowercase())
                 .collect(),
         };
+        self
+    }
+
+    #[cfg(test)]
+    fn with_auto_escalation(mut self, enabled: bool) -> Self {
+        self.auto_escalation = enabled;
         self
     }
 
@@ -1632,9 +1643,13 @@ impl RoutingBackend {
             let (mut rows, sticky) =
                 self.auto_selection_hinted(request, Instant::now(), class_hint.as_deref());
             if !rows.is_empty() {
-                let escalation = crate::escalation::detect(&request.messages);
-                if escalation.step > 0 && (escalation.step as usize) < rows.len() {
-                    rows.rotate_left(escalation.step as usize);
+                let escalation = if self.auto_escalation {
+                    crate::escalation::detect(&request.messages)
+                } else {
+                    crate::escalation::Escalation::default()
+                };
+                if escalation.step > 0 {
+                    rows = Self::escalate_rows(rows, escalation.step);
                 }
                 if let Some(row) = rows.first() {
                     self.log_auto_decision(
@@ -1643,6 +1658,7 @@ impl RoutingBackend {
                         &row.model,
                         escalation.step,
                         &escalation.reasons,
+                        crate::backend::request_token(request).as_deref(),
                     );
                 }
             }
@@ -1810,6 +1826,19 @@ impl RoutingBackend {
             .get(class.as_str())
     }
 
+    /// Whether any candidate carries a fresh measured score: the evidence
+    /// General ranks on. Without it the legacy order stays.
+    fn general_has_fresh_scores(rows: &[EvaluatedCandidate], now_unix: u64) -> bool {
+        rows.iter().any(|row| {
+            row.observations.is_some_and(|dims| {
+                dims.values().any(|observation| {
+                    observation.score.is_some()
+                        && observation.freshness(now_unix) == crate::intelligence::Freshness::Fresh
+                })
+            })
+        })
+    }
+
     fn rank_auto_rows(
         &self,
         rows: &mut [EvaluatedCandidate],
@@ -1818,12 +1847,6 @@ impl RoutingBackend {
         sticky: Option<&crate::sticky::StickyTicket>,
         now_unix: u64,
     ) -> Vec<usize> {
-        let Some(demand) = demand else {
-            for row in rows.iter_mut().filter(|row| row.item.excluded.is_empty()) {
-                row.item.excluded = "task_demand_unavailable".into();
-            }
-            return Vec::new();
-        };
         let ids: Vec<_> = rows
             .iter()
             .map(|r| (r.item.provider.as_str(), r.item.model.as_str()))
@@ -1836,11 +1859,15 @@ impl RoutingBackend {
             enabled: true,
             class,
             required_scores: demand
-                .scores
-                .iter()
-                .map(|(name, &minimum)| (name.clone(), minimum))
-                .collect(),
-            primary_dimension: demand.primary_dimension.as_deref(),
+                .map(|demand| {
+                    demand
+                        .scores
+                        .iter()
+                        .map(|(name, &minimum)| (name.clone(), minimum))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            primary_dimension: demand.and_then(|demand| demand.primary_dimension.as_deref()),
             band_thresholds: &[0.0, 20.0, 25.0, 30.0, 45.0, 55.0, 65.0],
             sticky_id: sticky_id.as_deref(),
         };
@@ -1853,29 +1880,53 @@ impl RoutingBackend {
                 .as_mut()
                 .expect("enabled Auto attaches diagnostics");
             let mut seconds = None;
-            debug.dimensions.reserve(demand.scores.len());
-            for (dimension, &minimum) in &demand.scores {
-                let observation = row.observations.and_then(|dims| dims.get(dimension));
-                let freshness = observation.map_or(crate::intelligence::Freshness::Unknown, |o| {
-                    o.freshness(now_unix)
-                });
-                if demand.primary_dimension.as_ref() == Some(dimension)
-                    && freshness == crate::intelligence::Freshness::Fresh
-                {
-                    seconds = observation
-                        .and_then(|o| o.time_per_task_min)
-                        .map(|minutes| minutes * 60.0)
-                        .filter(|s| s.is_finite() && *s >= 0.0);
+            match demand {
+                Some(demand) => {
+                    debug.dimensions.reserve(demand.scores.len());
+                    for (dimension, &minimum) in &demand.scores {
+                        let observation = row.observations.and_then(|dims| dims.get(dimension));
+                        let freshness = observation
+                            .map_or(crate::intelligence::Freshness::Unknown, |o| {
+                                o.freshness(now_unix)
+                            });
+                        if demand.primary_dimension.as_ref() == Some(dimension)
+                            && freshness == crate::intelligence::Freshness::Fresh
+                        {
+                            seconds = observation
+                                .and_then(|o| o.time_per_task_min)
+                                .map(|minutes| minutes * 60.0)
+                                .filter(|s| s.is_finite() && *s >= 0.0);
+                        }
+                        debug.dimensions.push(PlanDimension {
+                            dimension: dimension.clone(),
+                            minimum,
+                            score: observation.and_then(|o| o.score),
+                            freshness,
+                            source: observation.map(|o| o.source.clone()),
+                            source_url: observation.map(|o| o.source_url.clone()),
+                            as_of: observation.map(|o| o.as_of.clone()),
+                        });
+                    }
                 }
-                debug.dimensions.push(PlanDimension {
-                    dimension: dimension.clone(),
-                    minimum,
-                    score: observation.and_then(|o| o.score),
-                    freshness,
-                    source: observation.map(|o| o.source.clone()),
-                    source_url: observation.map(|o| o.source_url.clone()),
-                    as_of: observation.map(|o| o.as_of.clone()),
-                });
+                // General carries no demand: every observation dimension is a
+                // ranking dimension, nothing is excluded for a missing score, and
+                // unscored candidates simply keep their input place at the tail.
+                None => {
+                    if let Some(dims) = row.observations {
+                        debug.dimensions.reserve(dims.len());
+                        for (dimension, observation) in dims {
+                            debug.dimensions.push(PlanDimension {
+                                dimension: dimension.clone(),
+                                minimum: 0.0,
+                                score: observation.score,
+                                freshness: observation.freshness(now_unix),
+                                source: Some(observation.source.clone()),
+                                source_url: Some(observation.source_url.clone()),
+                                as_of: Some(observation.as_of.clone()),
+                            });
+                        }
+                    }
+                }
             }
             let candidate = auto_intelligence::Candidate {
                 id: &ids[i],
@@ -1907,7 +1958,11 @@ impl RoutingBackend {
             if !item.excluded.is_empty() {
                 continue;
             }
-            if let Some(reason) = candidate.exclusion(&ranking) {
+            // General ranks on whatever evidence it carries; a missing score
+            // keeps a candidate at the tail instead of excluding it.
+            if demand.is_some()
+                && let Some(reason) = candidate.exclusion(&ranking)
+            {
                 item.excluded = reason.into();
                 continue;
             }
@@ -2535,6 +2590,27 @@ impl RoutingBackend {
         }
     }
 
+    /// Move the ladder up by `step` *eligible* candidates.
+    ///
+    /// The rotation happens inside the eligible head only: an excluded
+    /// candidate can never become the plan's first entry, the previous
+    /// head stays behind as a fallback, and the excluded reserve keeps
+    /// its place at the tail. A plan whose eligible head is a single model,
+    /// or where the step runs past the last eligible one, stays untouched —
+    /// escalation never empties the plan.
+    fn escalate_rows(rows: Vec<PlanCandidate>, step: u32) -> Vec<PlanCandidate> {
+        let eligible = rows.iter().filter(|row| row.excluded.is_empty()).count();
+        let step = step as usize;
+        if eligible <= 1 || step >= eligible {
+            // Nowhere higher to go: stay on the current model.
+            return rows;
+        }
+        let (mut head, reserve): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|row| row.excluded.is_empty());
+        head.rotate_left(step);
+        head.into_iter().chain(reserve).collect()
+    }
+
     fn auto_selection(
         &self,
         request: &ChatCompletionRequest,
@@ -2559,8 +2635,10 @@ impl RoutingBackend {
     }
 
     /// W3 decision log: class, chosen provider/model, escalation step and
-    /// reasons. Outcome (success/latency/tokens) stays in `call_logs`; the rows
-    /// are linked by creation time and the auto source marker.
+    /// reasons. `request_id` is the attribution token stamped on the request; the
+    /// same token lands on the `call_logs.request_id` rows of the attempts, so a
+    /// decision joins the calls it produced on one id instead of on timestamps.
+    /// Outcome (success/latency/tokens) stays in `call_logs`.
     fn log_auto_decision(
         &self,
         class: &str,
@@ -2568,6 +2646,7 @@ impl RoutingBackend {
         model: &str,
         escalation: u32,
         reasons: &[&'static str],
+        request_id: Option<&str>,
     ) {
         let Some(db) = self.db.as_ref() else {
             return;
@@ -2584,9 +2663,10 @@ impl RoutingBackend {
         let factors = serde_json::json!({ "escalation": escalation, "reasons": reasons });
         let guard = db.connection();
         if let Err(error) = guard.execute(
-            "INSERT INTO routing_decisions(id, request_id, task_type, combo_id, provider_selected, model_selected, score, factors_json, fallbacks_triggered, success, latency_ms, cost, source, created_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, NULL, ?6, ?7, NULL, NULL, NULL, 'auto', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            "INSERT INTO routing_decisions(id, request_id, task_type, combo_id, provider_selected, model_selected, score, factors_json, fallbacks_triggered, success, latency_ms, cost, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL, NULL, NULL, 'auto', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
             rusqlite::params![
                 id,
+                request_id,
                 class,
                 AUTO_COMBO_NAME,
                 provider,
@@ -2635,13 +2715,15 @@ impl RoutingBackend {
                 Some(evidence.as_ref())
             }
         };
-        let ratings =
-            (class.is_none() || specific_class.is_some() || evidence.is_some()).then(|| {
-                self.intelligence
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .snapshot()
-            });
+        // Every mode may read the evidence snapshot: legacy General keeps its
+        // priority floor, specific classes and evidence mode rank on dimensions,
+        // and assessed General ranks by measured max score.
+        let ratings = Some(
+            self.intelligence
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot(),
+        );
         let (availability, hidden_providers): (
             HashMap<(String, String), heterion_router_db::repos::ModelAvailabilityRow>,
             HashSet<String>,
@@ -2705,7 +2787,7 @@ impl RoutingBackend {
             Some(EvaluatedCandidate {
                 observations: ratings
                     .as_deref()
-                    .filter(|_| specific_class.is_some() || evidence.is_some())
+                    .filter(|_| class.is_some() || evidence.is_some())
                     .and_then(|s| s.dimensions(&item.provider, &item.model)),
                 item,
                 spec,
@@ -2756,6 +2838,19 @@ impl RoutingBackend {
         }
         let mut order = if let Some(class) = specific_class {
             self.rank_auto_rows(&mut rows, class, demand, sticky.as_ref(), now_unix)
+        } else if class == Some(TaskClass::General)
+            && Self::general_has_fresh_scores(&rows, now_unix)
+        {
+            // Assessed General ranks by measured evidence (max score first)
+            // instead of registry order. With no fresh score at all it keeps
+            // the legacy order below.
+            self.rank_auto_rows(
+                &mut rows,
+                TaskClass::General,
+                None,
+                sticky.as_ref(),
+                now_unix,
+            )
         } else {
             let valid = rows
                 .iter()
@@ -4131,6 +4226,135 @@ mod latency;
 mod tests {
     use super::*;
     use crate::backend::EchoBackend;
+
+    fn plan_candidate(model: &str, excluded: &str) -> PlanCandidate {
+        PlanCandidate {
+            provider: "fixture".into(),
+            model: model.into(),
+            base_priority: 100.0,
+            quality_score: 1.0,
+            availability: 1.0,
+            soft_cooldown: 1.0,
+            effective: 100.0,
+            excluded: excluded.into(),
+            intelligence: None,
+            selection_cost: None,
+        }
+    }
+
+    #[test]
+    fn escalation_moves_within_eligible_rows_and_keeps_reserve() {
+        let rows = || {
+            vec![
+                plan_candidate("1", ""),
+                plan_candidate("2", ""),
+                plan_candidate("3", ""),
+                plan_candidate("4", "cooldown"),
+            ]
+        };
+        let order =
+            |rows: Vec<PlanCandidate>| rows.into_iter().map(|r| r.model).collect::<Vec<_>>();
+        assert_eq!(
+            order(RoutingBackend::escalate_rows(rows(), 1)),
+            ["2", "3", "1", "4"]
+        );
+        assert_eq!(
+            order(RoutingBackend::escalate_rows(rows(), 2)),
+            ["3", "1", "2", "4"]
+        );
+    }
+
+    #[test]
+    fn escalation_never_empties_a_single_eligible_plan() {
+        // One eligible candidate and an excluded tail: nowhere higher to go,
+        // the plan stays and never empties.
+        let rows = vec![
+            plan_candidate("1", ""),
+            plan_candidate("2", "cooldown"),
+            plan_candidate("3", "breaker"),
+        ];
+        let stepped = RoutingBackend::escalate_rows(rows, 2);
+        assert_eq!(stepped.len(), 3);
+        assert_eq!(stepped[0].model, "1");
+    }
+
+    #[test]
+    fn escalation_step_past_the_last_eligible_stays() {
+        let rows = vec![
+            plan_candidate("1", ""),
+            plan_candidate("2", ""),
+            plan_candidate("3", "cooldown"),
+        ];
+        let stepped = RoutingBackend::escalate_rows(rows, 3);
+        let order: Vec<_> = stepped.iter().map(|r| r.model.as_str()).collect();
+        assert_eq!(order, ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn escalation_flag_gates_the_ladder_rotation() {
+        let build = |escalation: bool| {
+            let db = memory_db();
+            let state = Arc::new(crate::catalog::CatalogState::new());
+            let router = routing_with_db(&db, &["agentrouter"])
+                .with_catalog_state(state.clone())
+                .with_auto_provider_override(true, &[])
+                .with_rotation(false)
+                .with_auto_escalation(escalation);
+            state.publish(HashMap::from([(
+                "agentrouter".into(),
+                vec!["m1".into(), "m2".into(), "m3".into()],
+            )]));
+            router
+        };
+        let head = |router: &RoutingBackend, messages: Vec<ChatMessage>| {
+            let mut request = request("auto");
+            request.messages = messages;
+            router
+                .resolve("auto", &request)
+                .unwrap()
+                .steps
+                .first()
+                .cloned()
+        };
+        let call = || ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            reasoning_content: None,
+            tool_calls: Some(serde_json::json!([
+                {"function": {"name": "bash", "arguments": "{\"cmd\":\"ls\"}"}}
+            ])),
+            tool_call_id: None,
+            name: None,
+        };
+        let result = || ChatMessage {
+            role: "tool".into(),
+            content: Some(serde_json::Value::String("error: nope".into())),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some("c1".into()),
+            name: None,
+        };
+        let clean = vec![ChatMessage::plain("user".to_string(), "hello".to_string())];
+        let failing = vec![
+            ChatMessage::plain("user".to_string(), "fix".to_string()),
+            call(),
+            result(),
+            call(),
+            result(),
+        ];
+        let plain_head = head(&build(false), clean);
+        assert!(plain_head.is_some(), "the fixture must build a plan");
+        assert_eq!(
+            head(&build(false), failing.clone()),
+            plain_head,
+            "flag off: the ladder keeps its head"
+        );
+        assert_ne!(
+            head(&build(true), failing),
+            plain_head,
+            "flag on: the rule router rotates the eligible ladder"
+        );
+    }
     use futures::StreamExt;
     use heterion_router_core::ChatMessage;
     use heterion_router_providers::ProviderRegistry;

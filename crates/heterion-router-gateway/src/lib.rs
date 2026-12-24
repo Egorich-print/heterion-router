@@ -1223,6 +1223,9 @@ fn prepare_completion_usage(
         // complaint finds the row itself. No second identifier is invented:
         // it is the same `ids::call_id()` the attribution token is minted from.
         correlation_id: Some(id),
+        // The attribution token: the same id `routing_decisions.request_id`
+        // carries for `auto` plans, so a decision joins the calls it produced.
+        request_id: Some(token.to_string()),
         finish_reason: finish_reason.map(str::to_string),
         tool_called,
         had_tools: Some(had_tools),

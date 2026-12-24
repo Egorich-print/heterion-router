@@ -342,6 +342,10 @@ const CALL_LOG_COMPAT_COLUMNS: &[(&str, &str)] = &[
     ("finish_reason", "TEXT"),
     ("tool_called", "INTEGER"),
     ("had_tools", "INTEGER"),
+    // The attribution token of the request: `routing_decisions.request_id`
+    // carries the same id for `auto` plans, so a decision joins the calls it
+    // produced on one key. Nullable — rows written before it keep NULL.
+    ("request_id", "TEXT"),
 ];
 
 /// Columns the measured catalogue needs (ADR-034) that postdate migration

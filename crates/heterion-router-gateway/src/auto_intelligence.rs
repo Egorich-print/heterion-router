@@ -173,17 +173,21 @@ pub fn rank_candidates(candidates: &[Candidate<'_>], request: Request<'_>) -> Ve
         let mut ranked: Vec<usize> = (0..candidates.len()).collect();
         ranked.sort_by(|&a, &b| {
             let (xa, xb) = (best(&candidates[a]), best(&candidates[b]));
-            match (xa, xb) {
-                (Some(x), Some(y)) => y
-                    .partial_cmp(&x)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| candidates[a].cost_class.cmp(&candidates[b].cost_class))
-                    .then_with(|| candidates[a].id.cmp(candidates[b].id))
-                    .then_with(|| a.cmp(&b)),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => a.cmp(&b),
-            }
+            // The local reserve never leads the ladder, scored or not.
+            candidates[a]
+                .reserve
+                .cmp(&candidates[b].reserve)
+                .then_with(|| match (xa, xb) {
+                    (Some(x), Some(y)) => y
+                        .partial_cmp(&x)
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| candidates[a].cost_class.cmp(&candidates[b].cost_class))
+                        .then_with(|| candidates[a].id.cmp(candidates[b].id))
+                        .then_with(|| a.cmp(&b)),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => a.cmp(&b),
+                })
         });
         return ranked;
     }
@@ -493,6 +497,13 @@ mod tests {
         let mut req = r(TaskClass::Design, 55.0);
         req.enabled = false;
         assert_eq!(rank_candidates(&cs, req), [0, 1]);
+    }
+    #[test]
+    fn general_keeps_local_reserve_at_the_tail() {
+        let mut reserve = c("reserve", Some(90.0), CostClass::Free);
+        reserve.reserve = true;
+        let cs = [reserve, c("frontier", Some(50.0), CostClass::Free)];
+        assert_eq!(rank_candidates(&cs, r(TaskClass::General, 0.0)), [1, 0]);
     }
     #[test]
     fn nearest_band_then_cost_and_deterministic_keys() {
