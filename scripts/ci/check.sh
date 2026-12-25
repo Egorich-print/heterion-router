@@ -32,6 +32,10 @@ cargo clippy --workspace --all-targets -- -D warnings || fail=1
 echo "== test =="
 cargo test --workspace || fail=1
 
+echo "== python tests =="
+PYTHONPATH="$ROOT/scripts" python3 -m unittest discover -s "$ROOT/scripts/intelligence/tests" || fail=1
+PYTHONPATH="$ROOT/scripts" python3 -m unittest discover -s "$ROOT/scripts/tests" || fail=1
+
 if [ "$fail" -ne 0 ]; then
   echo "check.sh: FAILURES present"
   exit 1

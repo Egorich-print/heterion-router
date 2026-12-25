@@ -22,6 +22,8 @@ use heterion_router_gateway::{
     gemini::{GeminiBackend, ThoughtSignatures},
     grok_cli::{Credential as GrokCredential, GrokCliBackend, RefreshCallback},
     openai::{OpenAiBackend, ProviderOpenAiBackend, resolve_chat_url, resolve_responses_url},
+    provider_status,
+    provider_sync::{self, local_keyless_base_url, local_keyless_probe_served},
     responses::ResponsesBackend,
     routing::RoutingBackend,
     web::WebBackend,
@@ -46,6 +48,7 @@ async fn probe_keyless_providers(registry: &ProviderRegistry, db: &Arc<Db>) -> u
     else {
         return 0;
     };
+    let local_http = provider_sync::local_keyless_http(std::time::Duration::from_secs(10)).ok();
     let connected: HashSet<String> = {
         let guard = db.connection();
         heterion_router_db::repos::list_connections(&guard)
@@ -56,19 +59,23 @@ async fn probe_keyless_providers(registry: &ProviderRegistry, db: &Arc<Db>) -> u
     };
     let candidates: Vec<(String, Option<String>, String, Option<String>)> = registry
         .iter()
-        .filter(|entry| {
-            heterion_router_gateway::provider_status::keyless_candidate(
+        .filter_map(|entry| {
+            let base_url = if entry.id == "heterion-local" {
+                local_keyless_base_url(registry)?
+            } else {
+                entry.base_url.clone()?
+            };
+            provider_status::keyless_candidate(
                 entry.format.as_deref(),
                 entry.auth_type.as_deref(),
-                entry.base_url.as_deref(),
+                Some(&base_url),
                 entry.executor.as_deref(),
                 connected.contains(&entry.id),
             )
-        })
-        .filter_map(|entry| {
-            let base_url = entry.base_url.as_deref()?.to_string();
-            let model = entry.models.first().map(|model| model.id.clone());
-            Some((entry.id.clone(), entry.format.clone(), base_url, model))
+            .then(|| {
+                let model = entry.models.first().map(|model| model.id.clone());
+                (entry.id.clone(), entry.format.clone(), base_url, model)
+            })
         })
         .collect();
     if candidates.is_empty() {
@@ -76,22 +83,22 @@ async fn probe_keyless_providers(registry: &ProviderRegistry, db: &Arc<Db>) -> u
     }
 
     let probes = futures::stream::iter(candidates).map(|(provider, format, base_url, model)| {
-        let http = &http;
+        let http = if provider == "heterion-local" {
+            local_http.as_ref()
+        } else {
+            Some(&http)
+        };
         async move {
-            let outcome = heterion_router_gateway::provider_status::probe(
-                http,
-                format.as_deref(),
-                &base_url,
-                model.as_deref(),
-            )
-            .await?;
-            Some((provider, outcome))
+            let outcome =
+                provider_status::probe(http?, format.as_deref(), &base_url, model.as_deref())
+                    .await?;
+            Some((provider, base_url, outcome))
         }
     });
 
     let mut probed = 0usize;
     for outcome in probes.buffer_unordered(8).collect::<Vec<_>>().await {
-        let Some((provider, outcome)) = outcome else {
+        let Some((provider, base_url, outcome)) = outcome else {
             continue;
         };
         probed += 1;
@@ -101,18 +108,7 @@ async fn probe_keyless_providers(registry: &ProviderRegistry, db: &Arc<Db>) -> u
             reason = outcome.reason.as_str(),
             "keyless provider probed"
         );
-        let guard = db.connection();
-        let _ = heterion_router_db::repos::upsert_provider_probe(
-            &guard,
-            &heterion_router_db::repos::ProviderProbeRow {
-                provider,
-                url: outcome.url,
-                status: outcome.status.map(|status| status as i64),
-                reason: outcome.reason.as_str().to_string(),
-                body_excerpt: outcome.body,
-                probed_at: String::new(),
-            },
-        );
+        provider_sync::store_provider_probe(db, &provider, &base_url, &outcome);
     }
     probed
 }
@@ -368,6 +364,24 @@ fn report_unserved(unserved: &BTreeMap<String, usize>) {
 /// the provider is entitled to send.
 fn status_aware(backend: Arc<dyn ChatBackend>) -> Arc<dyn ChatBackend> {
     Arc::new(StatusAwareBackend::new(backend))
+}
+
+fn local_keyless_backend(
+    db: &Db,
+    base_url: &str,
+) -> Result<Option<ProviderOpenAiBackend>, heterion_router_core::GatewayError> {
+    if !local_keyless_probe_served(&db.connection(), base_url) {
+        return Ok(None);
+    }
+    ProviderOpenAiBackend::new_local_keyless(base_url).map(Some)
+}
+
+fn restore_catalog(
+    catalog: &heterion_router_gateway::catalog::CatalogState,
+    db: &Db,
+    coordinator: &heterion_router_gateway::provider_sync::SyncCoordinator,
+) -> u64 {
+    catalog.publish_from(|| provider_sync::live_catalog(db, &coordinator.health()))
 }
 
 fn select_backend(
@@ -720,7 +734,8 @@ fn select_backend(
         };
         // Public gateways (`auth_type: optional`) answer without a key, so an
         // empty pool is only fatal when the provider actually needs one.
-        if tokens.is_empty() && !registry.allows_keyless(provider) {
+        if tokens.is_empty() && (provider == "heterion-local" || !registry.allows_keyless(provider))
+        {
             continue;
         }
         let count = tokens.len();
@@ -830,20 +845,41 @@ fn select_backend(
     //
     // The verdict is the one the probe stored in `provider_probes`: the probe
     // ran at startup, without any credential.
+    let local_connected = heterion_router_db::repos::list_connections(&db.connection())
+        .map_or(true, |rows| {
+            rows.iter().any(|row| row.provider == "heterion-local")
+        });
     for entry in registry.iter() {
         if backends.contains_key(&entry.id) {
             continue;
         }
-        let Some(base_url) = provider_base_url_from(&registry, &entry.id, None) else {
+        let local = entry.id == "heterion-local";
+        let base_url = if local {
+            local_keyless_base_url(&registry)
+        } else {
+            provider_base_url_from(&registry, &entry.id, None)
+        };
+        let Some(base_url) = base_url else {
             continue;
         };
-        if !heterion_router_gateway::provider_status::keyless_candidate(
+        if !provider_status::keyless_candidate(
             entry.format.as_deref(),
             entry.auth_type.as_deref(),
-            Some(base_url.as_str()),
+            Some(&base_url),
             entry.executor.as_deref(),
-            providers.contains_key(&entry.id),
+            providers.contains_key(&entry.id) || (local && local_connected),
         ) {
+            continue;
+        }
+        if local {
+            match local_keyless_backend(&db, &base_url) {
+                Ok(Some(backend)) => {
+                    backends.insert(entry.id.clone(), status_aware(Arc::new(backend)));
+                    tracing::info!("backend available: {} (keyless, {base_url})", entry.id);
+                }
+                Ok(None) => (),
+                Err(error) => tracing::warn!("backend {} skipped: {error}", entry.id),
+            }
             continue;
         }
         let verdict = {
@@ -1117,19 +1153,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The live catalogue starts from the last committed measurement, not
     // from an empty map: the ladder must not forget what the platforms served
     // yesterday while the first background sync is still running (ADR-034).
-    let catalog_state = Arc::new(heterion_router_gateway::catalog::CatalogState::new());
-    {
-        let generation = catalog_state
-            .publish_from(|| heterion_router_db::repos::catalog_snapshot(&db.connection()));
-        tracing::info!(generation, "catalogue snapshot restored from the database");
-    }
     // One coordinator is shared by startup, the manual sync and the periodic
     // probe loop: overlapping passes coalesce instead of re-listing (ADR-034).
     let sync_coordinator =
         Arc::new(heterion_router_gateway::provider_sync::SyncCoordinator::new(8));
+    let catalog_state = Arc::new(heterion_router_gateway::catalog::CatalogState::new());
+    let generation = restore_catalog(&catalog_state, &db, &sync_coordinator);
+    tracing::info!(generation, "catalogue snapshot restored from the database");
     // One account-quota cache per gateway instance: the Codex executor's
     // quota watch refreshes it and the admin API reads the same cache.
-    let account_quota = QuotaCache::default();
+    let account_quota = QuotaCache::from_db(db.clone());
     let (backend, registry, backend_names, web_adapters, router) = select_backend(
         db.clone(),
         &config.data_dir,
@@ -1256,6 +1289,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Model-list auto-fetch: refreshes `/models` of active connections on a
+    // schedule WITHOUT quota chat probes. Independent of
+    // HETERION_ROUTER_PERIODIC_PROBE; disabling quota probes does not stop
+    // fresh model lists. A failed fetch keeps the last committed listing.
+    if heterion_router_gateway::provider_sync::catalog_auto_fetch_enabled() {
+        let db = db.clone();
+        let registry = registry.clone();
+        let crypto = crypto.clone();
+        let catalog_state = catalog_state.clone();
+        let coordinator = sync_coordinator.clone();
+        tokio::spawn(async move {
+            let Ok(http) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+            else {
+                return;
+            };
+            // Let the startup measurement pass run first.
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let interval = heterion_router_gateway::provider_sync::catalog_fetch_interval_secs();
+            loop {
+                let targets = heterion_router_gateway::provider_sync::sync_targets(
+                    &db,
+                    &registry,
+                    crypto.as_ref(),
+                );
+                let outcomes = coordinator.measure_catalog_only(&db, targets, &http).await;
+                let generation = catalog_state.publish_from(|| {
+                    heterion_router_gateway::provider_sync::live_catalog(&db, &coordinator.health())
+                });
+                let providers = catalog_state.snapshot().models.len();
+                let failed = outcomes.iter().filter(|o| o.error.is_some()).count();
+                tracing::info!(
+                    measured = outcomes.len(),
+                    failed,
+                    providers,
+                    generation,
+                    "model-list auto-fetch published"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+            }
+        });
+    }
+
     let app = build_router_with_state(state);
 
     let ip: std::net::IpAddr = config.host.parse()?;
@@ -1310,10 +1387,169 @@ fn capture_warnings(body: impl FnOnce()) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use heterion_router_gateway::provider_status::{ProbeOutcome, ProviderReason};
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const FRESH_ACCESS: &str = "fresh-access-token";
     const FRESH_REFRESH: &str = "fresh-refresh-token";
+
+    #[test]
+    fn startup_local_probe_timeout_preserves_only_the_same_fresh_proof() {
+        use heterion_router_db::repos::get_provider_probe;
+
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let provider = "heterion-local";
+        let base = "http://127.0.0.1:49152/v1";
+        let other = "http://127.0.0.1:49153/v1";
+        let store = |base, status, reason| {
+            provider_sync::store_provider_probe(
+                &db,
+                provider,
+                base,
+                &ProbeOutcome {
+                    url: resolve_chat_url(base),
+                    status,
+                    reason,
+                    body: String::new(),
+                },
+            );
+        };
+        let load = || get_provider_probe(&db.connection(), provider).unwrap();
+        store(base, Some(200), ProviderReason::Served);
+        db.connection()
+            .execute_batch("UPDATE provider_probes SET probed_at = datetime('now', '-1 hour')")
+            .unwrap();
+        let proof = load();
+        store(base, None, ProviderReason::Unknown);
+        assert_eq!(load(), proof, "a timeout must not erase or renew the proof");
+        provider_sync::store_provider_probe(
+            &db,
+            provider,
+            base,
+            &ProbeOutcome {
+                url: resolve_chat_url(other),
+                status: Some(200),
+                reason: ProviderReason::Served,
+                body: String::new(),
+            },
+        );
+        assert_eq!(load(), proof, "another URL must not replace the proof");
+        store(other, None, ProviderReason::Unknown);
+        assert!(!local_keyless_probe_served(&db.connection(), other));
+        store(base, Some(200), ProviderReason::Served);
+        store(base, Some(401), ProviderReason::NeedsKey);
+        assert_eq!(load().reason, "needs_key");
+        assert!(!local_keyless_probe_served(&db.connection(), base));
+    }
+
+    #[tokio::test]
+    async fn startup_local_override_registers_a_direct_keyless_backend() {
+        use heterion_router_core::{ChatCompletionRequest, ChatMessage};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let upstream = MockServer::start().await;
+        let redirect = MockServer::start().await;
+        let base = format!("http://localhost:{}/v1", upstream.address().port());
+        assert!(local_keyless_backend(&db, &base).unwrap().is_none());
+        provider_sync::store_provider_probe(
+            &db,
+            "heterion-local",
+            &base,
+            &ProbeOutcome {
+                url: resolve_chat_url(&base),
+                status: Some(200),
+                reason: ProviderReason::Served,
+                body: String::new(),
+            },
+        );
+        let backend = local_keyless_backend(&db, &base)
+            .unwrap()
+            .expect("a freshly confirmed loopback override can serve");
+        let request = ChatCompletionRequest {
+            model: "local-test-model".to_string(),
+            messages: vec![ChatMessage::plain("user".to_string(), "hi".to_string())],
+            ..Default::default()
+        };
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+            })))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let response = backend.complete(request.clone()).await.unwrap();
+        assert_eq!(response.choices[0].message.text(), "ok");
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("authorization"));
+        assert!(!requests[0].headers.contains_key("proxy-authorization"));
+
+        upstream.reset().await;
+        let location = format!("{}/other", redirect.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", location.as_str()))
+            .expect(2)
+            .mount(&upstream)
+            .await;
+        assert!(
+            backend
+                .complete(request.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("307")
+        );
+        let mut stream = backend.stream(request);
+        assert!(
+            stream
+                .next()
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("307")
+        );
+        assert!(redirect.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn startup_snapshot_excludes_evicted_models() {
+        use heterion_router_db::repos::{CatalogObservation, record_catalog_observation};
+        use heterion_router_gateway::{catalog::CatalogState, provider_sync::unix_now};
+
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let now = unix_now() as i64;
+        for (provider, observed_unix, model) in [
+            ("expired", now - 8 * 24 * 60 * 60, "old"),
+            ("current", now, "recent"),
+        ] {
+            record_catalog_observation(
+                &db.connection(),
+                &CatalogObservation {
+                    provider,
+                    connection_id: "anonymous",
+                    observed_unix,
+                    models: &[(model.to_string(), None, true)],
+                },
+            )
+            .unwrap();
+        }
+        let catalog = CatalogState::new();
+        let coordinator = heterion_router_gateway::provider_sync::SyncCoordinator::new(8);
+        assert_eq!(restore_catalog(&catalog, &db, &coordinator), 1);
+        let snapshot = catalog.snapshot();
+        assert_eq!(snapshot.models.get("current").unwrap(), &["recent"]);
+        assert!(!snapshot.models.contains_key("expired"));
+    }
 
     fn registry() -> ProviderRegistry {
         ProviderRegistry::load()

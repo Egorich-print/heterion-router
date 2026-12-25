@@ -77,7 +77,7 @@ fn matrix_columns() -> [ColumnDef; 7] {
         },
         ColumnDef {
             label: MATRIX_COLUMNS[5],
-            sizing: ColumnSizing::Fixed(150),
+            sizing: ColumnSizing::Fixed(210),
             align: ColumnAlign::Left,
         },
         ColumnDef {
@@ -131,6 +131,29 @@ struct HealthProbe {
     /// Unix time the serving process started.
     #[serde(default)]
     started_unix: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestartOutcome {
+    UnknownStart,
+    Unavailable,
+    Unchanged,
+    Confirmed,
+}
+
+fn restart_outcome(before: u64, probe: Option<HealthProbe>) -> RestartOutcome {
+    match probe {
+        Some(p) if p.status == "ok" => {
+            if before == 0 || p.started_unix == 0 {
+                RestartOutcome::UnknownStart
+            } else if p.started_unix > before {
+                RestartOutcome::Confirmed
+            } else {
+                RestartOutcome::Unchanged
+            }
+        }
+        _ => RestartOutcome::Unavailable,
+    }
 }
 
 /// The Providers section.
@@ -717,16 +740,32 @@ impl ProvidersView {
             on_click,
         );
 
-        let probe_text = match &row.last_probe {
+        let short_utc = |ts: Option<&str>| {
+            let full = stored_utc(ts);
+            if full.len() >= 16 && full.as_bytes().get(4) == Some(&b'-') {
+                full[5..16].to_string()
+            } else {
+                full
+            }
+        };
+        let probe_label = match &row.last_probe {
             Some(probe) => {
                 let status = probe
                     .status
                     .map(|status| status.to_string())
                     .unwrap_or_else(|| "—".to_string());
-                format!("{status} · {}", stored_utc(Some(&probe.at)))
+                format!(
+                    "{status} · {}{}",
+                    short_utc(Some(&probe.at)),
+                    if probe.stale { " · старая" } else { "" }
+                )
             }
-            None => "Не проверялось".to_string(),
+            None => "Проба: нет".to_string(),
         };
+        let probe_text = format!(
+            "{probe_label}\nАккаунты: {}/{}",
+            row.accounts.active, row.accounts.total
+        );
 
         let cells = vec![
             mono_truncated(row.id.clone()).into_any_element(),
@@ -862,6 +901,10 @@ impl ProvidersView {
         let Some(client) = api::session_client(cx) else {
             return;
         };
+        if cx.global::<api::Session>().bundled {
+            cx.restart();
+            return;
+        }
         self.restarting = true;
         self.error = None;
         self.notice = Some(RESTART_WAITING.to_string());
@@ -871,38 +914,51 @@ impl ProvidersView {
             move || {
                 let before = client
                     .get_json::<HealthProbe>("/healthz")
-                    .ok()
-                    .map(|probe| probe.started_unix);
+                    .map(|probe| probe.started_unix)?;
+                if before == 0 {
+                    return Ok(RestartOutcome::UnknownStart);
+                }
 
                 client.post_json::<RestartResponse, _>("/api/restart", &serde_json::json!({}))?;
 
                 // The gateway re-execs about two seconds after the 202, so the
                 // poll waits for a process that did not exist before.
+                let mut outcome = RestartOutcome::Unavailable;
                 for _ in 0..30 {
                     std::thread::sleep(Duration::from_secs(2));
-                    if let Ok(probe) = client.get_json::<HealthProbe>("/healthz")
-                        && probe.status == "ok"
-                        && Some(probe.started_unix) != before
-                    {
-                        return Ok(true);
+                    let probe = client.get_json::<HealthProbe>("/healthz").ok();
+                    outcome = restart_outcome(before, probe);
+                    if outcome == RestartOutcome::Confirmed {
+                        break;
                     }
                 }
-                Ok(false)
+                Ok(outcome)
             },
             |result, view: &mut ProvidersView, cx| {
                 view.restarting = false;
+                view.notice = None;
                 match result {
-                    Ok(true) => {
+                    Ok(RestartOutcome::Confirmed) => {
+                        view.error = None;
                         view.notice = Some("Шлюз перезапущен и доступен.".to_string());
                         view.restart_pending = false;
                         view.refresh(cx);
                     }
-                    Ok(false) => {
-                        view.error =
-                            Some("Шлюз не ответил в течение минуты. Проверьте службу.".to_string());
+                    Ok(outcome) => {
+                        view.error = Some(
+                            match outcome {
+                                RestartOutcome::UnknownStart => {
+                                    "Не удалось определить время запуска шлюза."
+                                }
+                                RestartOutcome::Unchanged => {
+                                    "Шлюз доступен, но перезапуск не подтверждён."
+                                }
+                                _ => "Шлюз пока недоступен. Проверьте службу.",
+                            }
+                            .into(),
+                        );
                     }
                     Err(error) => {
-                        view.notice = None;
                         view.error = Some(if error.status == 409 {
                             "Перезапустите шлюз вручную: он не управляется launchd (HTTP 409)"
                                 .into()
@@ -1725,7 +1781,9 @@ impl Render for ProvidersView {
         if self.restart_pending {
             page = page.child(widgets::compact_button(
                 "providers-restart",
-                if self.restarting {
+                if cx.global::<api::Session>().bundled {
+                    "Перезапустить приложение и встроенный шлюз"
+                } else if self.restarting {
                     "Перезапускаем…"
                 } else {
                     "Перезапустить шлюз"
@@ -2207,6 +2265,44 @@ fn credential_label(row: &Connection) -> (&'static str, Tone) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn bundled_restart_reopens_the_shell_without_requesting_launchd(cx: &mut gpui::TestAppContext) {
+        let mut session = api::Session::new("http://127.0.0.1:0");
+        session.bundled = true;
+        cx.set_global(session);
+        let view = cx.new(ProvidersView::new);
+        let called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = called.clone();
+        let _subscription = cx.update(|app| {
+            app.global_mut::<api::Session>().sign_in("fixture");
+            app.on_app_restart(move |_| flag.set(true))
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            view.restart_pending = true;
+            view.restart_gateway(cx);
+            assert!(!view.restarting);
+            assert!(view.notice.is_none());
+        });
+        assert!(called.get());
+    }
+
+    #[test]
+    fn restart_requires_a_new_healthy_process() {
+        let probe = |started_unix| {
+            Some(HealthProbe {
+                status: "ok".into(),
+                started_unix,
+            })
+        };
+        assert_eq!(restart_outcome(10, probe(10)), RestartOutcome::Unchanged);
+        assert_eq!(restart_outcome(10, probe(9)), RestartOutcome::Unchanged);
+        assert_eq!(restart_outcome(10, None), RestartOutcome::Unavailable);
+        assert_eq!(restart_outcome(10, probe(0)), RestartOutcome::UnknownStart);
+        assert_eq!(restart_outcome(0, probe(11)), RestartOutcome::UnknownStart);
+        assert_eq!(restart_outcome(10, probe(11)), RestartOutcome::Confirmed);
+    }
 
     #[test]
     fn connections_keep_siblings_and_providers_outside_the_catalog() {

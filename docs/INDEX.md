@@ -1,15 +1,21 @@
 # Карта документации — heterion-router
 
-> Обновлено: 2026-12-01. Сгенерировано `Tools/project-scaffold.py`.
+> Обновлено: 2026-12-25. Сгенерировано `Tools/project-scaffold.py`.
 > Правило: новый документ появляется здесь в тот же день.
 
 ## Вход в проект
 
+**План 17.12:** [Heterion Auto — FULL, M1–M10](PLAN-2026-12-AUTO-INTELLIGENCE.md) · [Протокол P0–P2](../.minimax/evals/auto-intelligence-full.md)
+
 | Документ | Заголовок | Размер | Когда читать |
 |---|---|---|---|
+Дополнительный пакет: [UI-ревью `router-ui-2026-12-14` (`00-START.md`)](router-ui-2026-12-14/00-START.md).
+
 | `AGENT-ROUTER-GUIDE.md` | Heterion Router — краткая шпаргалка для агента | 11 KB | — |
 | `INDEX.md` | Карта документации — heterion-router | 12 KB | — |
 | `INSTALL.md` | Установка Heterion Router на macOS | 22 KB | — |
+| `MCODE-CODEX-POOL.md` | MiniMax Code: пул codex как провайдер и добавление моделей | 10 KB | — |
+| `SESSION-2026-12-11-CODEX-OAUTH-POOL.md` | Сессия 2026-12-11: Codex OAuth пул — отчёт и влияние на роутер | 12 KB | — |
 | `MISSION-2026-10.md` | MISSION-2026-10 — «Fail-closed & reproducible» | 55 KB | — |
 | `PROVIDERS.md` | Провайдеры Heterion Router | 29 KB | — |
 | `README.md` | docs/ — индекс | 3 KB | — |
@@ -54,6 +60,9 @@
 | `ADR-030-trust-and-failure-demotion.md` | ADR-030 — Доверие к модели и понижение за провал | 7 KB | — |
 | `ADR-031-vision-relay.md` | ADR-031 — Vision relay: the router borrows eyes | 5 KB | — |
 | `ADR-032-measured-provider-matrix.md` | ADR-032 — Матрица провайдеров: измеренная причина вместо заявления | 6 KB | — |
+| `ADR-037-codex-oauth-multi-account-egress.md` | ADR-037 — Codex OAuth: пул аккаунтов, ротация и прокси на аккаунт | 9 KB | — |
+| `ADR-038-intelligence-rotation-free-paid.md` | ADR-038 — Intelligence rotation: бесплатные и подписные ступени | 10 KB | — |
+| `ADR-039-manual-auto-levels.md` | ADR-039 — Ручная таблица уровней Auto и достоверный журнал выбора | 7 KB | — |
 | `README.md` | ADR — Heterion Router (ранее OmniRoute-Rust, см. 008) | 5 KB | — |
 
 ## history/
@@ -87,6 +96,7 @@
 | `CROUTON-ALPHA-STEALTH-2026-11-05.md` | Crouton Alpha (stealth): подключение к роутеру и MiniMax Code | 11 KB | — |
 | `CROUTON-OPENROUTER-VPN-2026-11-08.md` | Crouton Alpha через OpenRouter: VPN открыл API, но модель режет регион | 11 KB | — |
 | `FREE-API-PROVIDERS-RU-2026-11-05.md` | Провайдеры с бесплатной квотой, доступные из России: API-ключи и OAuth-сессии | 16 KB | — |
+| `MCODE-PROVIDER-HOT-RELOAD-2026-12-11.md` | MiniMax Code: горячая подгрузка кастомных провайдеров и моделей | 25 KB | — |
 | `GEMINI-VISION-FIX-REPORT-2026-10-26.md` | Gemini на free tier: полный каталог, починенное зрение, реальные квоты | 18 KB | — |
 | `PROJECT-AUDIT-2026-09.md` | Heterion Router — project audit (2026-09-29) | 11 KB | — |
 | `PROJECT-REPORT-2026-11-24.md` | Heterion Router — состояние проекта (2026-11-24) | 33 KB | — |

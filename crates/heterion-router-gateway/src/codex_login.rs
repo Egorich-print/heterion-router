@@ -661,8 +661,13 @@ impl CodexLoginManager {
                     .to_string()
             })?;
 
+        // The desktop and launchd gateways can both finish OAuth logins.
+        // Serialize account lookup, alias allocation and save across processes.
+        let mut connection = self.db.connection();
+        let guard = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
         let existing = {
-            let guard = self.db.connection();
             codex_rows(&guard)
                 .into_iter()
                 .find(|(_, data)| data.as_deref() == Some(account_id.as_str()))
@@ -672,8 +677,7 @@ impl CodexLoginManager {
             .clone()
             .unwrap_or_else(|| format!("codex-{}", codex::random_hex(16)));
         let current = if existing.is_some() {
-            let guard = self.db.connection();
-            repos::get_connection(&guard, &row_id).ok().flatten()
+            repos::get_connection(&guard, &row_id).map_err(|error| error.to_string())?
         } else {
             None
         };
@@ -696,10 +700,9 @@ impl CodexLoginManager {
             .clone()
             .filter(|name| !name.trim().is_empty())
             .or_else(|| current.as_ref().and_then(|row| row.name.clone()))
-            .or_else(|| email.clone())
-            .unwrap_or_else(|| {
-                format!("ChatGPT {}", account_id.chars().take(8).collect::<String>())
-            });
+            .map(Ok)
+            .unwrap_or_else(|| next_codex_name(&guard))
+            .map_err(|error| error.to_string())?;
 
         let row = repos::ConnectionRow {
             id: row_id.clone(),
@@ -724,11 +727,28 @@ impl CodexLoginManager {
             if pending.cancelled() {
                 return Err("login was cancelled".to_string());
             }
-            let guard = self.db.connection();
             repos::upsert_connection(&guard, &row).map_err(|error| error.to_string())?;
+            guard.commit().map_err(|error| error.to_string())?;
         }
         Ok((row_id, email, plan))
     }
+}
+
+fn next_codex_name(conn: &rusqlite::Connection) -> rusqlite::Result<String> {
+    let mut stmt = conn.prepare("SELECT name FROM provider_connections WHERE provider='codex'")?;
+    let mut count = 0u64;
+    let mut highest = 0u64;
+    for name in stmt.query_map([], |row| row.get::<_, Option<String>>(0))? {
+        count += 1;
+        if let Some(n) = name?
+            .as_deref()
+            .and_then(|v| v.strip_prefix("chatgpt-"))
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            highest = highest.max(u64::from(n));
+        }
+    }
+    Ok(format!("chatgpt-{}", count.max(highest) + 1))
 }
 
 fn codex_rows(conn: &rusqlite::Connection) -> Vec<(String, Option<String>)> {
@@ -924,6 +944,21 @@ async fn respond(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_ordinal_after_twenty_ignores_other_providers() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        let conn = db.connection();
+        for n in 1..=20 {
+            conn.execute("INSERT INTO provider_connections(id,provider,name,created_at,updated_at) VALUES(?1,'codex',?2,datetime('now'),datetime('now'))", rusqlite::params![format!("id{n}"),format!("chatgpt-{n}")]).unwrap();
+        }
+        conn.execute("INSERT INTO provider_connections(id,provider,name,created_at,updated_at) VALUES('other','other','chatgpt-99',datetime('now'),datetime('now'))", []).unwrap();
+        assert_eq!(next_codex_name(&conn).unwrap(), "chatgpt-21");
+        conn.execute("DELETE FROM provider_connections WHERE id='id6'", [])
+            .unwrap();
+        assert_eq!(next_codex_name(&conn).unwrap(), "chatgpt-21");
+    }
 
     /// A callback port that is already taken must be reported, not silently
     /// swapped for another one the operator's browser was not told about.

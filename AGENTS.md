@@ -1,5 +1,14 @@
 # AGENTS.md — Heterion Router
 
+<!-- netac-cargo:begin -->
+## Локальная сборка на Netac
+
+На этом Mac для локальных команд Rust с Cargo ≥ 1.91 используй `netac-cargo` вместо `cargo` (например, `netac-cargo check`, `netac-cargo test`). Сохраняй закреплённый toolchain, флаги, профиль и рабочий каталог. Промежуточные файлы идут в `~/Library/Caches/netac-cargo`, результаты остаются в штатном target. Если команды нет в PATH, проверь `~/.local/bin/netac-cargo`. При её отсутствии, со старым Cargo или при зависимости от внутренней структуры target используй обычный Cargo. Штатные скрипты, CI и сборку других стеков не меняй.
+
+[План проверки и следующие шаги](../../Workplans/2026-12-12/heterion-router.md) · 12.12.2026. Сверяй с текущим состоянием проекта.
+<!-- netac-cargo:end -->
+
+
 > Rust-шлюз к LLM-провайдерам. Sibling of Heterion, successor of OmniRoute-Rust.
 > Вырос из OmniRoute: **не аффилирован** с ним и его авторами (они не ведут этот
 > репозиторий и не одобряют его), почти весь код переписан заново — Rust-шлюз и
@@ -27,6 +36,28 @@
   workstreams, milestones, роли субагентов, тестовые пороги и stop/go.
   Принцип миссии: **сначала красный тест, потом фикс**; mission-правки **не**
   проверяются на живом launchd-инстансе `20128`.
+
+## Модели MCode и режимы бюджета
+
+Агенты здесь работают через собственный провайдер `chatgpt-router` (не `openai`):
+модель указывается как `chatgpt-router/<id>`, например
+`chatgpt-router/codex/gpt-6.3-astra`. Режим бюджета задаёт владелец в заголовке
+задачи — `ECONOMY`, `NORMAL` (по умолчанию) или `FULL`.
+
+- Остаток квоты агент не видит и не угадывает: квота общая, окно 5 часов плюс
+  недельный лимит, смена модели его не обходит.
+- Роутер сам ставит аккаунт на паузу при ~95 % пятичасового окна (soft-stop):
+  не повторять запрос в цикле и не искать обход — сообщить владельцу и ждать.
+- Модель и effort суб-агента задаются явно при запуске; родительская не наследуется.
+- Рабочие ключи (провайдер `chatgpt-router`), других не изобретать и не перебирать:
+  `chatgpt-router/codex/gpt-6.3-astra`, `chatgpt-router/codex/gpt-6.2-astra`,
+  `chatgpt-router/codex/gpt-6.2-sol`, `chatgpt-router/codex/gpt-6.1-terra`,
+  `chatgpt-router/codex/gpt-6.1-sol`, `chatgpt-router/codex/gpt-6-astra`,
+  `chatgpt-router/codex/gpt-6-sol`, `chatgpt-router/codex/gpt-6-luna`,
+  `chatgpt-router/codex/gpt-5.6-luna`.
+- Контекст: 6.2-sol, 6.1-sol и 6.1-terra — 500k, остальные шесть — 272k; output 32768.
+  Effort у всех low…max, по умолчанию у Astra и Terra — medium, у Sol и Luna — high.
+- Полная политика выбора моделей и effort — `docs/OPENAI-MODEL-ROUTING.md`.
 
 ## Gates (перед каждым коммитом)
 
@@ -68,6 +99,16 @@ Toolchain закреплён `1.99.1` в `rust-toolchain.toml`, `rust-version = 
   `20128`, поэтому для dev gateway нужен `VITE_GATEWAY_URL=...:20129`.
 - Keyless-бэкенды не шлют `Authorization` (тест `keyless_provider_sends_no_bearer`).
 - 4xx вышестоящего провайдера не роняют breaker (не «чинить» это поведение).
+- **codex (ChatGPT OAuth): аккаунт — строка provider_connections (auth_type
+  oauth), исполнитель codex (ADR-037).** 429/402/403 кулдаунят **аккаунт**
+  внутри исполнителя, наружу 429 уходит только когда исчерпан весь пул; 401 —
+  один refresh под per-account lock, invalid_grant — needs_relogin без удаления
+  строки. Прокси на аккаунт **fail closed**: ошибка egress — 502
+  egress_unavailable и breaker не трогается, прямого fallback нет. store:true
+  принудительно становится false; session-id/prompt_cache_key выводятся из
+  стабильного префикса разговора (sticky::conversation_key), а не случайно.
+  Geo-подбор, scoring прокси и подмена отпечатка — вне scope: это evasion, а не
+  hardening.
 - **429 — это квота, а не дефект модели.** Кулдаун 429 **модельный**
   (`record_429(provider, Some(model), …)`), не провайдерный: лимит на одной
   модели не выключает её соседей по провайдеру — иначе недостижим Tier-3
@@ -774,11 +815,44 @@ drag-головоломку перед OAuth; это шаг оператора (
 нет, а выдумывать его нельзя — окно берётся из `model_spec` (все `gemini*` → 1M,
 vision, native tools, tier `fast`).
 
-**Каталог площадки роутер не подтягивает.** Флаг `autoFetchModels` в
-`provider_specific_data` соединения — рудимент от JS-дашборда, в Rust-коде не
-реализован; строки `model_capabilities` — снимок сентября (`auto:discovery`,
-`refreshed_at 2026-09-16`). Поэтому «модель есть у площадки» проверяется живым
-вызовом, а не чтением каталога.
+**Список моделей подтягивается фоново без квота-проб (T31, 2026-12-25).**
+Рудимент `autoFetchModels` в `provider_specific_data` по-прежнему не читается, но
+шлюз сам обновляет листинги моделей: первый проход через 60 с после старта, затем
+по расписанию (`HETERION_ROUTER_CATALOG_AUTO_FETCH`, по умолчанию включён;
+`HETERION_ROUTER_CATALOG_FETCH_SECS`, по умолчанию 900 с, минимум 60 с; работает
+независимо от `HETERION_ROUTER_PERIODIC_PROBE=0`). Auto-fetch делает только GET
+`/models` (или Codex-каталог), не шлёт генеративных запросов и не пишет
+`quota_snapshots`; свежий список публикуется через `CatalogState::publish_from`,
+а неудачная выгрузка оставляет прошлый список. Отключённые соединения
+(`provider_connections.is_active = 0`) в листинг не идут. Автофетч использует
+отдельный семафор `catalog_permits`, поэтому медленные квота-пробы (например при
+выключенном VPN) его не блокируют. Строки `model_capabilities` остаются историческим
+снимком; актуальная видимость модели — `live_catalog` + `model_availability`.
+
+### Переключатели Auto и ручная таблица уровней (W3, 2026-12-25)
+
+- По умолчанию режим `HETERION_ROUTER_INTELLIGENCE_ROUTING` **выключен** (обычная
+  лестница `auto`). `aihorde` исключён из пула Auto в `build_pool`; список
+  дополнительных исключений — `HETERION_ROUTER_AUTO_EXCLUDE_PROVIDERS`
+  (`codex,aihorde,deepseek` на стенде этапа 2). Флаг
+  `HETERION_ROUTER_AUTO_ALLOW_ALL_PROVIDERS=1` — явный операторский override,
+  открывающий `auto` все живые провайдеры, кроме `AUTO_EXCLUDE_PROVIDERS`.
+- При включённом `HETERION_ROUTER_INTELLIGENCE_ROUTING=1` активна **ручная таблица
+  уровней** (`HETERION_ROUTER_MANUAL_LEVELS=1` по умолчанию, путь к JSON —
+  `HETERION_ROUTER_MANUAL_LEVELS_PATH`, встроенный файл
+  `docs/research/intelligence/manual_levels.json`): она заменяет пороги AA-измерений
+  (включая `general >= 25`). Сортировка: `band` (меньший достаточный уровень раньше),
+  `cost_class` (`Free` перед `Subscription`), известная стоимость, `effective`
+  по убыванию, локальный резерв в конце; `escalate_rows` повышает на `band > current`
+  (правила эскалации — `HETERION_ROUTER_AUTO_ESCALATION`, T03–T05 в `escalation.rs`).
+  Алиасы `auto/<class>` для всех 9 классов `TaskClass::ALL` рекламируются в `/v1/models`
+  и выбирают класс в intelligence-режиме; в legacy-режиме класс не применяется.
+  В `routing_decisions.factors_json` пишутся `policy`, `band`, `escalation`, `reasons`
+  и (в Shadow-режиме) `shadow_b1`.
+- Известное ограничение ADR-035: встроенное `PRODUCTION_EVIDENCE` для `opencode-free`
+  имело `expires_unix` **2026-12-20** — после этой даты в строгом free-only режиме
+  (без `allow_all`) вердикт гейта отказывает. Продление допускается только новым
+  измерением нулевой цены, а не переносом даты.
 
 **Отказ соединения — не отказ модели.** `sambanova` отвечает `401 Incorrect
 API key provided` (все пять соединений отключены: ключи мертвы), поэтому её
@@ -1084,3 +1158,21 @@ Assist, `daily-cloudcode-pa.googleapis.com`; протокол разобран �
 с OmniRoute, паритет с Future-AGI, дубликаты, инвентаризация, Rust 1.99) и
 принятые по ним решения — ADR-012. Перед тем как чинить что-то из отчёта,
 проверь `file:line`: числа в отчётах — снимок на 2026-10-02.
+
+## Работа с оркестратором
+
+Планировщик и ревьюер — Codex (`codex` в PATH, подписка ChatGPT). Мелкие правки — без него.
+
+Перед крупной задачей запиши её в `docs/task.md` и получи план:
+
+```bash
+codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" -s read-only "Прочитай docs/task.md и код. Дай план и критерии приёмки. Код не пиши." > docs/plan.md
+```
+
+Реализуй план и прогони `scripts/ci/check.sh`. Затем получи ревью:
+
+```bash
+codex exec -m gpt-6.2-sol -c model_reasoning_effort="high" -s read-only "Проверь незакоммиченный diff и новые файлы по docs/plan.md. Перечисли только реальные проблемы." > docs/review.md
+```
+
+Исправь замечания. Не больше двух кругов ревью, потом спроси меня.

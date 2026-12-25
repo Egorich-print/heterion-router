@@ -1125,12 +1125,25 @@ impl ModelsLimitsView {
             |result, view: &mut Self, cx| {
                 view.syncing = false;
                 match result {
-                    Ok(_) => {
-                        view.sync_note = Some((true, "Синхронизация завершена"));
+                    Ok(result) => {
+                        view.sync_note = Some(match result["failures"].as_array() {
+                            Some(errors) if errors.is_empty() => (true, "Синхронизация завершена"),
+                            Some(_) => (false, "Не все подключения обновлены"),
+                            None => (false, "Неизвестный результат синхронизации"),
+                        });
                         view.refresh(cx);
                     }
                     Err(error) => {
-                        view.sync_note = Some((false, "Не удалось синхронизировать провайдеров"));
+                        let note = match error.status {
+                            0 if error.message == "timeout" => {
+                                "Время ожидания истекло. Прочитайте снимки позже"
+                            }
+                            0 => "Нет ответа от шлюза. Проверьте подключение",
+                            401 | 403 => "Недостаточно прав для синхронизации",
+                            503 => "Сервис синхронизации недоступен",
+                            _ => "Ошибка ответа шлюза при синхронизации",
+                        };
+                        view.sync_note = Some((false, note));
                         if theme::is_auth_error(&error) {
                             crate::app::report_error(cx, &error);
                         }
@@ -2826,6 +2839,7 @@ mod tests {
             served: true,
             reason: "served".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&answer, &matrix);
         assert_eq!(rows.len(), 2);
@@ -2867,6 +2881,7 @@ mod tests {
                 served: true,
                 reason: "served".to_string(),
                 last_probe: None,
+                accounts: Default::default(),
             },
             MatrixEntry {
                 id: "needs-key".to_string(),
@@ -2876,6 +2891,7 @@ mod tests {
                 served: false,
                 reason: "needs_key".to_string(),
                 last_probe: None,
+                accounts: Default::default(),
             },
             MatrixEntry {
                 id: "unsupported".to_string(),
@@ -2885,6 +2901,7 @@ mod tests {
                 served: false,
                 reason: "not_a_chat_api".to_string(),
                 last_probe: None,
+                accounts: Default::default(),
             },
         ];
         let rows = model_rows(&answer, &matrix);
@@ -2952,6 +2969,7 @@ mod tests {
             served: false,
             reason: "not_a_chat_api".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&answer, &matrix);
         assert_eq!(rows.len(), 1);
@@ -2982,6 +3000,7 @@ mod tests {
             served: false,
             reason: String::new(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&catalog(r#"{"providers":[]}"#), &matrix);
         assert_eq!(rows.len(), 1);
@@ -2999,6 +3018,7 @@ mod tests {
             served: false,
             reason: "needs_key".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&catalog(r#"{"providers":[]}"#), &matrix);
         assert_eq!(rows[0].support, Support::NeedsKey);
@@ -3023,6 +3043,7 @@ mod tests {
             served: false,
             reason: "credits_required".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&answer, &matrix);
         assert_eq!(rows.len(), 1);
@@ -3310,6 +3331,7 @@ mod tests {
                 served: p != 8,
                 reason: if p == 8 { "not_a_chat_api" } else { "served" }.to_string(),
                 last_probe: None,
+                accounts: Default::default(),
             });
         }
         matrix.push(MatrixEntry {
@@ -3320,6 +3342,7 @@ mod tests {
             served: false,
             reason: "needs_key".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         });
         let providers = ProviderCatalog {
             providers: Vec::new(),

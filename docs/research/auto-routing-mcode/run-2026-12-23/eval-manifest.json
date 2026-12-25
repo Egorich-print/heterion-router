@@ -1,0 +1,106 @@
+{
+  "version": 2,
+  "note": "Eval v2 по директиве владельца: 6 задач × 3 модели, агентный цикл в изолированных worktree, красный до решения / зелёный после. Пилот (1 задача × 3 модели) меряет реальный расход, полный прогон оценивается после.",
+  "protocol": {
+    "red_before": "оркестратор прогоняет оракул ДО патча модели и фиксирует FAIL (иначе задача невалидна)",
+    "agent_loop": "модель получает задачу+репо, предлагает патч, оракул запускается; до 8 ходов на задачу",
+    "green_after": "успех = оракул проходит ПОСЛЕ патча модели",
+    "isolation": "отдельный git worktree на задачу; патчи не пересекаются",
+    "metrics": [
+      "success (green после red)",
+      "ходов до успеха",
+      "tokens_in/out из call_logs",
+      "wall time",
+      "дельта 5h-окна квоты (живой замер до/после)"
+    ]
+  },
+  "models": [
+    {
+      "id": "codex-gpt-6.2-sol-med",
+      "model": "chatgpt-router/codex/gpt-6.2-sol",
+      "effort": "medium",
+      "cost_class": "subscription"
+    },
+    {
+      "id": "gemini-3.5-flash-low",
+      "model": "google/gemini-3.5-flash",
+      "effort": "low",
+      "cost_class": "metered"
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "model": "openrouter/deepseek/deepseek-v4-pro",
+      "effort": "default",
+      "cost_class": "metered"
+    }
+  ],
+  "excluded": [
+    {
+      "model": "aihorde/Debug/Qwen4-35B-A3B",
+      "reason": "volunteer compute: код репозиториев уйдёт незнакомым машинам (п.2 директивы)"
+    },
+    {
+      "model": "agentrouter/gpt-5.6-sol",
+      "reason": "баланс ~$0.004 → 403"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "hr-clippy",
+      "repo": "heterion-router",
+      "prompt": "Убери clippy-предупреждения в auto_intelligence.rs так, чтобы гейт прошёл.",
+      "oracle": "cargo +1.100.1 clippy -p heterion-router-gateway -- -D warnings",
+      "red_check": "внеси искусственное warning и убедись, что оракул падает"
+    },
+    {
+      "id": "hr-ru-class",
+      "repo": "heterion-router",
+      "prompt": "Добавь русские терминаторы в task_class.rs и тест на ru-промпт «Запусти тесты».",
+      "oracle": "cargo +1.100.1 test -p heterion-router-gateway --lib task_class",
+      "red_check": "новый тест должен падать до добавления терминатора"
+    },
+    {
+      "id": "hr-empty-pool",
+      "repo": "heterion-router",
+      "prompt": "Исправь панировку при пустом пуле кандидатов в auto-выборе.",
+      "oracle": "cargo +1.100.1 test -p heterion-router-gateway --lib auto",
+      "red_check": "тест на пустой пул падает до фикса"
+    },
+    {
+      "id": "cv-pytest",
+      "repo": "component-vault",
+      "prompt": "Запусти pytest и почини красный тест хранилища.",
+      "oracle": "pytest -x",
+      "red_check": "красный тест должен падать до фикса"
+    },
+    {
+      "id": "tx-offbyone",
+      "repo": "texet-tb176fl",
+      "prompt": "Исправь off-by-one в разборе NAND-дампа.",
+      "oracle": "pytest",
+      "red_check": "тест парсера падает до фикса"
+    },
+    {
+      "id": "l2-auth",
+      "repo": "Lineage-2-server-rust-rewrite",
+      "prompt": "Почини падающий юнит-тест авторизации пакета.",
+      "oracle": "cargo test",
+      "red_check": "тест падает до фикса"
+    }
+  ],
+  "budget": {
+    "calls_per_task_estimate": "4-8 (агентный цикл до успеха)",
+    "total_calls_full": 108,
+    "tokens_per_call_estimate": {
+      "prompt": 12000,
+      "completion": 3000
+    },
+    "total_tokens_estimate": {
+      "input": 1296000,
+      "output": 324000
+    },
+    "wall_time": "полный прогон 20-40 мин при параллели 3; пилот (1 задача × 3 модели ≈ 12-24 вызова) меряет фактический расход",
+    "cost_note": "subscription-конфигурации расходуют 5h-окно (дельта живьём); metered — по каталожным ценам после прогона"
+  },
+  "pilot_first": true
+}

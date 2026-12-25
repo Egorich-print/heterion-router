@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path as StdPath, PathBuf};
+use std::time::Duration;
 
 use axum::{
     Json,
@@ -35,7 +36,7 @@ use crate::JsonBody;
 use crate::apikeys;
 use crate::auth::ManageAuthenticated;
 use crate::combos::{dispatch_backend, parse_combo_rich};
-use crate::restart;
+use crate::{provider_status, provider_sync, restart};
 
 /// Query for the time-ranged endpoints.
 #[derive(Debug, Deserialize)]
@@ -221,9 +222,14 @@ pub async fn providers(State(state): State<AppState>, _auth: ManageAuthenticated
     };
 
     let (probes, connected) = provider_probe_state(&state);
+    let (all_probes, account_stats) = provider_detail_state(&state);
     let served: HashSet<&str> = state.backend_names.iter().map(String::as_str).collect();
     let web_adapters = web_adapter_ids(&state);
 
+    let snapshot = state
+        .catalog_state
+        .as_ref()
+        .map(|catalog| catalog.snapshot());
     let matrix: Vec<Value> = registry
         .iter()
         .map(|entry| {
@@ -247,16 +253,28 @@ pub async fn providers(State(state): State<AppState>, _auth: ManageAuthenticated
             // The probe of this provider, written out here and not in a helper:
             // the shape of the answer is part of the contract, and a helper
             // hides it from everything that reads the handler.
-            let last_probe = match probes.get(entry.id.as_str()) {
+            // Inline contract shape: desktop/gpui/tests/contract.rs reads these keys.
+            let last_probe = match all_probes.get(entry.id.as_str()) {
                 Some(probe) => json!({
                     "url": probe.url,
                     "status": probe.status,
                     "reason": probe.reason,
-                    "body": probe.body_excerpt,
-                    "at": probe.probed_at,
+                    "body": probe.body,
+                    "at": probe.at,
+                    "stale_at": probe.stale_at,
+                    "stale": probe.stale,
                 }),
                 None => Value::Null,
             };
+            let (active, total, last_success_at) = account_stats
+                .get(entry.id.as_str())
+                .map(|(a, t, ts)| (*a, *t, ts.clone()))
+                .unwrap_or((0, 0, None));
+            let accounts = json!({
+                "active": active,
+                "total": total,
+                "last_success_at": last_success_at,
+            });
             json!({
                 "id": entry.id,
                 "name": provider_label(&entry.id),
@@ -267,11 +285,12 @@ pub async fn providers(State(state): State<AppState>, _auth: ManageAuthenticated
                     "none" | "optional"
                 ),
                 "base_url": entry.base_url.clone().unwrap_or_default(),
-                "models": entry.models.len(),
+                "models": snapshot.as_ref().and_then(|s|s.account_models(&entry.id)).map_or(entry.models.len(), |models|models.len()),
                 "served": reason.is_served(),
                 "reason": reason.as_str(),
                 "can_add_key": is_key_provider(entry),
                 "last_probe": last_probe,
+                "accounts": accounts,
             })
         })
         .collect();
@@ -306,6 +325,86 @@ fn provider_probe_state(state: &AppState) -> (HashMap<String, ProviderProbeRow>,
         .map(|row| row.provider)
         .collect();
     (probes, connected)
+}
+
+struct ProbeDetail {
+    url: String,
+    status: Option<i64>,
+    reason: String,
+    body: String,
+    at: String,
+    stale_at: Option<String>,
+    stale: bool,
+}
+
+/// Latest stored probe per provider (including expired history, explicitly
+/// tagged with `stale` and `stale_at`) plus live connection/call-log health.
+/// `provider_probe_state` remains the source for `reason`, so old probes never
+/// produce `needs_key`; this helper only supplies values rendered inline below.
+type ProbeDetailMap = HashMap<String, ProbeDetail>;
+type AccountSummaryRows = HashMap<String, (i64, i64, Option<String>)>;
+
+fn provider_detail_state(state: &AppState) -> (ProbeDetailMap, AccountSummaryRows) {
+    let Some(db) = state.db.as_ref() else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let guard = db.connection();
+    let mut probes_map = HashMap::new();
+    if let Ok(mut stmt) = guard.prepare(
+        "SELECT provider, url, status, reason, body_excerpt, probed_at, \
+         datetime(probed_at, '+24 hours'), probed_at > datetime('now', '-24 hours') \
+         FROM provider_probes",
+    ) && let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            ProbeDetail {
+                url: row.get(1)?,
+                status: row.get(2)?,
+                reason: row.get(3)?,
+                body: row.get(4)?,
+                at: row.get(5)?,
+                stale_at: row.get(6)?,
+                stale: !row.get::<_, bool>(7)?,
+            },
+        ))
+    }) {
+        for (provider, detail) in rows.flatten() {
+            probes_map.insert(provider, detail);
+        }
+    }
+    let mut account_stats: HashMap<String, (i64, i64)> = HashMap::new();
+    if let Ok(mut stmt) = guard.prepare(
+        "SELECT provider, SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), COUNT(*) \
+         FROM provider_connections GROUP BY provider",
+    ) && let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?.max(0),
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        for (provider, active, total) in rows.flatten() {
+            account_stats.insert(provider, (active, total));
+        }
+    }
+    let mut last_success: HashMap<String, String> = HashMap::new();
+    if let Ok(mut stmt) = guard.prepare(
+        "SELECT provider, MAX(timestamp) FROM call_logs WHERE status BETWEEN 200 AND 299 GROUP BY provider",
+    ) && let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))) {
+        for (provider, ts) in rows.flatten() {
+            if let Some(ts) = ts {
+                last_success.insert(provider, ts);
+            }
+        }
+    }
+    let accounts_map = account_stats
+        .into_iter()
+        .map(|(provider, (active, total))| {
+            let ts = last_success.get(&provider).cloned();
+            (provider, (active, total, ts))
+        })
+        .collect();
+    (probes_map, accounts_map)
 }
 
 /// The providers the web driver has an adapter for.
@@ -461,17 +560,40 @@ pub async fn probe_provider(
             Json(json!({"error": format!("unknown provider: {provider}")})),
         );
     };
-    let Some(base_url) = entry.base_url.as_deref() else {
+    probe_provider_entry(&state, provider, entry, || {
+        provider_sync::local_keyless_base_url(registry)
+    })
+    .await
+}
+
+async fn probe_provider_entry(
+    state: &AppState,
+    provider: String,
+    entry: &ProviderEntry,
+    local_base_url: impl FnOnce() -> Option<String>,
+) -> (StatusCode, Json<Value>) {
+    let local = entry.id == "heterion-local";
+    let base_url = if local {
+        local_base_url()
+            .filter(|url| provider_sync::is_local_keyless_url(url))
+            .map(Cow::Owned)
+    } else {
+        entry.base_url.as_deref().map(Cow::Borrowed)
+    };
+    let Some(base_url) = base_url else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "the provider declares no base URL"})),
         );
     };
-    let model = entry.models.first().map(|model| model.id.clone());
-    let http = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
+    let model = entry.models.first().map(|model| model.id.as_str());
+    let timeout = Duration::from_secs(10);
+    let http = if local {
+        provider_sync::local_keyless_http(timeout)
+    } else {
+        reqwest::Client::builder().timeout(timeout).build()
+    };
+    let http = match http {
         Ok(http) => http,
         Err(error) => {
             return (
@@ -481,8 +603,7 @@ pub async fn probe_provider(
         }
     };
     let Some(outcome) =
-        crate::provider_status::probe(&http, entry.format.as_deref(), base_url, model.as_deref())
-            .await
+        provider_status::probe(&http, entry.format.as_deref(), &base_url, model).await
     else {
         return (
             StatusCode::BAD_REQUEST,
@@ -490,18 +611,8 @@ pub async fn probe_provider(
         );
     };
     if let Some(db) = state.db.as_ref() {
-        let guard = db.connection();
-        let _ = repos::upsert_provider_probe(
-            &guard,
-            &ProviderProbeRow {
-                provider: provider.clone(),
-                url: outcome.url.clone(),
-                status: outcome.status.map(|status| status as i64),
-                reason: outcome.reason.as_str().to_string(),
-                body_excerpt: outcome.body.clone(),
-                probed_at: String::new(),
-            },
-        );
+        let probe_id = if local { entry.id.as_str() } else { &provider };
+        provider_sync::store_provider_probe(db, probe_id, &base_url, &outcome);
     }
     (
         StatusCode::OK,
@@ -540,10 +651,21 @@ pub async fn provider_catalog(
     };
     let guard = db.connection();
     let rows = repos::list_provider_catalog(&guard);
+    let availability = repos::model_availability(&guard).unwrap_or_default();
+    let hidden_providers = repos::unavailable_providers(&guard).unwrap_or_default();
 
     let mut by_provider: std::collections::BTreeMap<String, Vec<&repos::ProviderCatalogRow>> =
         std::collections::BTreeMap::new();
     for row in &rows {
+        if hidden_providers.contains(&row.provider) {
+            continue;
+        }
+        if availability
+            .get(&(row.provider.clone(), row.model_id.clone()))
+            .is_some_and(|entry| !entry.available)
+        {
+            continue;
+        }
         by_provider
             .entry(row.provider.clone())
             .or_default()
@@ -659,8 +781,7 @@ pub async fn account_quota(
     let Some(db) = state.db.as_ref() else {
         return Json(json!({ "accounts": [], "connection_error": null }));
     };
-    let guard = db.connection();
-    let rows = match repos::list_connections(&guard) {
+    let rows = match repos::list_connections(&db.connection()) {
         Ok(rows) => rows,
         Err(_) => {
             return Json(json!({
@@ -674,7 +795,7 @@ pub async fn account_quota(
     let accounts: Vec<Value> = rows
         .iter()
         .map(|row| {
-            let reading = state.account_quota.get(&row.id);
+            let windows = state.account_quota.windows(&row.id);
             let credential_required =
                 !matches!(row.auth_type.as_deref(), Some("none" | "optional"));
             let needs_key = credential_required && !row.has_credential;
@@ -682,10 +803,25 @@ pub async fn account_quota(
                 ("disabled", None)
             } else if needs_key {
                 ("needs_key", None)
-            } else if let Some(reading) = reading.filter(|reading| {
-                reading.weekly_remaining_pct.is_some() || reading.short_remaining_pct.is_some()
-            }) {
-                let status = if reading.fresh(now) { "fresh" } else { "stale" };
+            } else if let Some(windows) = windows {
+                let mut reading = json!(windows.reading());
+                let weekly_fresh = windows.weekly.map(|w| w.fresh(now));
+                let short_fresh = windows.short.map(|w| w.fresh(now));
+                // Keep the legacy shape when both windows share a timestamp and
+                // status. Mixed readings expose each window's own clock/status.
+                if let (Some(weekly), Some(short)) = (windows.weekly, windows.short)
+                    && (weekly.checked_at != short.checked_at || weekly_fresh != short_fresh)
+                {
+                    reading["weekly_checked_at"] = json!(weekly.checked_at);
+                    reading["short_checked_at"] = json!(short.checked_at);
+                    reading["weekly_fresh"] = json!(weekly_fresh);
+                    reading["short_fresh"] = json!(short_fresh);
+                }
+                let status = if weekly_fresh == Some(false) || short_fresh == Some(false) {
+                    "stale"
+                } else {
+                    "fresh"
+                };
                 (status, Some(reading))
             } else if account_quota_supported(&row.provider) {
                 ("unknown", None)
@@ -2324,6 +2460,92 @@ mod tests {
     use crate::backend::EchoBackend;
     use heterion_router_providers::ProviderRegistry;
 
+    #[tokio::test]
+    async fn manual_local_probe_uses_the_effective_url_without_overwriting_its_proof() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
+        db.migrate().unwrap();
+        let state = AppState::with_db(Arc::new(EchoBackend), db.clone());
+        let registry = ProviderRegistry::load();
+        let mut entry = registry.get("heterion-local").unwrap().clone();
+        let registry_server = MockServer::start().await;
+        let override_server = MockServer::start().await;
+        entry.base_url = Some(format!("{}/v1", registry_server.uri()));
+        let base_url = format!("http://localhost:{}/v1", override_server.address().port());
+        let chat_url = crate::openai::resolve_chat_url(&base_url);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("local probe"))
+            .mount(&override_server)
+            .await;
+
+        let run_probe =
+            || probe_provider_entry(&state, entry.id.clone(), &entry, || Some(base_url.clone()));
+        let (status, Json(probe)) = run_probe().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            probe,
+            json!({
+                "provider": "heterion-local", "url": chat_url, "status": 200,
+                "reason": "served", "body": "local probe",
+            }),
+        );
+        assert!(
+            registry_server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let requests = override_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].headers.contains_key("authorization"));
+        let proof = repos::get_provider_probe(&db.connection(), &entry.id).unwrap();
+        assert_eq!(proof.url, chat_url);
+        assert_eq!(proof.reason, "served");
+
+        let (status, _) = probe_provider_entry(&state, entry.id.clone(), &entry, || None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            registry_server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            repos::get_provider_probe(&db.connection(), &entry.id),
+            Some(proof),
+        );
+
+        override_server.reset().await;
+        let location = format!("{}/v1/chat/completions", registry_server.uri());
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(307).insert_header("location", location.as_str()))
+            .mount(&override_server)
+            .await;
+        let (status, Json(probe)) = run_probe().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(probe["url"], chat_url);
+        assert_eq!(probe["status"], 307);
+        assert_eq!(probe["reason"], "unknown");
+        assert!(
+            registry_server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let stored = repos::get_provider_probe(&db.connection(), &entry.id).unwrap();
+        assert_eq!(stored.url, chat_url);
+        assert_eq!(stored.status, Some(307));
+    }
+
     #[test]
     fn provider_probe_expires_without_changing_history() {
         let db = Arc::new(heterion_router_db::Db::open_in_memory().unwrap());
@@ -2341,6 +2563,12 @@ mod tests {
             .unwrap();
         assert!(!provider_probe_state(&state).0.contains_key("codex"));
         assert!(repos::get_provider_probe(&db.connection(), "codex").is_some());
+        let (detail_probes, accounts) = provider_detail_state(&state);
+        let stale = &detail_probes["codex"];
+        assert!(stale.stale, "expired probe marked stale for display");
+        assert!(stale.stale_at.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(!stale.at.is_empty());
+        assert!(accounts.is_empty());
     }
 
     /// Counts live bytes allocated by the *current thread* while armed, so a
@@ -3210,6 +3438,15 @@ mod tests {
                 checked_at: stale_checked_at,
             },
         );
+        cache.put(
+            "codex-stale",
+            Reading {
+                short_remaining_pct: Some(12.0),
+                short_reset_at: Some(now + 3_000),
+                checked_at: now,
+                ..Reading::default()
+            },
+        );
         let state = AppState::with_db(Arc::new(EchoBackend), db).with_account_quota(cache);
 
         let response = account_quota(State(state), ManageAuthenticated)
@@ -3245,8 +3482,15 @@ mod tests {
         let stale = find("codex-stale");
         assert_eq!(stale["status"], "stale");
         assert_eq!(stale["reading"]["weekly_remaining_pct"], json!(90.0));
-        assert_eq!(stale["reading"]["short_remaining_pct"], json!(10.0));
+        assert_eq!(stale["reading"]["short_remaining_pct"], json!(12.0));
         assert_eq!(stale["reading"]["checked_at"], json!(stale_checked_at));
+        assert_eq!(
+            stale["reading"]["weekly_checked_at"],
+            json!(stale_checked_at)
+        );
+        assert_eq!(stale["reading"]["short_checked_at"], json!(now));
+        assert_eq!(stale["reading"]["weekly_fresh"], false);
+        assert_eq!(stale["reading"]["short_fresh"], true);
 
         let unknown = find("codex-unknown");
         assert_eq!(unknown["status"], "unknown");

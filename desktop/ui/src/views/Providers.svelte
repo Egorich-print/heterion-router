@@ -113,26 +113,36 @@
     restarting = true;
     error = "";
     try {
-      const before = await fetch(`${apiBase()}/healthz`).then((res) => res.json());
+      const probe = async () => {
+        const res = await fetch(`${apiBase()}/healthz`, { cache: "no-store", signal: AbortSignal.timeout(3000) });
+        if (!res.ok) throw new Error("Не удалось проверить состояние шлюза.");
+        return res.json();
+      };
+      const before = await probe();
+      if (!(before.started_unix > 0)) throw new Error("Не удалось определить время запуска шлюза.");
+      let available = false;
       await postJson("/api/restart", key, {});
       notice = "Перезапуск запрошен · ждём ответа шлюза…";
       for (let i = 0; i < 30; i++) {
         await new Promise((resolve) => setTimeout(resolve, 2000));
         try {
-          const health = await fetch(`${apiBase()}/healthz`).then((res) => res.json());
-          if (health.status === "ok" && health.started_unix !== before.started_unix) {
+          const health = await probe();
+          available = health.status === "ok";
+          if (available && health.started_unix > before.started_unix) {
             notice = "Шлюз перезапущен и доступен.";
             restartPending = false;
             await load();
             return;
           }
         } catch {
-          /* still down — keep waiting */
+          available = false;
         }
       }
-      error = "Шлюз не ответил в течение минуты. Проверьте службу.";
+      notice = "";
+      error = available ? "Шлюз доступен, но перезапуск не подтверждён." : "Шлюз пока недоступен. Проверьте службу.";
     } catch (err) {
-      error = safeError(err);
+      notice = "";
+      error = err.status === 409 ? "Этот шлюз не управляется службой. Для встроенного шлюза переоткройте приложение." : safeError(err);
     } finally {
       restarting = false;
     }
@@ -532,7 +542,7 @@
     {#each matrixShown as row (row.id)}
       <div class="registry-row">
         <div><strong class="mono">{row.id}</strong> · {row.name ?? "—"}<br /><span class="muted">{row.format || "Нет формата"} · Моделей: {row.models}</span></div>
-        <div>{reasonText(row.reason)}<br /><span class="muted">{row.last_probe ? (row.last_probe.status ?? "—") + " · " + fmtTime(row.last_probe.at) : "Не проверялось"}</span></div>
+        <div>{reasonText(row.reason)}<br /><span class="muted">Проба: {row.last_probe ? (row.last_probe.status ?? "—") + " · " + fmtTime(row.last_probe.at) + (row.last_probe.stale ? " (старая, на статус не влияет)" : " (свежая)") : "не проводилась"}</span><br /><span class="muted">Аккаунты: {row.accounts?.active ?? 0} активных из {row.accounts?.total ?? 0}{row.accounts?.last_success_at ? " · последний успех: " + fmtTime(row.accounts.last_success_at) : ""}</span></div>
         <button disabled={probingId !== null || Boolean(snapshots.matrix.loading)} onclick={() => probe(row)}>{probingId === row.id ? "Проверяем…" : "Проверить"}</button>
       </div>
     {/each}

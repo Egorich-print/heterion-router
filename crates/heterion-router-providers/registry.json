@@ -46,15 +46,7 @@
     "base_url": "https://agentrouter.org/v1/responses",
     "models": [
       {
-        "id": "gpt-6.1-sol",
-        "target_format": null
-      },
-      {
-        "id": "gpt-6-astra",
-        "target_format": null
-      },
-      {
-        "id": "gpt-5.6-sol",
+        "id": "deepseek-v4.1-flash",
         "target_format": null
       }
     ]

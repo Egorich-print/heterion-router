@@ -126,6 +126,12 @@ pub struct CallLogRecord {
     /// ordinary question: `tool_called = 0` alone is what every non-agent
     /// request looks like.
     pub had_tools: Option<bool>,
+    /// Attribution token of the request this call belongs to.
+    ///
+    /// `auto` writes the same token to `routing_decisions.request_id`, so a
+    /// routing decision joins the calls it produced on one id instead of
+    /// on timestamps. `None` for callers that never stamp a request.
+    pub request_id: Option<String>,
 }
 
 pub fn record_call_log(conn: &Connection, record: &CallLogRecord) -> Result<()> {
@@ -139,13 +145,13 @@ pub fn record_call_log(conn: &Connection, record: &CallLogRecord) -> Result<()> 
             combo_execution_key, error_summary, detail_state, artifact_relpath,
             artifact_size_bytes, artifact_sha256, has_request_body,
             has_response_body, has_pipeline_details, request_summary,
-            correlation_id, finish_reason, tool_called, had_tools
+            correlation_id, finish_reason, tool_called, had_tools, request_id
         ) VALUES (
             ?1, datetime('now'), ?2, ?3, ?4, ?5, ?6,
             ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
             ?16, COALESCE(?17, 'upstream'), ?18, ?19, ?20, ?21, ?22,
             ?23, ?24, ?25, ?26, COALESCE(?27, 'none'), ?28, ?29,
-            ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38
+            ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39
         )",
         params![
             record.id,
@@ -186,6 +192,7 @@ pub fn record_call_log(conn: &Connection, record: &CallLogRecord) -> Result<()> 
             record.finish_reason,
             record.tool_called.map(i64::from),
             record.had_tools.map(i64::from),
+            record.request_id,
         ],
     )?;
     Ok(())

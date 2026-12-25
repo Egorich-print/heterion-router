@@ -11,6 +11,7 @@ pub mod antigravity;
 pub mod apikeys;
 pub mod auth;
 pub mod auto_intelligence;
+pub mod auto_replay;
 pub mod backend;
 pub mod budgets;
 pub mod cache;
@@ -28,6 +29,7 @@ pub mod cors;
 pub mod credentials;
 pub mod developer_role;
 pub mod embeddings;
+pub mod escalation;
 pub mod exa;
 pub mod free_routes;
 pub mod gemini;
@@ -37,6 +39,7 @@ pub mod ids;
 pub mod inspector;
 pub mod intelligence;
 pub mod loop_guard;
+pub mod manual_levels;
 pub mod model_spec;
 pub mod openai;
 pub mod placeholders;
@@ -49,6 +52,7 @@ pub mod reasoning;
 pub mod repetition_guard;
 pub mod resilience;
 pub mod responses;
+mod responses_sse;
 pub mod restart;
 pub mod routing;
 pub mod spread;
@@ -67,7 +71,7 @@ use std::sync::Arc;
 use auth::Authenticated;
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes, HttpBody},
     extract::{FromRequest, Path, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{
@@ -248,6 +252,7 @@ pub struct AppState {
     pub(crate) db: Option<Arc<Db>>,
     pub(crate) intelligence: Arc<intelligence::IntelligenceStore>,
     pub(crate) require_auth: bool,
+    loop_mode: LoopMode,
     pub(crate) prices: PriceTable,
     pub(crate) registry: Option<Arc<ProviderRegistry>>,
     pub(crate) backend_names: Vec<String>,
@@ -302,7 +307,30 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Request-loop policy, configured per gateway rather than by the caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoopMode {
+    Off,
+    Observe,
+    Apply,
+}
+
 impl AppState {
+    pub fn with_loop_mode(mut self, mode: LoopMode) -> Self {
+        self.loop_mode = mode;
+        self
+    }
+
+    fn check_loop(&self, request: &ChatCompletionRequest) -> Option<Response> {
+        if self.loop_mode == LoopMode::Off {
+            return None;
+        }
+        let signal = loop_guard::detect(request)?;
+        let block = self.loop_mode == LoopMode::Apply;
+        tracing::warn!(repeats = signal.repeats, block, "tool_loop_detected");
+        block.then(|| tool_loop_response(&signal))
+    }
+
     /// Build state around a backend, without persistence or auth.
     pub fn new(backend: Arc<dyn ChatBackend>) -> Self {
         Self {
@@ -310,6 +338,7 @@ impl AppState {
             db: None,
             intelligence: Arc::default(),
             require_auth: false,
+            loop_mode: LoopMode::Observe,
             prices: PriceTable::with_defaults(),
             registry: None,
             backend_names: Vec::new(),
@@ -334,6 +363,7 @@ impl AppState {
             intelligence: Arc::new(intelligence::IntelligenceStore::load(&db)),
             db: Some(db),
             require_auth: false,
+            loop_mode: LoopMode::Observe,
             prices: PriceTable::with_defaults(),
             registry: None,
             backend_names: Vec::new(),
@@ -559,6 +589,7 @@ pub fn build_router_with(state: AppState, cache_layer: cache::CacheLayer) -> Rou
             guardrails::middleware,
         ))
         .layer(axum::middleware::from_fn(cors::cors))
+        .layer(axum::middleware::from_fn(account_completion_body))
         .layer(axum::extract::DefaultBodyLimit::max(state.max_body_bytes))
         .with_state(state)
 }
@@ -645,25 +676,81 @@ async fn list_models(State(state): State<AppState>, _auth: Authenticated) -> imp
         }),
     );
 
+    for class in crate::task_class::TaskClass::ALL {
+        let id = format!("auto/{}", class.as_str());
+        push_catalog_entry(
+            &mut data,
+            &mut advertised,
+            json!({
+                "id": id,
+                "object": "model",
+                "created": state.started_unix,
+                "owned_by": "heterion-router",
+                "capabilities": auto_capabilities.clone(),
+                "heterion-router": {
+                    "kind": "auto",
+                    "strategy": "switchyard",
+                    "is_alias": true,
+                    "task_class": class.as_str(),
+                    "canonical_id": "heterion-router/auto",
+                    "capabilities": auto_capabilities.clone(),
+                },
+            }),
+        );
+    }
+
+    // Per-model availability: models measured unreachable are hidden from the
+    // advertised list (and from client model Fetch), while models absent from
+    // the table stay visible as unknown.
+    let (availability, hidden_providers) = state
+        .db
+        .as_ref()
+        .map(|db| {
+            let guard = db.connection();
+            (
+                heterion_router_db::repos::model_availability(&guard).unwrap_or_default(),
+                heterion_router_db::repos::unavailable_providers(&guard).unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+
     // Ids served by a live provider backend (`provider/model`). A combo must
     // not shadow them: the client would read "kind": "combo" for a model the
     // router actually serves through the provider.
-    let provider_ids: std::collections::HashSet<String> = state
-        .registry
+    let snapshot = state
+        .catalog_state
         .as_ref()
-        .map(|registry| {
-            registry
-                .iter()
-                .filter(|entry| state.backend_names.iter().any(|name| name == &entry.id))
-                .flat_map(|entry| {
-                    entry
-                        .models
-                        .iter()
-                        .map(|model| format!("{}/{}", entry.id, model.id))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .map(|catalog| catalog.snapshot());
+    let mut provider_models = Vec::new();
+    let mut provider_ids = std::collections::HashSet::new();
+    if let Some(registry) = state.registry.as_ref() {
+        for entry in registry.iter() {
+            if !state.backend_names.contains(&entry.id) || hidden_providers.contains(&entry.id) {
+                continue;
+            }
+            let mut add = |model: &str| {
+                if availability
+                    .get(&(entry.id.clone(), model.to_owned()))
+                    .is_some_and(|row| !row.available)
+                {
+                    return;
+                }
+                let id = format!("{}/{}", entry.id, model);
+                if provider_ids.insert(id.clone()) {
+                    provider_models.push((id, &entry.id));
+                }
+            };
+            if let Some(models) = snapshot.as_ref().and_then(|s| s.account_models(&entry.id)) {
+                for model in models {
+                    add(model);
+                }
+            } else {
+                for model in &entry.models {
+                    add(&model.id);
+                }
+            }
+        }
+    }
 
     // Combo names are first-class models for clients. A combo that carries a
     // name the router already advertises (`auto`, `heterion-router/auto`)
@@ -701,25 +788,15 @@ async fn list_models(State(state): State<AppState>, _auth: Authenticated) -> imp
         }
     }
 
-    // `provider/model` ids for every provider that has a live backend.
-    if let Some(registry) = state.registry.as_ref() {
-        for entry in registry.iter() {
-            if !state.backend_names.iter().any(|name| name == &entry.id) {
-                continue;
-            }
-            for model in &entry.models {
-                push_catalog_entry(
-                    &mut data,
-                    &mut advertised,
-                    json!({
-                        "id": format!("{}/{}", entry.id, model.id),
-                        "object": "model",
-                        "owned_by": entry.id,
-                        "heterion-router": { "kind": "provider", "provider": entry.id },
-                    }),
-                );
-            }
-        }
+    for (id, provider) in provider_models {
+        push_catalog_entry(
+            &mut data,
+            &mut advertised,
+            json!({
+                "id": id, "object": "model", "owned_by": provider,
+                "heterion-router": { "kind": "provider", "provider": provider },
+            }),
+        );
     }
 
     Json(json!({ "object": "list", "data": data }))
@@ -774,18 +851,10 @@ async fn chat_completions(
     if !auth.allows_model(&request.model) {
         return forbidden_response("model is not allowed for this api key");
     }
-    // A repeated (call, result) pair is a loop, not progress: stop it before
-    // the ladder pays for another full context (request-side guard).
-    if let Some(signal) = loop_guard::detect(&request) {
-        tracing::warn!(
-            tool = %signal.tool,
-            repeats = signal.repeats,
-            fingerprint = %signal.fingerprint,
-            "tool loop guard: the same call repeated with the same result"
-        );
-        return tool_loop_response(&signal);
-    }
     stamp_sticky_identity(&mut request, &headers, &auth);
+    if let Some(response) = state.check_loop(&request) {
+        return response;
+    }
     task_class::stamp_task_class(&mut request, &headers);
     let token = backend::stamp_attribution(&mut request);
     if request.stream {
@@ -815,7 +884,7 @@ async fn chat_completions(
                 );
             }
             tracing::info!(
-                "completion ok model={model} resolved={} finish={} pt={} ct={} ms={latency_ms}",
+                "upstream completion ok model={model} resolved={} finish={} pt={} ct={} ms={latency_ms}",
                 response.model,
                 response.choices[0].finish_reason,
                 response.usage.prompt_tokens,
@@ -841,7 +910,7 @@ async fn chat_completions(
             );
             usage_estimate::fill_missing(&mut usage, prompt_estimate, output_bytes);
             let details = cached_usage(&response);
-            record_completion_usage(
+            let books = prepare_completion_usage(
                 &state,
                 &auth,
                 CompletionUsage {
@@ -878,7 +947,7 @@ async fn chat_completions(
                 &usage,
                 details,
             ));
-            http
+            book_normal_completion(http, books)
         }
         Err(error) => {
             // Normalized here as well as inside `StatusAwareBackend`: an
@@ -996,14 +1065,45 @@ struct CompletionUsage<'a> {
     had_tools: bool,
 }
 
-/// Call-log status for a stream the client abandoned: HTTP 499, the
+/// Call-log status for a response the client abandoned: HTTP 499, the
 /// conventional "client closed request".
 const CLIENT_CLOSED_REQUEST: i64 = 499;
 
-fn record_completion_usage(state: &AppState, auth: &Authenticated, context: CompletionUsage<'_>) {
-    if auth.key.as_ref().is_some_and(|key| key.no_log) {
-        return;
+struct CompletionBooks {
+    db: Arc<Db>,
+    usage: UsageRecord,
+    calls: Vec<CallLogRecord>,
+}
+
+impl CompletionBooks {
+    fn record(self) {
+        let guard = self.db.connection();
+        if let Err(error) = record_usage(&guard, &self.usage) {
+            tracing::warn!("usage record failed: {error}");
+        }
+        for row in self.calls {
+            if let Err(error) = record_call_log(&guard, &row) {
+                tracing::warn!("call log record failed: {error}");
+            }
+        }
     }
+}
+
+fn record_completion_usage(state: &AppState, auth: &Authenticated, context: CompletionUsage<'_>) {
+    if let Some(books) = prepare_completion_usage(state, auth, context) {
+        books.record();
+    }
+}
+
+fn prepare_completion_usage(
+    state: &AppState,
+    auth: &Authenticated,
+    context: CompletionUsage<'_>,
+) -> Option<CompletionBooks> {
+    if auth.key.as_ref().is_some_and(|key| key.no_log) {
+        return None;
+    }
+    let db = state.db.clone()?;
     let CompletionUsage {
         model,
         resolved,
@@ -1021,9 +1121,6 @@ fn record_completion_usage(state: &AppState, auth: &Authenticated, context: Comp
         tool_called,
         had_tools,
     } = context;
-    let Some(db) = state.db.as_ref() else {
-        return;
-    };
     // The backend that answered, not the router that picked it: usage is
     // per-provider analytics.
     let attribution = state.backend.attribution(token);
@@ -1044,7 +1141,6 @@ fn record_completion_usage(state: &AppState, auth: &Authenticated, context: Comp
             served,
         );
     }
-    let guard = db.connection();
     let record = UsageRecord {
         provider: attribution.provider.clone(),
         model: Some(served.to_string()),
@@ -1095,9 +1191,6 @@ fn record_completion_usage(state: &AppState, auth: &Authenticated, context: Comp
         ttft_ms,
         error_code: error_code.map(str::to_string),
     };
-    if let Err(error) = record_usage(&guard, &record) {
-        tracing::warn!("usage record failed: {error}");
-    }
     let id = ids::call_id();
     let call = CallLogRecord {
         id: id.clone(),
@@ -1154,6 +1247,9 @@ fn record_completion_usage(state: &AppState, auth: &Authenticated, context: Comp
         // complaint finds the row itself. No second identifier is invented:
         // it is the same `ids::call_id()` the attribution token is minted from.
         correlation_id: Some(id),
+        // The attribution token: the same id `routing_decisions.request_id`
+        // carries for `auto` plans, so a decision joins the calls it produced.
+        request_id: Some(token.to_string()),
         finish_reason: finish_reason.map(str::to_string),
         tool_called,
         had_tools: Some(had_tools),
@@ -1201,11 +1297,120 @@ fn record_completion_usage(state: &AppState, auth: &Authenticated, context: Comp
     if success || failed.is_empty() {
         rows.push(call);
     }
-    for row in rows {
-        if let Err(error) = record_call_log(&guard, &row) {
-            tracing::warn!("call log record failed: {error}");
+    Some(CompletionBooks {
+        db,
+        usage: record,
+        calls: rows,
+    })
+}
+
+#[derive(Clone)]
+struct PendingCompletion(Arc<std::sync::Mutex<Option<CompletionDelivery>>>);
+
+struct CompletionDelivery(Option<CompletionBooks>);
+
+impl CompletionDelivery {
+    fn finish(&mut self, failure: Option<(i64, &'static str)>) {
+        if let Some(mut books) = self.0.take() {
+            if let Some((status, code)) = failure {
+                books.usage.success = false;
+                books.usage.status = Some("failed".into());
+                books.usage.error_code = Some(code.into());
+                // The last row is the answering upstream, even if an earlier attempt failed.
+                if let Some(call) = books.calls.last_mut() {
+                    call.status = status;
+                    call.error_summary = Some(code.into());
+                }
+            }
+            books.record();
         }
     }
+}
+
+impl Drop for CompletionDelivery {
+    fn drop(&mut self) {
+        self.finish(Some((CLIENT_CLOSED_REQUEST, "response_body_abandoned")));
+    }
+}
+
+fn book_normal_completion(mut http: Response, books: Option<CompletionBooks>) -> Response {
+    if let Some(books) = books {
+        let tracked = books.usage.provider.as_deref() == Some("codex")
+            || books.calls.last().is_some_and(|call| {
+                call.requested_model
+                    .as_deref()
+                    .is_some_and(routing::is_auto_model)
+            });
+        if tracked {
+            let mut delivery = CompletionDelivery(Some(books));
+            if http.status().is_success() {
+                http.extensions_mut()
+                    .insert(PendingCompletion(Arc::new(std::sync::Mutex::new(Some(
+                        delivery,
+                    )))));
+            } else {
+                delivery.finish(Some((
+                    i64::from(http.status().as_u16()),
+                    "response_build_error",
+                )));
+            }
+        } else {
+            books.record();
+        }
+    }
+    http
+}
+
+// Install outside the gateway's cache: on a miss it can buffer and replace
+// the original body. Exhaustion here means the next HTTP layer took all the
+// bytes, not that any socket write succeeded or that the client received them.
+async fn account_completion_body(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if let Some(pending) = response.extensions_mut().remove::<PendingCompletion>()
+        && let Some(mut delivery) = pending.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        let body = std::mem::take(response.body_mut());
+        let mut remaining = body.size_hint().exact();
+        if let Some(length) = remaining {
+            response
+                .headers_mut()
+                .entry(axum::http::header::CONTENT_LENGTH)
+                .or_insert_with(|| HeaderValue::from(length));
+        }
+        let mut stream = body.into_data_stream();
+        *response.body_mut() = Body::from_stream(futures::stream::poll_fn(move |cx| {
+            use std::{pin::Pin, task::Poll};
+
+            match futures::Stream::poll_next(Pin::new(&mut stream), cx) {
+                Poll::Ready(Some(Ok(bytes))) => {
+                    if let Some(left) = &mut remaining {
+                        *left = left.saturating_sub(bytes.len() as u64);
+                        if *left == 0 {
+                            delivery.finish(None);
+                        }
+                    }
+                    Poll::Ready(Some(Ok(bytes)))
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    delivery.finish(Some((502, "response_body_error")));
+                    Poll::Ready(Some(Err(error)))
+                }
+                Poll::Ready(None) => {
+                    if remaining.is_none_or(|left| left == 0) {
+                        delivery.finish(None);
+                    } else {
+                        delivery.finish(Some((502, "response_body_error")));
+                    }
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }));
+    }
+    response
 }
 
 /// Whether the request offered tools to the upstream.
@@ -1969,37 +2174,104 @@ fn truncated_response(response: &Value) -> Value {
     })
 }
 
+/// Can this input be replayed after discarding all preceding turns?
+fn response_input_self_contained(input: Option<&Value>) -> bool {
+    let Some(items) = input.and_then(Value::as_array) else {
+        return true;
+    };
+    let mut pending = std::collections::HashMap::new();
+    let mut reading_results = false;
+    for item in items {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("message");
+        let call_id = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        match kind {
+            "function_call" | "custom_tool_call" => {
+                let Some(id) = call_id else { return false };
+                if reading_results
+                    || item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_none_or(|name| name.trim().is_empty())
+                    || pending.insert(id, kind).is_some()
+                {
+                    return false;
+                }
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                let Some(id) = call_id else { return false };
+                if pending.remove(id) != kind.strip_suffix("_output")
+                    || item.get("output").is_none_or(Value::is_null)
+                {
+                    return false;
+                }
+                reading_results = !pending.is_empty();
+            }
+            "reasoning" if !reading_results => {}
+            // References and unrecognized results may depend on the removed prefix.
+            "item_reference" => return false,
+            _ if !pending.is_empty()
+                || kind.ends_with("_call_output")
+                || (kind == "message"
+                    && item.get("role").and_then(Value::as_str) == Some("tool")) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    pending.is_empty()
+}
+
 /// The envelope stored for one response.
 ///
-/// The request/response pair is retained only while it fits
-/// [`RESPONSE_ENTRY_MAX_BYTES`]: one completion can be megabytes, and
-/// keeping it verbatim is the leak. Past the cap the entry degrades to a
-/// placeholder so no unbounded bytes ever reach the table.
+/// Keep the replayed history if it fits. Otherwise try the current turn on
+/// its own, without splitting any calls from their results. If even that
+/// exceeds the budget, keep only the fetchable placeholder.
 fn stored_response_record(
     state: &AppState,
     auth: &Authenticated,
     request: &Value,
+    effective_input: Option<&Value>,
     response: &Value,
-) -> Value {
-    let envelope = |request: Value, response: Value, truncated: bool| {
-        json!({
+) -> Option<String> {
+    let request_model = request.get("model").and_then(Value::as_str);
+    let envelope = |request: &Value, response: &Value, truncated: bool| {
+        serde_json::to_string(&json!({
             "version": 1,
             "api_key_id": response_owner(auth),
-            "model": response.get("model").cloned().unwrap_or(Value::Null),
+            // The ACL authorizes the requested alias, not the backend's choice.
+            "model": request_model,
             "backend": state.backend.name(),
             "stored_at": now_unix(),
             "truncated": truncated,
             "request": request,
             "response": response,
-        })
+        }))
+        .ok()
+        .filter(|encoded| encoded.len() <= RESPONSE_ENTRY_MAX_BYTES)
     };
-    let record = envelope(request.clone(), response.clone(), false);
-    if serde_json::to_string(&record).is_ok_and(|encoded| encoded.len() <= RESPONSE_ENTRY_MAX_BYTES)
-    {
-        return record;
+    if let Some(input) = effective_input {
+        let mut history = request.clone();
+        history["input"] = input.clone();
+        if let Some(record) = envelope(&history, response, false) {
+            return Some(record);
+        }
+        if response_input_self_contained(request.get("input"))
+            && let Some(record) = envelope(request, response, false)
+        {
+            return Some(record);
+        }
+    } else if let Some(record) = envelope(request, response, false) {
+        return Some(record);
     }
     tracing::warn!("response entry exceeds the store budget; keeping a placeholder");
-    envelope(Value::Null, truncated_response(response), true)
+    envelope(&Value::Null, &truncated_response(response), true)
 }
 
 fn valid_response_id(id: &str) -> bool {
@@ -2026,7 +2298,13 @@ fn response_visible(auth: &Authenticated, record: &Value) -> bool {
     }
 }
 
-fn persist_response(state: &AppState, auth: &Authenticated, request: &Value, response: &Value) {
+fn persist_response(
+    state: &AppState,
+    auth: &Authenticated,
+    request: &Value,
+    effective_input: Option<&Value>,
+    response: &Value,
+) {
     let Some(db) = state.db.as_ref() else {
         return;
     };
@@ -2036,10 +2314,13 @@ fn persist_response(state: &AppState, auth: &Authenticated, request: &Value, res
     if !valid_response_id(id) {
         return;
     }
-    let record = stored_response_record(state, auth, request, response);
+    let Some(record) = stored_response_record(state, auth, request, effective_input, response)
+    else {
+        return;
+    };
     let guard = db.connection();
     if let Err(error) =
-        heterion_router_db::repos::kv_set(&guard, RESPONSE_STORE_NAMESPACE, id, &record.to_string())
+        heterion_router_db::repos::kv_set(&guard, RESPONSE_STORE_NAMESPACE, id, &record)
     {
         tracing::warn!("response state store write failed: {error}");
     }
@@ -2181,6 +2462,7 @@ fn replay_previous_response(
     state: &AppState,
     auth: &Authenticated,
     request: &mut ChatCompletionRequest,
+    request_value: &mut Value,
     previous_id: &str,
 ) -> Result<bool, GatewayError> {
     let Some(record) = load_response_record(state, auth, previous_id)
@@ -2214,6 +2496,9 @@ fn replay_previous_response(
     request.messages = previous.messages;
     if request.tools.is_none() {
         request.tools = previous.tools;
+        if let Some(tools) = previous_request.get("tools") {
+            request_value["tools"] = tools.clone();
+        }
     }
     let mut input = Vec::new();
     append_input_items(&mut input, previous_request.get("input"));
@@ -2222,7 +2507,6 @@ fn replay_previous_response(
     }
     append_input_items(&mut input, request.responses_input.as_ref());
     request.responses_input = Some(Value::Array(input));
-    request.extra.remove("previous_response_id");
     Ok(true)
 }
 
@@ -2295,36 +2579,50 @@ async fn responses(
     State(state): State<AppState>,
     auth: Authenticated,
     headers: axum::http::HeaderMap,
-    JsonBody(request): JsonBody<Value>,
+    JsonBody(mut request_value): JsonBody<Value>,
 ) -> Response {
-    let should_store = request
+    let should_store = request_value
         .get("store")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let request_value = request.clone();
-    let mut request = match responses_to_chat(&request) {
+    let mut request = match responses_to_chat(&request_value) {
         Ok(request) => request,
         Err(message) => return error_response(GatewayError::InvalidRequest(message)),
     };
-    if let Some(previous_id) = request
-        .extra
-        .get("previous_response_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    {
-        match replay_previous_response(&state, &auth, &mut request, &previous_id) {
-            Ok(true) | Ok(false) => {}
-            Err(error) => return error_response(error),
-        }
-    }
     if !auth.allows_model(&request.model) {
         return forbidden_response("model is not allowed for this api key");
+    }
+    // Resolve only within our owner/model ACL; never forward a lookup miss to
+    // a shared upstream account. An unavailable predecessor is still a no-op.
+    let mut effective_input = None;
+    if let Some(previous_id) = request.extra.remove("previous_response_id") {
+        if let Some(object) = request_value.as_object_mut() {
+            object.remove("previous_response_id");
+        }
+        if let Some(previous_id) = previous_id.as_str() {
+            match replay_previous_response(
+                &state,
+                &auth,
+                &mut request,
+                &mut request_value,
+                previous_id,
+            ) {
+                Ok(true) if should_store => effective_input.clone_from(&request.responses_input),
+                Ok(_) => {}
+                Err(error) => return error_response(error),
+            }
+        }
+    }
+    stamp_sticky_identity(&mut request, &headers, &auth);
+    if let Some(response) = state.check_loop(&request) {
+        return response;
     }
     task_class::stamp_task_class(&mut request, &headers);
     let token = backend::stamp_attribution(&mut request);
     if request.stream {
         tracing::info!("responses model={} stream=true", request.model);
-        return responses_stream(state, auth, request).into_response();
+        let stored_request = should_store.then_some((request_value, effective_input));
+        return responses_stream(state, auth, request, stored_request).into_response();
     }
 
     let model = request.model.clone();
@@ -2359,7 +2657,7 @@ async fn responses(
             );
             usage_estimate::fill_missing(&mut usage, prompt_estimate, output_bytes);
             let details = cached_usage(&response);
-            record_completion_usage(
+            let books = prepare_completion_usage(
                 &state,
                 &auth,
                 CompletionUsage {
@@ -2389,7 +2687,13 @@ async fn responses(
             let mut response_object = chat_to_responses_object(&response);
             response_object["store"] = json!(should_store);
             if should_store {
-                persist_response(&state, &auth, &request_value, &response_object);
+                persist_response(
+                    &state,
+                    &auth,
+                    &request_value,
+                    effective_input.as_ref(),
+                    &response_object,
+                );
             }
             let mut http = Json(response_object).into_response();
             http.headers_mut().extend(router_headers(
@@ -2400,7 +2704,7 @@ async fn responses(
                 &usage,
                 details,
             ));
-            http
+            book_normal_completion(http, books)
         }
         Err(error) => {
             let error = with_recovered_status(error);
@@ -2496,24 +2800,28 @@ fn responses_to_chat(request: &Value) -> Result<ChatCompletionRequest, String> {
                         if name.is_empty() {
                             continue;
                         }
-                        messages.push(heterion_router_core::ChatMessage {
-                            role: "assistant".to_string(),
-                            content: None,
-                            reasoning_content: None,
-                            tool_calls: Some(json!([{
-                                "id": item.get("call_id").and_then(Value::as_str).unwrap_or(""),
-                                "type": "function",
-                                "function": {
-                                    "name": name,
-                                    "arguments": item
-                                        .get("arguments")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("{}"),
-                                },
-                            }])),
-                            tool_call_id: None,
-                            name: None,
+                        let call = json!({
+                            "id": item.get("call_id").and_then(Value::as_str).unwrap_or(""),
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "arguments": item.get("arguments").and_then(Value::as_str).unwrap_or("{}"),
+                            },
                         });
+                        if let Some(calls) = messages.last_mut().and_then(|message| {
+                            message.tool_calls.as_mut().and_then(Value::as_array_mut)
+                        }) {
+                            calls.push(call);
+                        } else {
+                            messages.push(ChatMessage {
+                                role: "assistant".to_string(),
+                                content: None,
+                                reasoning_content: None,
+                                tool_calls: Some(json!([call])),
+                                tool_call_id: None,
+                                name: None,
+                            });
+                        }
                     }
                     // A Responses `function_call_output` item is the tool
                     // result; map to the OpenAI tool message.
@@ -2711,10 +3019,11 @@ fn responses_stream(
     state: AppState,
     auth: Authenticated,
     request: ChatCompletionRequest,
+    stored_request: Option<(Value, Option<Value>)>,
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
     let model = request.model.clone();
     let summary = request_summary(&request);
-    let created = ids::unix_seconds();
+    let sse = responses_sse::ResponsesSse::new(model.clone(), stored_request.is_some());
     let started = std::time::Instant::now();
     let token = backend::request_token(&request).unwrap_or_default();
     let prompt_estimate = usage_estimate::estimate_prompt_tokens(&request);
@@ -2726,11 +3035,11 @@ fn responses_stream(
     // A model that degenerates repeats itself until the token cap; the guard
     // stops the stream there instead of passing the loop on.
     let stream = repetition_guard::guard_stream(stream, &model);
-    let mut books = StreamAccounting::new(
+    let books = StreamAccounting::new(
         state,
         auth,
         token,
-        model.clone(),
+        model,
         started,
         StreamRequest {
             request_type: "responses",
@@ -2740,108 +3049,96 @@ fn responses_stream(
         },
     );
 
-    let events = stream.flat_map(move |item| {
-        let mut failed_status = None;
-        let (events, success) = match item {
-            Ok(chunk) => {
-                books.first_token();
-                books.count_output(&chunk);
-                if chunk_has_tool_calls(&chunk) {
-                    books.saw_tool_call = true;
+    let events = futures::stream::unfold(
+        Some((stream, sse, books, stored_request)),
+        |state| async move {
+            let (mut stream, mut sse, mut books, stored_request) = state?;
+            let (events, terminal) = match stream.next().await {
+                Some(Ok(chunk)) => {
+                    books.first_token();
+                    books.count_output(&chunk);
+                    if chunk_has_tool_calls(&chunk) {
+                        books.saw_tool_call = true;
+                    }
+                    if let Some(usage) = chunk.usage {
+                        books.usage = usage;
+                        books.usage_reported = true;
+                    }
+                    if let Some(details) = backend::chunk_cached_usage(&chunk) {
+                        books.details = details;
+                    }
+                    books.finish.clone_from(&chunk.finish_reason);
+                    let events = sse.events(&chunk, books.usage);
+                    let terminal = chunk.finish_reason.is_some();
+                    if terminal {
+                        let event = events.last().expect("terminal chunk has a terminal event");
+                        match event["type"].as_str() {
+                            Some("response.completed") => {
+                                if let Some((request, input)) = &stored_request {
+                                    persist_response(
+                                        &books.state,
+                                        &books.auth,
+                                        request,
+                                        input.as_ref(),
+                                        &event["response"],
+                                    );
+                                }
+                                books.record();
+                            }
+                            Some("response.incomplete") => books.record(),
+                            _ => books.failed_with(i64::from(StatusCode::BAD_GATEWAY.as_u16())),
+                        }
+                    }
+                    (events, terminal)
                 }
-                if let Some(usage) = chunk.usage {
-                    books.usage = usage;
-                    books.usage_reported = true;
+                item => {
+                    let error = match item {
+                        Some(Err(error)) => with_recovered_status(error),
+                        None => GatewayError::Upstream(
+                            "response stream terminated without a finish reason".into(),
+                        ),
+                        Some(Ok(_)) => unreachable!(),
+                    };
+                    books.failed_with(i64::from(error_status(&error).as_u16()));
+                    let mut payload = sanitized_error_payload(&error);
+                    let mut detail = payload["error"].take();
+                    if detail.get("code").is_none() {
+                        let code = match &error {
+                            error if codex::is_context_length_error(error) => {
+                                codex::CONTEXT_LENGTH_EXCEEDED
+                            }
+                            GatewayError::InvalidRequest(reason)
+                                if reason == "invalid_tool_group" =>
+                            {
+                                "invalid_tool_group"
+                            }
+                            GatewayError::InvalidRequest(reason)
+                                if reason.starts_with("request too large for ")
+                                    && reason
+                                        .contains(": context_budget_exceeded (context limit: ") =>
+                            {
+                                "context_budget_exceeded"
+                            }
+                            _ => "server_error",
+                        };
+                        detail["code"] = json!(code);
+                    }
+                    (sse.error_events(detail), true)
                 }
-                if let Some(details) = backend::chunk_cached_usage(&chunk) {
-                    books.details = details;
-                }
-                let success = chunk.finish_reason.is_some();
-                (
-                    chat_chunk_to_responses_events(&chunk, &created, &model),
-                    success,
-                )
-            }
-            Err(error) => {
-                let error = with_recovered_status(error);
-                failed_status = Some(i64::from(error_status(&error).as_u16()));
-                (vec![sanitized_error_payload(&error)], false)
-            }
-        };
-        match (success, failed_status) {
-            // Only a terminal chunk books a success; a refusal books the
-            // status the client was told, and a mid-stream delta books
-            // nothing at all.
-            (true, _) => books.record(),
-            (_, Some(status)) => books.failed_with(status),
-            (false, None) => {}
-        }
-        futures::stream::iter(
-            events
-                .into_iter()
-                .map(|payload| {
-                    let event = payload
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    Ok::<_, Infallible>(Event::default().event(event).data(payload.to_string()))
-                })
-                .collect::<Vec<_>>(),
-        )
-    });
+            };
+            let events = futures::stream::iter(events.into_iter().map(|payload| {
+                let event = payload["type"].as_str().expect("Responses event type");
+                Ok::<_, Infallible>(Event::default().event(event).data(payload.to_string()))
+            }));
+            Some((
+                events,
+                (!terminal).then_some((stream, sse, books, stored_request)),
+            ))
+        },
+    )
+    .flatten();
 
     Sse::new(events).keep_alive(KeepAlive::default())
-}
-
-/// Map one internal stream chunk to Responses API events.
-///
-/// `response.completed` carries upstream usage when the terminal chunk
-/// provides it; tool calls are emitted whole in one `output_item.added`.
-fn chat_chunk_to_responses_events(chunk: &StreamChunk, created: &i64, model: &str) -> Vec<Value> {
-    let mut events = Vec::new();
-    if let Some(reasoning) = &chunk.reasoning {
-        events.push(json!({
-            "type": "response.reasoning_text.delta",
-            "delta": reasoning,
-        }));
-    }
-    if let Some(content) = &chunk.content {
-        events.push(json!({
-            "type": "response.output_text.delta",
-            "delta": content,
-        }));
-    }
-    if let Some(tool_calls) = &chunk.tool_calls {
-        events.push(json!({
-            "type": "response.output_item.added",
-            "output_index": 0,
-            "item": {
-                "type": "function_call",
-                "call_id": "",
-                "arguments": "",
-                "tool_calls": tool_calls,
-            },
-        }));
-    }
-    if let Some(finish) = &chunk.finish_reason {
-        events.push(json!({
-            "type": "response.completed",
-            "response": {
-                "object": "response",
-                "created_at": created,
-                "status": "completed",
-                "model": model,
-                "usage": {
-                    "input_tokens": chunk.usage.map(|usage| usage.prompt_tokens).unwrap_or(0),
-                    "output_tokens": chunk.usage.map(|usage| usage.completion_tokens).unwrap_or(0),
-                    "total_tokens": chunk.usage.map(|usage| usage.total_tokens).unwrap_or(0),
-                },
-            },
-            "finish_reason": finish,
-        }));
-    }
-    events
 }
 
 #[cfg(test)]
@@ -3376,6 +3673,46 @@ mod tests {
     /// client that maps by id would otherwise lose the auto capabilities,
     /// because the bare combo stub comes last.
     #[tokio::test]
+    async fn agentrouter_model_list_tracks_publication_without_restart() {
+        let catalog = Arc::new(crate::catalog::CatalogState::new());
+        let (_, db) = open_state();
+        let state = AppState::with_db(Arc::new(backend::EchoBackend), db)
+            .with_catalog(
+                Arc::new(ProviderRegistry::load()),
+                vec!["agentrouter".into()],
+            )
+            .with_catalog_state(catalog.clone());
+        let router = build_router_with_state(state);
+        for ids in [vec![], vec!["deepseek-v4.1-flash"], vec!["fixture-next"]] {
+            catalog.publish(std::collections::HashMap::from([(
+                "agentrouter".into(),
+                ids.iter().map(|id| id.to_string()).collect(),
+            )]));
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/models")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let listed: Vec<_> = body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["id"].as_str()?.strip_prefix("agentrouter/"))
+                .collect();
+            assert_eq!(listed, ids);
+        }
+    }
+
+    #[tokio::test]
     async fn model_list_never_repeats_an_id() {
         let (router, db) = open_state();
         {
@@ -3421,6 +3758,14 @@ mod tests {
             .find(|entry| entry["id"] == "auto")
             .expect("the auto alias must stay in the catalog");
         assert_eq!(auto["heterion-router"]["kind"], "auto");
+        for class in crate::task_class::TaskClass::ALL {
+            let expected_id = format!("auto/{}", class.as_str());
+            let entry = entries
+                .iter()
+                .find(|entry| entry["id"] == expected_id.as_str())
+                .unwrap_or_else(|| panic!("{expected_id} must be advertised"));
+            assert_eq!(entry["heterion-router"]["task_class"], class.as_str());
+        }
         assert!(
             auto["capabilities"]["dynamic_ladder"].as_bool() == Some(true),
             "the auto entry lost its capabilities to a combo stub: {auto}"
@@ -6842,6 +7187,7 @@ mod response_store_tests {
                 &state,
                 &auth,
                 &request,
+                None,
                 &response_object(&format!("resp_{index}")),
             );
         }
@@ -6943,6 +7289,7 @@ mod response_store_tests {
             &state,
             &auth,
             &json!({"model": "grok-4.6", "input": "hi"}),
+            None,
             &response_object("resp_swept"),
         );
 
@@ -6973,6 +7320,45 @@ mod response_store_tests {
         assert!(
             created["id"].is_string(),
             "the response must still be complete: {created}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod w0_input_tests {
+    use super::responses_to_chat;
+    use crate::context_pruner::fast_estimate_tokens;
+    use serde_json::json;
+
+    #[test]
+    fn w0_context_estimate_includes_native_responses_input() {
+        const WINDOW: u32 = 4096;
+        const RESERVE: u32 = 512;
+        let mut body = json!({
+            "model": "gpt-6-astra",
+            "max_output_tokens": RESERVE,
+            "input": [
+                {"type": "message", "role": "user", "content": "Start"},
+                {"type": "custom_tool_call", "call_id": "call_w0", "name": "fixture", "input": "x"},
+                {"type": "custom_tool_call_output", "call_id": "call_w0", "output": "ok"},
+                {"type": "message", "role": "user", "content": "Continue"}
+            ]
+        });
+        let small = responses_to_chat(&body).expect("short synthetic Responses request");
+        body["input"][2]["output"] = json!(" alpha beta gamma delta".repeat(2048));
+        let large = responses_to_chat(&body).expect("long synthetic Responses request");
+        assert!(large.responses_input.is_some());
+
+        let before = fast_estimate_tokens(&small);
+        let after = fast_estimate_tokens(&large);
+        let input_budget = WINDOW - RESERVE;
+        assert!(
+            before <= input_budget,
+            "short control: {before} > {input_budget}"
+        );
+        assert!(
+            after > input_budget,
+            "native input was underestimated: short={before}, long={after}, budget={input_budget}"
         );
     }
 }

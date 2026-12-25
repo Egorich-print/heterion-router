@@ -101,6 +101,7 @@ pub fn sidecar_port() -> u16 {
 ///   the very variable the gateway binds. Without it the gateway listens on
 ///   its own default (20129); the installed launchd service is on 20128 and
 ///   is selected with `HETERION_ROUTER_PORT=20128`.
+///
 /// Whether this binary owns its gateway (release, or an explicitly bundled
 /// development build) instead of attaching to an operator-run service.
 pub fn owns_gateway() -> bool {
@@ -344,9 +345,16 @@ fn gateway_build_ids(path: &Path) -> Option<Vec<String>> {
     (!ids.is_empty()).then_some(ids)
 }
 
+// Do not spawn dwarfdump while the port tests hold a temporary listener.
+// A child can briefly retain the socket between fork and exec.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) static PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn gateway_build_ids_distinguish_binaries_without_running_them() {
+    let _guard = PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let a = gateway_build_ids(Path::new("/usr/bin/true")).unwrap();
     assert_ne!(a, gateway_build_ids(Path::new("/usr/bin/false")).unwrap());
 }

@@ -683,7 +683,8 @@ mod tests {
         let results: Vec<_> = backend.stream(request()).collect::<Vec<_>>().await;
         assert_eq!(results.len(), 1);
         let error = results.into_iter().next().unwrap().unwrap_err();
-        assert!(error.to_string().contains("boom"));
+        assert!(error.to_string().contains("upstream error"));
+        assert!(!error.to_string().contains("boom"));
     }
 }
 

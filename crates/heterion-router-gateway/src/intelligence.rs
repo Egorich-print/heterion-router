@@ -64,7 +64,7 @@ impl Observation {
     }
 }
 
-type Dimensions = BTreeMap<String, Observation>;
+pub(crate) type Dimensions = BTreeMap<String, Observation>;
 type Models = BTreeMap<String, Dimensions>;
 
 #[derive(Debug, Default)]
@@ -72,7 +72,11 @@ pub struct Snapshot(BTreeMap<String, Models>);
 
 impl Snapshot {
     pub fn get(&self, provider: &str, model: &str, dimension: &str) -> Option<&Observation> {
-        self.0.get(provider)?.get(model)?.get(dimension)
+        self.dimensions(provider, model)?.get(dimension)
+    }
+
+    pub(crate) fn dimensions(&self, provider: &str, model: &str) -> Option<&Dimensions> {
+        self.0.get(provider)?.get(model)
     }
 
     pub fn observations(&self) -> impl Iterator<Item = &Observation> {

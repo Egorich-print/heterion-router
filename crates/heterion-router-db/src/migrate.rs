@@ -342,6 +342,10 @@ const CALL_LOG_COMPAT_COLUMNS: &[(&str, &str)] = &[
     ("finish_reason", "TEXT"),
     ("tool_called", "INTEGER"),
     ("had_tools", "INTEGER"),
+    // The attribution token of the request: `routing_decisions.request_id`
+    // carries the same id for `auto` plans, so a decision joins the calls it
+    // produced on one key. Nullable — rows written before it keep NULL.
+    ("request_id", "TEXT"),
 ];
 
 /// Columns the measured catalogue needs (ADR-034) that postdate migration
@@ -565,6 +569,76 @@ fn ensure_provider_catalog_columns(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// SQL of one ledger migration, for boot-time repairs that must recreate a
+/// table after an older column layout was archived.
+fn migration_sql(version: &str) -> &'static str {
+    MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == version)
+        .map(|migration| migration.sql)
+        .expect("known migration version")
+}
+
+/// Rebuild a pre-006-schema `model_intelligence` table left in a database
+/// whose ledger already records migration 006 as applied.
+///
+/// The 006 migration was rewritten in place during development: databases
+/// created from the older definition keep the 8-column table (model, source,
+/// category, score, elo_raw, confidence, synced_at, expires_at) while the
+/// current readers and the boot-time trigger expect the 20-column journal.
+/// The old rows are preserved under `model_intelligence_legacy`; the current
+/// table, view and trigger are recreated from the shipped migration SQL.
+fn ensure_model_intelligence_schema(conn: &mut Connection) -> Result<()> {
+    let table: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'model_intelligence'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(DbError::from)?;
+    if table.is_none() {
+        return Ok(());
+    }
+    let mut statement = conn.prepare("PRAGMA table_info(model_intelligence)")?;
+    let present: HashSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(statement);
+    if present.contains("provider") && present.contains("model_id") {
+        return Ok(());
+    }
+
+    let transaction = conn.transaction()?;
+    transaction.execute_batch(
+        "DROP VIEW IF EXISTS model_intelligence_latest;
+         DROP TRIGGER IF EXISTS model_intelligence_append_only;",
+    )?;
+    let mut legacy = "model_intelligence_legacy".to_string();
+    let mut suffix = 2_u32;
+    loop {
+        let taken: Option<String> = transaction
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [&legacy],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if taken.is_none() {
+            break;
+        }
+        legacy = format!("model_intelligence_legacy_{suffix}");
+        suffix += 1;
+    }
+    transaction.execute_batch(&format!(
+        "ALTER TABLE model_intelligence RENAME TO {legacy};"
+    ))?;
+    transaction.execute_batch(migration_sql("006"))?;
+    transaction.execute_batch(migration_sql("008"))?;
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Apply every migration the ledger lacks, oldest first, then converge
 /// additive columns the admin API needs.
 ///
@@ -600,13 +674,126 @@ pub fn migrate(conn: &mut Connection) -> Result<Vec<String>> {
     ensure_provider_catalog_columns(conn)?;
     ensure_provider_connections_columns(conn)?;
     ensure_usage_history_provenance_columns(conn)?;
+    ensure_model_intelligence_schema(conn)?;
+    ensure_model_availability_table(conn)?;
+    ensure_routing_decisions_table(conn)?;
     Ok(newly_applied)
+}
+
+/// Create the decision journal and add missing columns without disturbing old rows.
+fn ensure_routing_decisions_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS routing_decisions (
+        id TEXT PRIMARY KEY, request_id TEXT, task_type TEXT, combo_id TEXT,
+        provider_selected TEXT, model_selected TEXT, score REAL, factors_json TEXT,
+        fallbacks_triggered INTEGER, success INTEGER, latency_ms INTEGER, cost REAL,
+        source TEXT, created_at TEXT
+    );",
+    )?;
+    let mut statement = conn.prepare("PRAGMA table_info(routing_decisions)")?;
+    let present: HashSet<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<_, _>>()?;
+    for (column, ddl) in [
+        ("id", "TEXT"),
+        ("request_id", "TEXT"),
+        ("task_type", "TEXT"),
+        ("combo_id", "TEXT"),
+        ("provider_selected", "TEXT"),
+        ("model_selected", "TEXT"),
+        ("score", "REAL"),
+        ("factors_json", "TEXT"),
+        ("fallbacks_triggered", "INTEGER"),
+        ("success", "INTEGER"),
+        ("latency_ms", "INTEGER"),
+        ("cost", "REAL"),
+        ("source", "TEXT"),
+        ("created_at", "TEXT"),
+    ] {
+        if !present.contains(column) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE routing_decisions ADD COLUMN {column} {ddl}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Per-model availability and measured benchmark calibration.
+///
+/// `available = 0` hides a model the router measured as unreachable from the
+/// Auto pool and the operator catalogue; a model absent from this table is
+/// unknown (visible, as before). `benchmark_score` is the mean score of the
+/// balanced agentic suite (0..6) and drives the calibrated priority.
+fn ensure_model_availability_table(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS model_availability (
+            provider TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            available INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1)),
+            status INTEGER,
+            reason TEXT NOT NULL DEFAULT '',
+            checked_at TEXT NOT NULL DEFAULT (datetime('now')),
+            benchmark_score REAL CHECK (benchmark_score IS NULL OR (benchmark_score >= 0 AND benchmark_score <= 6)),
+            benchmark_attempts INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (provider, model_id)
+        );",
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::Db;
+
+    fn insert_routing_decision(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO routing_decisions(id, request_id, task_type, combo_id, provider_selected, model_selected, score, factors_json, fallbacks_triggered, success, latency_ms, cost, source, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, NULL, NULL, NULL, 'auto', strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            rusqlite::params![id, "request", "edit", "auto", "provider", "model", "{}", 0],
+        ).unwrap();
+    }
+
+    #[test]
+    fn routing_decisions_accepts_gateway_insert() {
+        let db = Db::open_in_memory().unwrap();
+        db.migrate().unwrap();
+        insert_routing_decision(&db.connection(), "new");
+        db.migrate().unwrap();
+        let count: i64 = db
+            .connection()
+            .query_row(
+                "SELECT count(*) FROM routing_decisions WHERE id = 'new'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn routing_decisions_existing_rows_and_missing_columns_survive() {
+        let db = Db::open_in_memory().unwrap();
+        db.connection().execute_batch("CREATE TABLE routing_decisions (id TEXT PRIMARY KEY, task_type TEXT); INSERT INTO routing_decisions VALUES ('old', 'legacy');").unwrap();
+        db.migrate().unwrap();
+        insert_routing_decision(&db.connection(), "new");
+        db.migrate().unwrap();
+        let guard = db.connection();
+        let old: String = guard
+            .query_row(
+                "SELECT task_type FROM routing_decisions WHERE id = 'old'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old, "legacy");
+        let count: i64 = guard
+            .query_row("SELECT count(*) FROM routing_decisions", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+    }
 
     #[test]
     fn fresh_db_applies_001_002_and_is_idempotent() {
@@ -640,8 +827,8 @@ mod tests {
             .unwrap();
         // 17 base tables + the three capability tables + the probe table +
         // the catalogue table + model_intelligence + task_demand + its
-        // requirement table + the ledger.
-        assert_eq!(tables, 26);
+        // requirement table + model_availability + routing_decisions + the ledger.
+        assert_eq!(tables, 28);
     }
 
     /// The exact schema a database created before ADR-015 has: ledger says
@@ -929,6 +1116,83 @@ mod tests {
             )
             .unwrap();
         assert_eq!(revoked, "2026-01-01 00:00:00");
+    }
+
+    /// A database from the old 8-column model_intelligence layout gets the
+    /// current journal, view and trigger on boot; its legacy rows survive in
+    /// an archive table and the repair is a no-op on the next boot.
+    #[test]
+    fn legacy_model_intelligence_is_archived_and_rebuilt() {
+        let db = Db::open_in_memory().unwrap();
+        let mut guard = db.connection();
+        migrate(&mut guard).unwrap();
+        guard
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS model_intelligence_append_only;
+                 DROP VIEW IF EXISTS model_intelligence_latest;
+                 DROP TABLE model_intelligence;
+                 CREATE TABLE model_intelligence (
+                     model TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     category TEXT NOT NULL,
+                     score REAL NOT NULL,
+                     elo_raw INTEGER,
+                     confidence TEXT,
+                     synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     expires_at TEXT,
+                     PRIMARY KEY (model, source, category)
+                 ) WITHOUT ROWID;
+                 INSERT INTO model_intelligence (model, source, category, score, confidence)
+                 VALUES ('legacy-model', 'arena_elo', 'default', 0.98, 'high');",
+            )
+            .unwrap();
+
+        migrate(&mut guard).unwrap();
+
+        let columns: HashSet<String> = {
+            let mut statement = guard
+                .prepare("PRAGMA table_info(model_intelligence)")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        for column in ["provider", "model_id", "dimension", "as_of", "source_url"] {
+            assert!(columns.contains(column), "{column} missing after repair");
+        }
+        let legacy_rows: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM model_intelligence_legacy",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_rows, 1);
+
+        guard
+            .execute_batch(
+                "INSERT INTO model_intelligence
+                    (provider, model_id, dimension, score, as_of, source, source_url)
+                 VALUES ('gemini', 'gemini-test', 'general', 77.5, '2026-12-15', 'aa', 'https://example.test/model');",
+            )
+            .unwrap();
+        let rows = crate::repos::latest_intelligence(&guard).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "gemini");
+        assert_eq!(rows[0].model_id, "gemini-test");
+        assert_eq!(rows[0].score, Some(77.5));
+
+        migrate(&mut guard).unwrap();
+        let legacy_after: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM model_intelligence_legacy",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_after, 1);
     }
 
     /// The token-provenance columns the usage series needs are additive: a row
