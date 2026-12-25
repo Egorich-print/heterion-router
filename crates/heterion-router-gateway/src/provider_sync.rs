@@ -767,6 +767,10 @@ struct KeyState {
 pub struct SyncCoordinator {
     limit: usize,
     permits: Arc<Semaphore>,
+    /// Dedicated semaphore for model-list auto-fetch: sharing the quota-probe
+    /// FIFO semaphore starved listing refreshes behind slow/blackholed quota
+    /// probes (e.g. geo-blocked accounts with VPN off).
+    catalog_permits: Arc<Semaphore>,
     keys: Mutex<HashMap<String, Arc<AsyncMutex<KeyState>>>>,
     schedules: Mutex<HashMap<String, ProbeSchedule>>,
     dedup_secs: u64,
@@ -783,6 +787,7 @@ impl SyncCoordinator {
         Self {
             limit,
             permits: Arc::new(Semaphore::new(limit)),
+            catalog_permits: Arc::new(Semaphore::new(limit)),
             keys: Mutex::new(HashMap::new()),
             schedules: Mutex::new(HashMap::new()),
             dedup_secs: 30,
@@ -1070,17 +1075,19 @@ impl SyncCoordinator {
         generation: u64,
         http: &reqwest::Client,
     ) -> Arc<SyncOutcome> {
-        let key = target.key();
-        let state = self.key_state(&key);
-        let _guard = state.lock().await;
+        // Do NOT take the quota probe's per-key mutex or quota permits here:
+        // probe() holds both across slow generation/quota HTTP calls. Catalog
+        // fetches deduplicate their targets, run sequentially per background
+        // loop, and serialize SQLite writes under `db.connection()`.
         let permit = self
-            .permits
+            .catalog_permits
             .clone()
             .acquire_owned()
             .await
-            .expect("the coordinator semaphore is never closed");
+            .expect("the catalog semaphore is never closed");
         let mut outcome = sync_catalog_only(http, &target).await;
         drop(permit);
+        let key = target.key();
         outcome.generation = generation;
         let outcome = Arc::new(outcome);
         {
@@ -2127,5 +2134,53 @@ mod tests {
                 .is_some_and(|m| m.contains(&"still-good".to_string())),
             "failed fetch must not evict the last committed model list"
         );
+    }
+
+    #[tokio::test]
+    async fn catalog_auto_fetch_is_not_blocked_by_busy_quota_probes() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "fresh-despite-quota-probes"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let db = empty_db();
+        let coordinator = SyncCoordinator::new(2);
+        let target = SyncTarget {
+            provider: "sambanova".to_string(),
+            format: "openai".to_string(),
+            base_url: server.uri(),
+            model: None,
+            connection_id: "conn-busy".to_string(),
+            token: "test-token".to_string(),
+            proxy_url: None,
+            free_only: false,
+        };
+        // Simulate a startup quota-probe wave holding every quota permit and
+        // the per-key quota state mutex while its network call hangs.
+        let _held_permits = coordinator
+            .permits
+            .clone()
+            .acquire_many_owned(coordinator.limit() as u32)
+            .await
+            .unwrap();
+        let key_state = coordinator.key_state(&target.key());
+        let _held_key_lock = key_state.lock().await;
+        let outcomes = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            coordinator.measure_catalog_only(&db, vec![target], &reqwest::Client::new()),
+        )
+        .await
+        .expect("catalog auto-fetch must not wait for quota permits or key mutexes")
+        .into_iter();
+        for o in outcomes {
+            assert!(o.error.is_none(), "listing error: {:?}", o.error);
+        }
+        server.verify().await;
     }
 }

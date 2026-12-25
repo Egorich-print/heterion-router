@@ -1,0 +1,285 @@
+{
+  "version": 1,
+  "comment": "Manual capability levels for Auto classes (T07/T09). Higher level = stronger model; rank picks lowest sufficient band then cost/effective, local reserve last; escalation promotes to band > current. Patterns are case-insensitive substrings of provider/model or model id; first matching rule wins, default_level catches every remaining route so pools never depend on AA dimension coverage.",
+  "classes": {
+    "mechanical": {
+      "default_level": 1,
+      "rules": []
+    },
+    "io": {
+      "default_level": 1,
+      "rules": []
+    },
+    "edit": {
+      "default_level": 2,
+      "rules": [
+        {
+          "pattern": "gpt-6.3-astra",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6.2-astra",
+          "level": 4
+        },
+        {
+          "pattern": "claude-opus",
+          "level": 4
+        },
+        {
+          "pattern": "claude-fable",
+          "level": 4
+        },
+        {
+          "pattern": "flash",
+          "level": 1
+        },
+        {
+          "pattern": "luna",
+          "level": 1
+        },
+        {
+          "pattern": "haiku",
+          "level": 1
+        },
+        {
+          "pattern": "gpt-oss-20b",
+          "level": 1
+        },
+        {
+          "pattern": "gpt-6-astra",
+          "level": 3
+        },
+        {
+          "pattern": "sol",
+          "level": 3
+        },
+        {
+          "pattern": "claude-sonnet",
+          "level": 3
+        },
+        {
+          "pattern": "glm-5.3",
+          "level": 3
+        },
+        {
+          "pattern": "deepseek-v4-pro",
+          "level": 3
+        },
+        {
+          "pattern": "codestral",
+          "level": 2
+        }
+      ]
+    },
+    "test": {
+      "default_level": 2,
+      "rules": [
+        {
+          "pattern": "flash",
+          "level": 1
+        },
+        {
+          "pattern": "luna",
+          "level": 1
+        },
+        {
+          "pattern": "haiku",
+          "level": 1
+        },
+        {
+          "pattern": "claude-opus",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6.3-astra",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6.2-astra",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6-astra",
+          "level": 3
+        },
+        {
+          "pattern": "sol",
+          "level": 3
+        },
+        {
+          "pattern": "codestral",
+          "level": 3
+        }
+      ]
+    },
+    "debug": {
+      "default_level": 2,
+      "rules": [
+        {
+          "pattern": "gpt-6.3-astra",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6.2-astra",
+          "level": 4
+        },
+        {
+          "pattern": "claude-opus",
+          "level": 4
+        },
+        {
+          "pattern": "flash",
+          "level": 1
+        },
+        {
+          "pattern": "luna",
+          "level": 1
+        },
+        {
+          "pattern": "haiku",
+          "level": 1
+        },
+        {
+          "pattern": "sol",
+          "level": 3
+        },
+        {
+          "pattern": "claude-sonnet",
+          "level": 3
+        },
+        {
+          "pattern": "glm-5.3",
+          "level": 3
+        }
+      ]
+    },
+    "design": {
+      "default_level": 2,
+      "rules": [
+        {
+          "pattern": "gpt-6.3-astra",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6.2-astra",
+          "level": 4
+        },
+        {
+          "pattern": "claude-opus",
+          "level": 4
+        },
+        {
+          "pattern": "claude-fable",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6-astra",
+          "level": 3
+        },
+        {
+          "pattern": "claude-sonnet",
+          "level": 3
+        },
+        {
+          "pattern": "gemini-2.5-pro",
+          "level": 3
+        },
+        {
+          "pattern": "magistral-medium",
+          "level": 3
+        }
+      ]
+    },
+    "review": {
+      "default_level": 2,
+      "rules": [
+        {
+          "pattern": "claude-opus",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6.3-astra",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6.2-astra",
+          "level": 4
+        },
+        {
+          "pattern": "claude-sonnet",
+          "level": 3
+        },
+        {
+          "pattern": "sol",
+          "level": 3
+        },
+        {
+          "pattern": "gemini-2.5-pro",
+          "level": 3
+        }
+      ]
+    },
+    "vision": {
+      "default_level": 2,
+      "rules": [
+        {
+          "pattern": "vision-lite",
+          "level": 1
+        },
+        {
+          "pattern": "flash",
+          "level": 1
+        },
+        {
+          "pattern": "claude-opus",
+          "level": 4
+        },
+        {
+          "pattern": "gemini-2.5-pro",
+          "level": 3
+        },
+        {
+          "pattern": "claude-sonnet",
+          "level": 3
+        }
+      ]
+    },
+    "general": {
+      "default_level": 1,
+      "rules": [
+        {
+          "pattern": "gpt-6.3-astra",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6.2-astra",
+          "level": 4
+        },
+        {
+          "pattern": "claude-opus",
+          "level": 4
+        },
+        {
+          "pattern": "gpt-6-astra",
+          "level": 3
+        },
+        {
+          "pattern": "sol",
+          "level": 3
+        },
+        {
+          "pattern": "claude-sonnet",
+          "level": 3
+        },
+        {
+          "pattern": "big-pickle",
+          "level": 2
+        },
+        {
+          "pattern": "glm-5.3",
+          "level": 3
+        }
+      ]
+    }
+  }
+}

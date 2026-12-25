@@ -39,6 +39,7 @@ pub mod ids;
 pub mod inspector;
 pub mod intelligence;
 pub mod loop_guard;
+pub mod manual_levels;
 pub mod model_spec;
 pub mod openai;
 pub mod placeholders;
@@ -674,6 +675,29 @@ async fn list_models(State(state): State<AppState>, _auth: Authenticated) -> imp
             },
         }),
     );
+
+    for class in crate::task_class::TaskClass::ALL {
+        let id = format!("auto/{}", class.as_str());
+        push_catalog_entry(
+            &mut data,
+            &mut advertised,
+            json!({
+                "id": id,
+                "object": "model",
+                "created": state.started_unix,
+                "owned_by": "heterion-router",
+                "capabilities": auto_capabilities.clone(),
+                "heterion-router": {
+                    "kind": "auto",
+                    "strategy": "switchyard",
+                    "is_alias": true,
+                    "task_class": class.as_str(),
+                    "canonical_id": "heterion-router/auto",
+                    "capabilities": auto_capabilities.clone(),
+                },
+            }),
+        );
+    }
 
     // Per-model availability: models measured unreachable are hidden from the
     // advertised list (and from client model Fetch), while models absent from
@@ -3734,6 +3758,14 @@ mod tests {
             .find(|entry| entry["id"] == "auto")
             .expect("the auto alias must stay in the catalog");
         assert_eq!(auto["heterion-router"]["kind"], "auto");
+        for class in crate::task_class::TaskClass::ALL {
+            let expected_id = format!("auto/{}", class.as_str());
+            let entry = entries
+                .iter()
+                .find(|entry| entry["id"] == expected_id.as_str())
+                .unwrap_or_else(|| panic!("{expected_id} must be advertised"));
+            assert_eq!(entry["heterion-router"]["task_class"], class.as_str());
+        }
         assert!(
             auto["capabilities"]["dynamic_ladder"].as_bool() == Some(true),
             "the auto entry lost its capabilities to a combo stub: {auto}"

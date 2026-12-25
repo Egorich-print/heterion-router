@@ -105,31 +105,66 @@ fn test_result(msg: &ChatMessage) -> Option<bool> {
                 .flatten()
         })
         .collect();
-    (!counts.is_empty()).then(|| counts.iter().any(|&count| count != 0))
+    if !counts.is_empty() {
+        return Some(counts.iter().any(|&count| count != 0));
+    }
+    // Compilers and cargo test abort before printing a "N failed" summary line.
+    // Only called on output of a matched test command, so file text is excluded.
+    (lower.contains("could not compile") || lower.contains("error: test failed")).then_some(true)
+}
+
+fn is_exec_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "exec" | "terminal" | "run_command"
+    )
+}
+
+fn call_arguments(call: &Value) -> Value {
+    match call.pointer("/function/arguments") {
+        Some(Value::String(raw)) => {
+            serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.clone()))
+        }
+        Some(Value::Object(_)) => call.pointer("/function/arguments").unwrap().clone(),
+        _ => Value::Null,
+    }
+}
+
+fn command_words(call: &Value) -> Vec<String> {
+    let args = call_arguments(call);
+    let command_text = match args.get("command") {
+        Some(Value::String(cmd)) => cmd.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => args.as_str().unwrap_or_default().to_owned(),
+    };
+    command_text
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c| c == '"' || c == '\'' || c == '`')
+                .to_owned()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 fn is_test_call(call: &Value) -> bool {
     let Some(name) = call.pointer("/function/name").and_then(Value::as_str) else {
         return false;
     };
-    let args = call
-        .pointer("/function/arguments")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let command = serde_json::from_str::<Value>(args)
-        .ok()
-        .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| args.to_owned());
-    let words: Vec<_> = command.split_whitespace().collect();
-    matches!(name, "bash" | "shell" | "exec" | "terminal" | "run_command")
-        && words.iter().enumerate().any(|(i, word)| {
-            let rest = &words[i + 1..];
-            match *word {
+    is_exec_tool_name(name) && {
+        let words = command_words(call);
+        words.iter().enumerate().any(|(i, word)| {
+            let rest: Vec<&str> = words[i + 1..].iter().map(String::as_str).collect();
+            match word.as_str() {
                 "cargo" | "netac-cargo" => {
                     let rest = if rest.first().is_some_and(|s| s.starts_with('+')) {
                         &rest[1..]
                     } else {
-                        rest
+                        &rest[..]
                     };
                     rest.first() == Some(&"test") || rest.starts_with(&["nextest", "run"])
                 }
@@ -141,6 +176,42 @@ fn is_test_call(call: &Value) -> bool {
                 _ => false,
             }
         })
+    }
+}
+
+fn result_is_from_exec_tool(window: &[ChatMessage], index: usize) -> bool {
+    let id = window[index].tool_call_id.as_deref();
+    for msg in window[..index]
+        .iter()
+        .rev()
+        .filter(|m| m.role == "assistant")
+    {
+        let Some(calls) = msg.tool_calls.as_ref().and_then(Value::as_array) else {
+            continue;
+        };
+        if let Some(id) = id {
+            if let Some(call) = calls
+                .iter()
+                .find(|call| call.get("id").and_then(Value::as_str) == Some(id))
+            {
+                return call
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_exec_tool_name);
+            }
+        } else {
+            return calls.len() == 1
+                && calls[0].get("id").is_none()
+                && call_name_is_exec(&calls[0]);
+        }
+    }
+    false
+}
+
+fn call_name_is_exec(call: &Value) -> bool {
+    call.pointer("/function/name")
+        .and_then(Value::as_str)
+        .is_some_and(is_exec_tool_name)
 }
 
 fn result_is_from_test(window: &[ChatMessage], index: usize) -> bool {
@@ -196,17 +267,30 @@ pub fn detect(messages: &[ChatMessage]) -> Escalation {
     if window.is_empty() {
         return Escalation::default();
     }
-    let tool_outputs: Vec<&ChatMessage> = window.iter().filter(|m| m.role == "tool").collect();
 
-    // Rule 1: only object-valued content is treated as a structured status.
-    // ChatMessage has no separate status: JSON text may be a file, and even an
-    // object may be payload rather than an envelope. The transport must tag
-    // status separately to resolve that ambiguity; never infer it from strings.
-    if tool_outputs.len() >= 2
-        && tool_outputs[tool_outputs.len() - 2..].iter().all(|m| {
-            m.content
-                .as_ref()
-                .is_some_and(|v| v.is_object() && tool_error(v))
+    // Rule 1: object content is a structured status. A JSON string is accepted
+    // as a status envelope ONLY when the matching tool call is an execution
+    // tool (bash/shell/...); for read/edit tools a JSON string can be file text
+    // (`{"status":"failed"}` inside a source file) and must not count.
+    // Transport-level flags (e.g. Anthropic is_error dropped by client adapters)
+    // remain a client-schema limitation; this rule never guesses from file text.
+    let tool_indices: Vec<usize> = window
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "tool")
+        .map(|(i, _)| i)
+        .collect();
+    if tool_indices.len() >= 2
+        && tool_indices[tool_indices.len() - 2..].iter().all(|&i| {
+            let m = &window[i];
+            match m.content.as_ref() {
+                Some(v) if v.is_object() => tool_error(v),
+                Some(Value::String(_)) => {
+                    structured_result(m).is_some_and(|v| tool_error(&v))
+                        && result_is_from_exec_tool(window, i)
+                }
+                _ => false,
+            }
         })
     {
         reasons.push("consecutive_tool_errors");
@@ -646,5 +730,125 @@ mod tests {
         for value in ["0", "false", "no", "off", " OFF "] {
             assert!(!enabled_from_value(Some(value)), "{value:?}");
         }
+    }
+
+    fn assistant_call_id(id: &str, name: &str, args: Value) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            reasoning_content: None,
+            tool_calls: Some(serde_json::json!([
+                {"id": id, "function": {"name": name, "arguments": args}}
+            ])),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    fn tool_for(id: &str, content: Value) -> ChatMessage {
+        let mut m = tool("");
+        m.tool_call_id = Some(id.into());
+        m.content = Some(content);
+        m
+    }
+
+    #[test]
+    fn t03_test_call_handles_case_object_args_arrays_and_quotes() {
+        let cases = [
+            ("Bash", serde_json::json!({"command": "cargo test"})),
+            ("bash", serde_json::json!({"command": ["cargo", "test"]})),
+            (
+                "BASH",
+                Value::String(r#"{"command":"\"cargo\" +1.100.1 \"test\""}"#.into()),
+            ),
+            (
+                "shell",
+                serde_json::json!({"command": ["npm", "--prefix", "ui", "test"]}),
+            ),
+        ];
+        for (name, args) in cases {
+            let history = [
+                user("fix"),
+                assistant_call_id("c1", name, args.clone()),
+                tool_for("c1", serde_json::json!({"exit_code": 1, "stdout": ""})),
+            ];
+            assert!(
+                detect(&history)
+                    .reasons
+                    .contains(&"tests_failing_after_edit"),
+                "{name} {args}"
+            );
+        }
+        let ls = [
+            user("fix"),
+            assistant_call_id("c1", "Bash", serde_json::json!({"command": "ls -la"})),
+            tool_for("c1", serde_json::json!({"exit_code": 1})),
+        ];
+        assert!(!detect(&ls).reasons.contains(&"tests_failing_after_edit"));
+    }
+
+    #[test]
+    fn t05_compiler_failure_banner_counts_and_green_run_resets() {
+        let fail = [
+            user("fix"),
+            assistant_call_id("c1", "Bash", serde_json::json!({"command": "cargo test"})),
+            tool_for(
+                "c1",
+                Value::String("error: could not compile `foo` due to 1 previous error".into()),
+            ),
+        ];
+        assert!(detect(&fail).reasons.contains(&"tests_failing_after_edit"));
+        let banner2 = [
+            user("fix"),
+            assistant_call_id("c1", "Bash", serde_json::json!({"command": "pytest"})),
+            tool_for(
+                "c1",
+                Value::String("error: test failed, to rerun pass".into()),
+            ),
+        ];
+        assert!(
+            detect(&banner2)
+                .reasons
+                .contains(&"tests_failing_after_edit")
+        );
+        let fixed = [
+            fail[0].clone(),
+            fail[1].clone(),
+            fail[2].clone(),
+            assistant_call_id("c2", "Bash", serde_json::json!({"command": "cargo test"})),
+            tool_for(
+                "c2",
+                Value::String("test result: ok. 5 passed; 0 failed".into()),
+            ),
+        ];
+        assert!(!detect(&fixed).reasons.contains(&"tests_failing_after_edit"));
+    }
+
+    #[test]
+    fn t04_json_string_error_from_bash_escalates_but_from_read_does_not() {
+        let bash_hist = [
+            user("run"),
+            assistant_call_id("a", "Bash", serde_json::json!({"command": "make"})),
+            tool_for("a", Value::String(r#"{"exit_code":1}"#.into())),
+            assistant_call_id("b", "Bash", serde_json::json!({"command": "make"})),
+            tool_for("b", Value::String(r#"{"exit_code":1}"#.into())),
+        ];
+        assert!(
+            detect(&bash_hist)
+                .reasons
+                .contains(&"consecutive_tool_errors")
+        );
+        let read_hist = [
+            user("read"),
+            assistant_call_id("a", "Read", serde_json::json!({"file_path": "a.json"})),
+            tool_for("a", Value::String(r#"{"status":"failed"}"#.into())),
+            assistant_call_id("b", "read_file", serde_json::json!({"path": "b.json"})),
+            tool_for("b", Value::String(r#"{"status":"failed"}"#.into())),
+        ];
+        assert!(
+            !detect(&read_hist)
+                .reasons
+                .contains(&"consecutive_tool_errors")
+        );
     }
 }
