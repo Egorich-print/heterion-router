@@ -110,6 +110,7 @@ const EXPECTATIONS: &[Expectation] = &[
             ("provider", "ProviderInfo"),
             ("matrix entry", "MatrixEntry"),
             ("probe", "ProbeInfo"),
+            ("account summary", "AccountSummary"),
         ],
         nested: &[],
     },

@@ -2839,6 +2839,7 @@ mod tests {
             served: true,
             reason: "served".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&answer, &matrix);
         assert_eq!(rows.len(), 2);
@@ -2880,6 +2881,7 @@ mod tests {
                 served: true,
                 reason: "served".to_string(),
                 last_probe: None,
+                accounts: Default::default(),
             },
             MatrixEntry {
                 id: "needs-key".to_string(),
@@ -2889,6 +2891,7 @@ mod tests {
                 served: false,
                 reason: "needs_key".to_string(),
                 last_probe: None,
+                accounts: Default::default(),
             },
             MatrixEntry {
                 id: "unsupported".to_string(),
@@ -2898,6 +2901,7 @@ mod tests {
                 served: false,
                 reason: "not_a_chat_api".to_string(),
                 last_probe: None,
+                accounts: Default::default(),
             },
         ];
         let rows = model_rows(&answer, &matrix);
@@ -2965,6 +2969,7 @@ mod tests {
             served: false,
             reason: "not_a_chat_api".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&answer, &matrix);
         assert_eq!(rows.len(), 1);
@@ -2995,6 +3000,7 @@ mod tests {
             served: false,
             reason: String::new(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&catalog(r#"{"providers":[]}"#), &matrix);
         assert_eq!(rows.len(), 1);
@@ -3012,6 +3018,7 @@ mod tests {
             served: false,
             reason: "needs_key".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&catalog(r#"{"providers":[]}"#), &matrix);
         assert_eq!(rows[0].support, Support::NeedsKey);
@@ -3036,6 +3043,7 @@ mod tests {
             served: false,
             reason: "credits_required".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         }];
         let rows = model_rows(&answer, &matrix);
         assert_eq!(rows.len(), 1);
@@ -3323,6 +3331,7 @@ mod tests {
                 served: p != 8,
                 reason: if p == 8 { "not_a_chat_api" } else { "served" }.to_string(),
                 last_probe: None,
+                accounts: Default::default(),
             });
         }
         matrix.push(MatrixEntry {
@@ -3333,6 +3342,7 @@ mod tests {
             served: false,
             reason: "needs_key".to_string(),
             last_probe: None,
+            accounts: Default::default(),
         });
         let providers = ProviderCatalog {
             providers: Vec::new(),

@@ -542,7 +542,7 @@
     {#each matrixShown as row (row.id)}
       <div class="registry-row">
         <div><strong class="mono">{row.id}</strong> · {row.name ?? "—"}<br /><span class="muted">{row.format || "Нет формата"} · Моделей: {row.models}</span></div>
-        <div>{reasonText(row.reason)}<br /><span class="muted">{row.last_probe ? (row.last_probe.status ?? "—") + " · " + fmtTime(row.last_probe.at) : "Не проверялось"}</span></div>
+        <div>{reasonText(row.reason)}<br /><span class="muted">Проба: {row.last_probe ? (row.last_probe.status ?? "—") + " · " + fmtTime(row.last_probe.at) + (row.last_probe.stale ? " (старая, на статус не влияет)" : " (свежая)") : "не проводилась"}</span><br /><span class="muted">Аккаунты: {row.accounts?.active ?? 0} активных из {row.accounts?.total ?? 0}{row.accounts?.last_success_at ? " · последний успех: " + fmtTime(row.accounts.last_success_at) : ""}</span></div>
         <button disabled={probingId !== null || Boolean(snapshots.matrix.loading)} onclick={() => probe(row)}>{probingId === row.id ? "Проверяем…" : "Проверить"}</button>
       </div>
     {/each}

@@ -1109,9 +1109,26 @@ pub struct MatrixEntry {
     /// `unsupported_format`, `not_a_chat_api`, `dead_endpoint`, `unknown`.
     #[serde(default)]
     pub reason: String,
-    /// The last probe of this provider, if it was ever probed.
+    /// The last probe of this provider (possibly marked `stale`), if ever probed.
     #[serde(default)]
     pub last_probe: Option<ProbeInfo>,
+    /// Live account connections and last successful call for this provider.
+    #[serde(default)]
+    pub accounts: AccountSummary,
+}
+
+/// Live account summary shown separately from the catalog probe (T24).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct AccountSummary {
+    /// Number of active connections for the provider.
+    #[serde(default)]
+    pub active: i64,
+    /// Total connection rows for the provider.
+    #[serde(default)]
+    pub total: i64,
+    /// Timestamp of the last 2xx call in `call_logs`, if any.
+    #[serde(default)]
+    pub last_success_at: Option<String>,
 }
 
 /// The last probe of one provider.
@@ -1132,6 +1149,12 @@ pub struct ProbeInfo {
     /// When the probe ran.
     #[serde(default)]
     pub at: String,
+    /// Whether this probe is older than 24h and ignored by the status reason.
+    #[serde(default)]
+    pub stale: bool,
+    /// Expiry timestamp of the probe verdict, if known.
+    #[serde(default)]
+    pub stale_at: Option<String>,
 }
 
 /// Body of `POST /api/connections` — add a provider key.

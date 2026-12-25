@@ -222,6 +222,7 @@ pub async fn providers(State(state): State<AppState>, _auth: ManageAuthenticated
     };
 
     let (probes, connected) = provider_probe_state(&state);
+    let (all_probes, account_stats) = provider_detail_state(&state);
     let served: HashSet<&str> = state.backend_names.iter().map(String::as_str).collect();
     let web_adapters = web_adapter_ids(&state);
 
@@ -252,16 +253,28 @@ pub async fn providers(State(state): State<AppState>, _auth: ManageAuthenticated
             // The probe of this provider, written out here and not in a helper:
             // the shape of the answer is part of the contract, and a helper
             // hides it from everything that reads the handler.
-            let last_probe = match probes.get(entry.id.as_str()) {
+            // Inline contract shape: desktop/gpui/tests/contract.rs reads these keys.
+            let last_probe = match all_probes.get(entry.id.as_str()) {
                 Some(probe) => json!({
                     "url": probe.url,
                     "status": probe.status,
                     "reason": probe.reason,
-                    "body": probe.body_excerpt,
-                    "at": probe.probed_at,
+                    "body": probe.body,
+                    "at": probe.at,
+                    "stale_at": probe.stale_at,
+                    "stale": probe.stale,
                 }),
                 None => Value::Null,
             };
+            let (active, total, last_success_at) = account_stats
+                .get(entry.id.as_str())
+                .map(|(a, t, ts)| (*a, *t, ts.clone()))
+                .unwrap_or((0, 0, None));
+            let accounts = json!({
+                "active": active,
+                "total": total,
+                "last_success_at": last_success_at,
+            });
             json!({
                 "id": entry.id,
                 "name": provider_label(&entry.id),
@@ -277,6 +290,7 @@ pub async fn providers(State(state): State<AppState>, _auth: ManageAuthenticated
                 "reason": reason.as_str(),
                 "can_add_key": is_key_provider(entry),
                 "last_probe": last_probe,
+                "accounts": accounts,
             })
         })
         .collect();
@@ -311,6 +325,86 @@ fn provider_probe_state(state: &AppState) -> (HashMap<String, ProviderProbeRow>,
         .map(|row| row.provider)
         .collect();
     (probes, connected)
+}
+
+struct ProbeDetail {
+    url: String,
+    status: Option<i64>,
+    reason: String,
+    body: String,
+    at: String,
+    stale_at: Option<String>,
+    stale: bool,
+}
+
+/// Latest stored probe per provider (including expired history, explicitly
+/// tagged with `stale` and `stale_at`) plus live connection/call-log health.
+/// `provider_probe_state` remains the source for `reason`, so old probes never
+/// produce `needs_key`; this helper only supplies values rendered inline below.
+type ProbeDetailMap = HashMap<String, ProbeDetail>;
+type AccountSummaryRows = HashMap<String, (i64, i64, Option<String>)>;
+
+fn provider_detail_state(state: &AppState) -> (ProbeDetailMap, AccountSummaryRows) {
+    let Some(db) = state.db.as_ref() else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let guard = db.connection();
+    let mut probes_map = HashMap::new();
+    if let Ok(mut stmt) = guard.prepare(
+        "SELECT provider, url, status, reason, body_excerpt, probed_at, \
+         datetime(probed_at, '+24 hours'), probed_at > datetime('now', '-24 hours') \
+         FROM provider_probes",
+    ) && let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            ProbeDetail {
+                url: row.get(1)?,
+                status: row.get(2)?,
+                reason: row.get(3)?,
+                body: row.get(4)?,
+                at: row.get(5)?,
+                stale_at: row.get(6)?,
+                stale: !row.get::<_, bool>(7)?,
+            },
+        ))
+    }) {
+        for (provider, detail) in rows.flatten() {
+            probes_map.insert(provider, detail);
+        }
+    }
+    let mut account_stats: HashMap<String, (i64, i64)> = HashMap::new();
+    if let Ok(mut stmt) = guard.prepare(
+        "SELECT provider, SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), COUNT(*) \
+         FROM provider_connections GROUP BY provider",
+    ) && let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?.max(0),
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        for (provider, active, total) in rows.flatten() {
+            account_stats.insert(provider, (active, total));
+        }
+    }
+    let mut last_success: HashMap<String, String> = HashMap::new();
+    if let Ok(mut stmt) = guard.prepare(
+        "SELECT provider, MAX(timestamp) FROM call_logs WHERE status BETWEEN 200 AND 299 GROUP BY provider",
+    ) && let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))) {
+        for (provider, ts) in rows.flatten() {
+            if let Some(ts) = ts {
+                last_success.insert(provider, ts);
+            }
+        }
+    }
+    let accounts_map = account_stats
+        .into_iter()
+        .map(|(provider, (active, total))| {
+            let ts = last_success.get(&provider).cloned();
+            (provider, (active, total, ts))
+        })
+        .collect();
+    (probes_map, accounts_map)
 }
 
 /// The providers the web driver has an adapter for.
@@ -2469,6 +2563,12 @@ mod tests {
             .unwrap();
         assert!(!provider_probe_state(&state).0.contains_key("codex"));
         assert!(repos::get_provider_probe(&db.connection(), "codex").is_some());
+        let (detail_probes, accounts) = provider_detail_state(&state);
+        let stale = &detail_probes["codex"];
+        assert!(stale.stale, "expired probe marked stale for display");
+        assert!(stale.stale_at.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(!stale.at.is_empty());
+        assert!(accounts.is_empty());
     }
 
     /// Counts live bytes allocated by the *current thread* while armed, so a

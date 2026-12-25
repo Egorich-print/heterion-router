@@ -277,7 +277,17 @@ impl ProvidersView {
                     }
                     Err(error) => {
                         view.oauth.state = Some("failed".to_string());
-                        view.oauth.error = Some(error.to_string());
+                        view.oauth.error = Some(match error.status {
+                            409 => format!(
+                                "Вход уже выполняется или запрос конфликтует с текущим ({}). Завершите открытую авторизацию либо нажмите «Отменить вход» при активной сессии и повторите попытку.",
+                                error
+                            ),
+                            503 => format!(
+                                "OAuth-вход для этой площадки сейчас не настроен на шлюзе ({}). Проверьте настройки OAuth-клиента провайдера или добавьте подключение по API-ключу.",
+                                error
+                            ),
+                            _ => error.to_string(),
+                        });
                         crate::app::report_error(cx, &error);
                     }
                 }

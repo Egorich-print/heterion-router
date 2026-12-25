@@ -740,16 +740,30 @@ impl ProvidersView {
             on_click,
         );
 
-        let probe_text = match &row.last_probe {
+        let probe_label = match &row.last_probe {
             Some(probe) => {
                 let status = probe
                     .status
                     .map(|status| status.to_string())
                     .unwrap_or_else(|| "—".to_string());
-                format!("{status} · {}", stored_utc(Some(&probe.at)))
+                format!(
+                    "Проба{}: {status} · {}",
+                    if probe.stale { " (старая)" } else { "" },
+                    stored_utc(Some(&probe.at))
+                )
             }
-            None => "Не проверялось".to_string(),
+            None => "Проба: нет".to_string(),
         };
+        let last_ok = row
+            .accounts
+            .last_success_at
+            .as_deref()
+            .map(|ts| format!(" · успех {}", stored_utc(Some(ts))))
+            .unwrap_or_default();
+        let probe_text = format!(
+            "{probe_label}\nАккаунты: {} из {} активны{last_ok}",
+            row.accounts.active, row.accounts.total
+        );
 
         let cells = vec![
             mono_truncated(row.id.clone()).into_any_element(),
