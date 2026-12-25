@@ -101,6 +101,7 @@ pub fn sidecar_port() -> u16 {
 ///   the very variable the gateway binds. Without it the gateway listens on
 ///   its own default (20129); the installed launchd service is on 20128 and
 ///   is selected with `HETERION_ROUTER_PORT=20128`.
+///
 /// Whether this binary owns its gateway (release, or an explicitly bundled
 /// development build) instead of attaching to an operator-run service.
 pub fn owns_gateway() -> bool {
