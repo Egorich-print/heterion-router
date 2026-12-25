@@ -1289,6 +1289,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    // Model-list auto-fetch: refreshes `/models` of active connections on a
+    // schedule WITHOUT quota chat probes. Independent of
+    // HETERION_ROUTER_PERIODIC_PROBE; disabling quota probes does not stop
+    // fresh model lists. A failed fetch keeps the last committed listing.
+    if heterion_router_gateway::provider_sync::catalog_auto_fetch_enabled() {
+        let db = db.clone();
+        let registry = registry.clone();
+        let crypto = crypto.clone();
+        let catalog_state = catalog_state.clone();
+        let coordinator = sync_coordinator.clone();
+        tokio::spawn(async move {
+            let Ok(http) = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+            else {
+                return;
+            };
+            // Let the startup measurement pass run first.
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let interval = heterion_router_gateway::provider_sync::catalog_fetch_interval_secs();
+            loop {
+                let targets = heterion_router_gateway::provider_sync::sync_targets(
+                    &db,
+                    &registry,
+                    crypto.as_ref(),
+                );
+                let outcomes = coordinator.measure_catalog_only(&db, targets, &http).await;
+                let generation = catalog_state.publish_from(|| {
+                    heterion_router_gateway::provider_sync::live_catalog(&db, &coordinator.health())
+                });
+                let providers = catalog_state.snapshot().models.len();
+                let failed = outcomes.iter().filter(|o| o.error.is_some()).count();
+                tracing::info!(
+                    measured = outcomes.len(),
+                    failed,
+                    providers,
+                    generation,
+                    "model-list auto-fetch published"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+            }
+        });
+    }
+
     let app = build_router_with_state(state);
 
     let ip: std::net::IpAddr = config.host.parse()?;

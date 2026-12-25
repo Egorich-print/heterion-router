@@ -579,6 +579,48 @@ pub fn periodic_probe_enabled() -> bool {
     )
 }
 
+/// Default interval of the model-list-only auto-fetch (15 minutes).
+pub const DEFAULT_CATALOG_FETCH_SECS: u64 = 15 * 60;
+/// Floor for the operator's override so a misconfiguration cannot hammer `/models`.
+pub const MIN_CATALOG_FETCH_SECS: u64 = 60;
+
+/// `HETERION_ROUTER_CATALOG_AUTO_FETCH`: on by default, independent of
+/// `HETERION_ROUTER_PERIODIC_PROBE`. Listing `/models` costs no generation
+/// quota, so an operator who disables quota probes still gets fresh model lists.
+pub fn catalog_auto_fetch_enabled_from(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => !matches!(value.trim(), "0" | "false" | "no" | "off"),
+        None => true,
+    }
+}
+
+/// Whether the background model-list auto-fetch loop runs.
+pub fn catalog_auto_fetch_enabled() -> bool {
+    catalog_auto_fetch_enabled_from(
+        std::env::var("HETERION_ROUTER_CATALOG_AUTO_FETCH")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Interval of the model-list auto-fetch: `HETERION_ROUTER_CATALOG_FETCH_SECS`,
+/// default 15 min, clamped to at least 60 s.
+pub fn catalog_fetch_interval_secs_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CATALOG_FETCH_SECS)
+        .max(MIN_CATALOG_FETCH_SECS)
+}
+
+/// Whether the background model-list auto-fetch loop uses this interval.
+pub fn catalog_fetch_interval_secs() -> u64 {
+    catalog_fetch_interval_secs_from(
+        std::env::var("HETERION_ROUTER_CATALOG_FETCH_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
 /// `HETERION_ROUTER_CATALOG_EVICTION`: on unless explicitly disabled.
 ///
 /// Switching hygiene off does not switch the no-charge gate off: they are
@@ -994,20 +1036,92 @@ impl SyncCoordinator {
             })
             .collect()
     }
+
+    /// Model-list auto-fetch: fetches only `/models` listings (no quota chat
+    /// probe), stores them under the same generation guard as full probes, and
+    /// leaves the quota probe schedule untouched. A failed listing never
+    /// writes `provider_catalog` (ADR-034).
+    pub async fn measure_catalog_only(
+        &self,
+        db: &heterion_router_db::Db,
+        targets: Vec<SyncTarget>,
+        http: &reqwest::Client,
+    ) -> Vec<Arc<SyncOutcome>> {
+        let snapshot = self.generation_snapshot();
+        let mut seen = HashSet::new();
+        let targets: Vec<SyncTarget> = targets
+            .into_iter()
+            .filter(|target| seen.insert(target.key()))
+            .collect();
+        futures::stream::iter(targets)
+            .map(|target| {
+                let generation = snapshot.get(&target.key()).copied().unwrap_or_default();
+                self.run_catalog_fetch(db, target, generation, http)
+            })
+            .buffer_unordered(self.limit)
+            .collect()
+            .await
+    }
+
+    async fn run_catalog_fetch(
+        &self,
+        db: &heterion_router_db::Db,
+        target: SyncTarget,
+        generation: u64,
+        http: &reqwest::Client,
+    ) -> Arc<SyncOutcome> {
+        let key = target.key();
+        let state = self.key_state(&key);
+        let _guard = state.lock().await;
+        let permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the coordinator semaphore is never closed");
+        let mut outcome = sync_catalog_only(http, &target).await;
+        drop(permit);
+        outcome.generation = generation;
+        let outcome = Arc::new(outcome);
+        {
+            let generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
+            if generations.get(&key).copied().unwrap_or_default() != generation {
+                return outcome;
+            }
+        }
+        {
+            let conn = db.connection();
+            store_locked(&conn, &outcome);
+        }
+        match outcome_failure(&outcome) {
+            Some(class) => {
+                self.health
+                    .record_failure(&target.provider, Some(&target.connection_id), class);
+            }
+            None => self
+                .health
+                .record_success(&target.provider, Some(&target.connection_id)),
+        };
+        outcome
+    }
 }
 
-/// Measure one connection: its catalogue and its quota.
-pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> SyncOutcome {
-    let measured_unix = unix_now() as i64;
+/// Fetch the platform's model list over HTTP (no chat generation) and build
+/// the free-filtered view while keeping the full observed listing.
+/// Returns `(admitted_view, full_listing, catalog_error)`.
+async fn fetch_target_catalog(
+    http: &reqwest::Client,
+    target: &SyncTarget,
+) -> (Vec<CatalogModel>, Vec<CatalogModel>, Option<String>) {
     let SyncTarget {
         provider,
         format,
         base_url,
-        model,
         connection_id,
         token,
         proxy_url,
         free_only,
+        ..
     } = target;
     // Codex publishes its catalogue on its own backend path, and the account
     // is pinned to an egress; the generic /models probe would do neither.
@@ -1031,19 +1145,49 @@ pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> Syn
         Ok(catalog) => (catalog, None),
         Err(error) => (Vec::new(), Some(error)),
     };
-    // An anonymous area serves the models it prices at zero and refuses the
-    // rest with `401 Missing API key` (OpenCode Zen, probed live 2026-11-20).
-    // Keeping the priced models out of the catalogue keeps them out of the
-    // ladder too: a model that cannot answer must not be offered.
-    //
-    // The filter is applied to a copy: the stored measurement keeps the full
-    // listing, so a paid model that leaves the free slice is not mistaken for
-    // a model that disappeared (ADR-034).
-    let catalog = if *free_only {
+    // Applied to a copy: the stored measurement keeps the full listing
+    // (ADR-034).
+    let admitted = if *free_only {
         only_free(observed_catalog.clone())
     } else {
         observed_catalog.clone()
     };
+    (admitted, observed_catalog, error)
+}
+
+/// Auto-fetch ONLY the model list of one target: no quota chat request and no
+/// quota error mixed into `error`, so a failed quota probe can never mark a
+/// freshly listed model catalogue as failed.
+pub async fn sync_catalog_only(http: &reqwest::Client, target: &SyncTarget) -> SyncOutcome {
+    let measured_unix = unix_now() as i64;
+    let (catalog, observed_catalog, error) = fetch_target_catalog(http, target).await;
+    SyncOutcome {
+        provider: target.provider.clone(),
+        connection_id: target.connection_id.clone(),
+        catalog,
+        observed_catalog,
+        free_only: target.free_only,
+        quota: None,
+        error,
+        measured_unix,
+        generation: 0,
+    }
+}
+
+/// Measure one connection: its catalogue and its quota.
+pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> SyncOutcome {
+    let measured_unix = unix_now() as i64;
+    let SyncTarget {
+        provider,
+        format,
+        base_url,
+        model,
+        connection_id,
+        token,
+        free_only,
+        ..
+    } = target;
+    let (catalog, observed_catalog, catalog_error) = fetch_target_catalog(http, target).await;
 
     // The model the registry names comes first; the platform's own catalogue
     // follows it, because the registry still lists models the platform retired
@@ -1085,7 +1229,7 @@ pub async fn sync_connection(http: &reqwest::Client, target: &SyncTarget) -> Syn
         )
         .await
     };
-    let error = match (error, &quota) {
+    let error = match (catalog_error, &quota) {
         (Some(error), _) => Some(error),
         // A listing-only target is not expected to report a quota at all.
         (None, None) if listing_only => None,
@@ -1852,6 +1996,136 @@ mod tests {
         assert!(
             published.contains(&"glm-6-preview".to_string()),
             "a model listed now is offered now: {published:?}"
+        );
+    }
+
+    #[test]
+    fn catalog_auto_fetch_config_defaults_and_bounds() {
+        assert!(catalog_auto_fetch_enabled_from(None));
+        assert!(catalog_auto_fetch_enabled_from(Some("yes")));
+        assert!(!catalog_auto_fetch_enabled_from(Some("off")));
+        assert!(!catalog_auto_fetch_enabled_from(Some(" 0 ")));
+        assert_eq!(
+            catalog_fetch_interval_secs_from(None),
+            DEFAULT_CATALOG_FETCH_SECS
+        );
+        assert_eq!(catalog_fetch_interval_secs_from(Some("5")), 60);
+        assert_eq!(catalog_fetch_interval_secs_from(Some("abc")), 900);
+        assert_eq!(catalog_fetch_interval_secs_from(Some("120")), 120);
+    }
+
+    #[tokio::test]
+    async fn catalog_only_pass_never_calls_chat_or_quota() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "listed-new-1"}, {"id": "listed-new-2"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Any generation attempt during a model-list auto-fetch is a bug.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let db = empty_db();
+        let coordinator = SyncCoordinator::new(4);
+        let target = SyncTarget {
+            provider: "sambanova".to_string(),
+            format: "openai".to_string(),
+            base_url: server.uri(),
+            model: Some("listed-new-1".to_string()),
+            connection_id: "conn-live".to_string(),
+            token: "test-token".to_string(),
+            proxy_url: None,
+            free_only: false,
+        };
+        let outcomes = coordinator
+            .measure_catalog_only(&db, vec![target], &reqwest::Client::new())
+            .await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            outcomes[0].error.is_none(),
+            "listing succeeded: {:?}",
+            outcomes[0].error
+        );
+        assert!(outcomes[0].quota.is_none());
+        server.verify().await;
+
+        let snapshot = live_catalog(&db, &coordinator.health());
+        let listed = snapshot.get("sambanova").cloned().unwrap_or_default();
+        assert!(
+            listed.contains(&"listed-new-1".to_string()),
+            "published: {listed:?}"
+        );
+        assert!(listed.contains(&"listed-new-2".to_string()));
+        let guard = db.connection();
+        let quota_rows: i64 = guard
+            .query_row(
+                "SELECT count(*) FROM quota_snapshots WHERE provider = 'sambanova'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(quota_rows, 0, "catalog-only pass writes no quota snapshots");
+    }
+
+    #[tokio::test]
+    async fn catalog_only_network_failure_keeps_previous_models() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "still-good"}]
+            })))
+            .mount(&server)
+            .await;
+        let db = empty_db();
+        let coordinator = SyncCoordinator::new(2);
+        let target = SyncTarget {
+            provider: "sambanova".to_string(),
+            format: "openai".to_string(),
+            base_url: server.uri(),
+            model: None,
+            connection_id: "conn-1".to_string(),
+            token: "test-token".to_string(),
+            proxy_url: None,
+            free_only: false,
+        };
+        let http = reqwest::Client::new();
+        coordinator
+            .measure_catalog_only(&db, vec![target.clone()], &http)
+            .await;
+        assert!(
+            live_catalog(&db, &coordinator.health())
+                .get("sambanova")
+                .is_some_and(|m| m.contains(&"still-good".to_string()))
+        );
+
+        // Simulate VPN-off / unreachable upstream: fresh listing fails.
+        server.reset().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("offline"))
+            .mount(&server)
+            .await;
+        let failed = coordinator
+            .measure_catalog_only(&db, vec![target], &http)
+            .await;
+        assert!(failed[0].error.is_some());
+        assert!(failed[0].observed_catalog.is_empty());
+        assert!(
+            live_catalog(&db, &coordinator.health())
+                .get("sambanova")
+                .is_some_and(|m| m.contains(&"still-good".to_string())),
+            "failed fetch must not evict the last committed model list"
         );
     }
 }

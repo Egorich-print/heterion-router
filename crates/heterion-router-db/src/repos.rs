@@ -901,12 +901,20 @@ pub fn record_catalog_observation(
     }
 }
 
-// AgentRouter's list is scoped to the credential. Retain observations for
-// diagnostics, but never borrow a list from a disabled or deleted account.
-const ACCOUNT_CATALOG_FILTER: &str = "(pc.provider <> 'agentrouter' OR EXISTS (
+// AgentRouter's list is scoped to the credential: require its exact connection
+// to stay active. Other platforms publish one shared list per platform, so a
+// second active key still serves that list — but rows recorded under a
+// connection the operator has since disabled (`is_active = 0`) are never
+// offered again. Keyless `anonymous` rows and fixtures with no connection row
+// match neither `is_active = 0` nor the strict branch and stay visible.
+const ACCOUNT_CATALOG_FILTER: &str = "((pc.provider = 'agentrouter' AND EXISTS (
     SELECT 1 FROM provider_connections c
      WHERE c.id = pc.connection_id AND c.provider = pc.provider AND c.is_active = 1
-))";
+))
+ OR (pc.provider <> 'agentrouter' AND NOT EXISTS (
+    SELECT 1 FROM provider_connections c
+     WHERE c.id = pc.connection_id AND c.is_active = 0
+)))";
 
 /// The immutable snapshot `auto` publishes: fresh, admitted models only.
 ///
@@ -2369,6 +2377,31 @@ mod tests {
                 ["current"]
             );
         }
+        assert_eq!(list_provider_catalog(&guard).len(), 1);
+    }
+
+    #[test]
+    fn disabled_non_agentrouter_connection_rows_do_not_supply_catalog() {
+        let db = migrated();
+        let guard = db.connection();
+        for (id, active) in [("on", true), ("off", false)] {
+            let mut row = sample_connection(id);
+            row.provider = "siliconflow".to_owned();
+            row.is_active = active;
+            upsert_connection(&guard, &row).unwrap();
+            replace_provider_catalog(
+                &guard,
+                "siliconflow",
+                id,
+                &[(format!("model-from-{id}"), None)],
+            )
+            .unwrap();
+        }
+        let snap = catalog_snapshot_evicted(&guard, false, 0);
+        assert_eq!(
+            snap.get("siliconflow").cloned(),
+            Some(vec!["model-from-on".to_string()])
+        );
         assert_eq!(list_provider_catalog(&guard).len(), 1);
     }
 
