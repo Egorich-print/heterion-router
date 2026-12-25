@@ -77,7 +77,7 @@ fn matrix_columns() -> [ColumnDef; 7] {
         },
         ColumnDef {
             label: MATRIX_COLUMNS[5],
-            sizing: ColumnSizing::Fixed(150),
+            sizing: ColumnSizing::Fixed(210),
             align: ColumnAlign::Left,
         },
         ColumnDef {
@@ -740,6 +740,14 @@ impl ProvidersView {
             on_click,
         );
 
+        let short_utc = |ts: Option<&str>| {
+            let full = stored_utc(ts);
+            if full.len() >= 16 && full.as_bytes().get(4) == Some(&b'-') {
+                full[5..16].to_string()
+            } else {
+                full
+            }
+        };
         let probe_label = match &row.last_probe {
             Some(probe) => {
                 let status = probe
@@ -747,21 +755,15 @@ impl ProvidersView {
                     .map(|status| status.to_string())
                     .unwrap_or_else(|| "—".to_string());
                 format!(
-                    "Проба{}: {status} · {}",
-                    if probe.stale { " (старая)" } else { "" },
-                    stored_utc(Some(&probe.at))
+                    "{status} · {}{}",
+                    short_utc(Some(&probe.at)),
+                    if probe.stale { " · старая" } else { "" }
                 )
             }
             None => "Проба: нет".to_string(),
         };
-        let last_ok = row
-            .accounts
-            .last_success_at
-            .as_deref()
-            .map(|ts| format!(" · успех {}", stored_utc(Some(ts))))
-            .unwrap_or_default();
         let probe_text = format!(
-            "{probe_label}\nАккаунты: {} из {} активны{last_ok}",
+            "{probe_label}\nАккаунты: {}/{}",
             row.accounts.active, row.accounts.total
         );
 

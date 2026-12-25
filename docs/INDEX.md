@@ -1,6 +1,6 @@
 # Карта документации — heterion-router
 
-> Обновлено: 2026-12-17. Сгенерировано `Tools/project-scaffold.py`.
+> Обновлено: 2026-12-25. Сгенерировано `Tools/project-scaffold.py`.
 > Правило: новый документ появляется здесь в тот же день.
 
 ## Вход в проект
@@ -9,6 +9,8 @@
 
 | Документ | Заголовок | Размер | Когда читать |
 |---|---|---|---|
+Дополнительный пакет: [UI-ревью `router-ui-2026-12-14` (`00-START.md`)](router-ui-2026-12-14/00-START.md).
+
 | `AGENT-ROUTER-GUIDE.md` | Heterion Router — краткая шпаргалка для агента | 11 KB | — |
 | `INDEX.md` | Карта документации — heterion-router | 12 KB | — |
 | `INSTALL.md` | Установка Heterion Router на macOS | 22 KB | — |
@@ -59,6 +61,8 @@
 | `ADR-031-vision-relay.md` | ADR-031 — Vision relay: the router borrows eyes | 5 KB | — |
 | `ADR-032-measured-provider-matrix.md` | ADR-032 — Матрица провайдеров: измеренная причина вместо заявления | 6 KB | — |
 | `ADR-037-codex-oauth-multi-account-egress.md` | ADR-037 — Codex OAuth: пул аккаунтов, ротация и прокси на аккаунт | 9 KB | — |
+| `ADR-038-intelligence-rotation-free-paid.md` | ADR-038 — Intelligence rotation: бесплатные и подписные ступени | 10 KB | — |
+| `ADR-039-manual-auto-levels.md` | ADR-039 — Ручная таблица уровней Auto и достоверный журнал выбора | 7 KB | — |
 | `README.md` | ADR — Heterion Router (ранее OmniRoute-Rust, см. 008) | 5 KB | — |
 
 ## history/

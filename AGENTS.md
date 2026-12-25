@@ -815,11 +815,44 @@ drag-головоломку перед OAuth; это шаг оператора (
 нет, а выдумывать его нельзя — окно берётся из `model_spec` (все `gemini*` → 1M,
 vision, native tools, tier `fast`).
 
-**Каталог площадки роутер не подтягивает.** Флаг `autoFetchModels` в
-`provider_specific_data` соединения — рудимент от JS-дашборда, в Rust-коде не
-реализован; строки `model_capabilities` — снимок сентября (`auto:discovery`,
-`refreshed_at 2026-09-16`). Поэтому «модель есть у площадки» проверяется живым
-вызовом, а не чтением каталога.
+**Список моделей подтягивается фоново без квота-проб (T31, 2026-12-25).**
+Рудимент `autoFetchModels` в `provider_specific_data` по-прежнему не читается, но
+шлюз сам обновляет листинги моделей: первый проход через 60 с после старта, затем
+по расписанию (`HETERION_ROUTER_CATALOG_AUTO_FETCH`, по умолчанию включён;
+`HETERION_ROUTER_CATALOG_FETCH_SECS`, по умолчанию 900 с, минимум 60 с; работает
+независимо от `HETERION_ROUTER_PERIODIC_PROBE=0`). Auto-fetch делает только GET
+`/models` (или Codex-каталог), не шлёт генеративных запросов и не пишет
+`quota_snapshots`; свежий список публикуется через `CatalogState::publish_from`,
+а неудачная выгрузка оставляет прошлый список. Отключённые соединения
+(`provider_connections.is_active = 0`) в листинг не идут. Автофетч использует
+отдельный семафор `catalog_permits`, поэтому медленные квота-пробы (например при
+выключенном VPN) его не блокируют. Строки `model_capabilities` остаются историческим
+снимком; актуальная видимость модели — `live_catalog` + `model_availability`.
+
+### Переключатели Auto и ручная таблица уровней (W3, 2026-12-25)
+
+- По умолчанию режим `HETERION_ROUTER_INTELLIGENCE_ROUTING` **выключен** (обычная
+  лестница `auto`). `aihorde` исключён из пула Auto в `build_pool`; список
+  дополнительных исключений — `HETERION_ROUTER_AUTO_EXCLUDE_PROVIDERS`
+  (`codex,aihorde,deepseek` на стенде этапа 2). Флаг
+  `HETERION_ROUTER_AUTO_ALLOW_ALL_PROVIDERS=1` — явный операторский override,
+  открывающий `auto` все живые провайдеры, кроме `AUTO_EXCLUDE_PROVIDERS`.
+- При включённом `HETERION_ROUTER_INTELLIGENCE_ROUTING=1` активна **ручная таблица
+  уровней** (`HETERION_ROUTER_MANUAL_LEVELS=1` по умолчанию, путь к JSON —
+  `HETERION_ROUTER_MANUAL_LEVELS_PATH`, встроенный файл
+  `docs/research/intelligence/manual_levels.json`): она заменяет пороги AA-измерений
+  (включая `general >= 25`). Сортировка: `band` (меньший достаточный уровень раньше),
+  `cost_class` (`Free` перед `Subscription`), известная стоимость, `effective`
+  по убыванию, локальный резерв в конце; `escalate_rows` повышает на `band > current`
+  (правила эскалации — `HETERION_ROUTER_AUTO_ESCALATION`, T03–T05 в `escalation.rs`).
+  Алиасы `auto/<class>` для всех 9 классов `TaskClass::ALL` рекламируются в `/v1/models`
+  и выбирают класс в intelligence-режиме; в legacy-режиме класс не применяется.
+  В `routing_decisions.factors_json` пишутся `policy`, `band`, `escalation`, `reasons`
+  и (в Shadow-режиме) `shadow_b1`.
+- Известное ограничение ADR-035: встроенное `PRODUCTION_EVIDENCE` для `opencode-free`
+  имело `expires_unix` **2026-12-20** — после этой даты в строгом free-only режиме
+  (без `allow_all`) вердикт гейта отказывает. Продление допускается только новым
+  измерением нулевой цены, а не переносом даты.
 
 **Отказ соединения — не отказ модели.** `sambanova` отвечает `401 Incorrect
 API key provided` (все пять соединений отключены: ключи мертвы), поэтому её
